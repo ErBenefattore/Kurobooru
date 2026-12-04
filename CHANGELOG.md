@@ -4,6 +4,9 @@ All notable changes and downloadable Android APK builds of **Kurobooru** are doc
 
 ---
 
+## v1.2.10 (versionCode 15)
+- **Instant Fullscreen Black-Bar Zoom:** Detected baked-in black bars from the cached poster image before playback begins, cached detected bounds per video URL, and removed the CSS `transform` transition so videos open directly at full zoomed size with zero stretching animation.
+
 ## v1.2.9 (versionCode 14)
 - **Auto-Zoom Past Baked-In Black Bars:** Added lightweight frame sampling in `VideoPlayer` to detect symmetric baked-in pillarbox/letterbox bars (common on 16:9-encoded portrait videos) and automatically scale the video to fill the screen without cropping any real content.
 

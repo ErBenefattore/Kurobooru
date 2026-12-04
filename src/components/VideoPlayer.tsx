@@ -684,15 +684,34 @@ interface ContentBounds {
   contentH: number;
 }
 
+const detectedVideoBoundsCache = new Map<string, ContentBounds | null>();
+
+function cacheDetectedBounds(key: string, bounds: ContentBounds | null): void {
+  if (detectedVideoBoundsCache.size >= 150) {
+    const first = detectedVideoBoundsCache.keys().next().value;
+    if (first) detectedVideoBoundsCache.delete(first);
+  }
+  detectedVideoBoundsCache.set(key, bounds);
+}
+
 /**
- * Samples a video frame on a tiny 160x90 canvas to detect symmetric baked-in
- * black pillarbox or letterbox bars. Returns null if the frame is all-black
- * (e.g. fade-in), tainted by CORS, or has no significant symmetric bars.
+ * Samples a video or poster image frame on a tiny 160x90 canvas to detect
+ * symmetric baked-in black pillarbox or letterbox bars.
  */
 function detectBlackBarContentBounds(
-  video: HTMLVideoElement
+  source: HTMLVideoElement | HTMLImageElement
 ): { status: 'tainted' | 'dark' | 'ok'; bounds: ContentBounds | null } {
-  if (video.videoWidth < 16 || video.videoHeight < 16 || video.readyState < 2) {
+  const sw =
+    source instanceof HTMLVideoElement ? source.videoWidth : source.naturalWidth;
+  const sh =
+    source instanceof HTMLVideoElement ? source.videoHeight : source.naturalHeight;
+  if (sw < 16 || sh < 16) {
+    return { status: 'dark', bounds: null };
+  }
+  if (source instanceof HTMLVideoElement && source.readyState < 2) {
+    return { status: 'dark', bounds: null };
+  }
+  if (source instanceof HTMLImageElement && !source.complete) {
     return { status: 'dark', bounds: null };
   }
   const w = 160;
@@ -705,7 +724,7 @@ function detectBlackBarContentBounds(
 
   let data: Uint8ClampedArray;
   try {
-    ctx.drawImage(video, 0, 0, w, h);
+    ctx.drawImage(source, 0, 0, w, h);
     data = ctx.getImageData(0, 0, w, h).data;
   } catch {
     return { status: 'tainted', bounds: null };
@@ -795,6 +814,7 @@ export function VideoPlayer({
 }: VideoPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const posterImgRef = useRef<HTMLImageElement | null>(null);
   const qualityMenuRef = useRef<HTMLDivElement | null>(null);
   const seekFeedbackTimerRef = useRef<number | null>(null);
   const hideControlsTimerRef = useRef<number | null>(null);
@@ -812,9 +832,11 @@ export function VideoPlayer({
   const rotateHoveredRef = useRef(false);
 
   const [selectedQuality, setSelectedQuality] = useState<string>(defaultQuality);
-  const [contentBounds, setContentBounds] = useState<ContentBounds | null>(null);
+  const [contentBounds, setContentBounds] = useState<ContentBounds | null>(
+    () => detectedVideoBoundsCache.get(src) ?? null
+  );
   const [autoScale, setAutoScale] = useState<number>(1);
-  const barDetectDoneRef = useRef(false);
+  const barDetectDoneRef = useRef(detectedVideoBoundsCache.has(src));
   const barDetectTimersRef = useRef<number[]>([]);
   const [availableQualities, setAvailableQualities] = useState<
     VideoQualityOption[]
@@ -1197,9 +1219,10 @@ export function VideoPlayer({
         selectedQuality;
 
   useEffect(() => {
-    setContentBounds(null);
+    const cached = detectedVideoBoundsCache.get(src) ?? null;
+    setContentBounds(cached);
     setAutoScale(1);
-    barDetectDoneRef.current = false;
+    barDetectDoneRef.current = detectedVideoBoundsCache.has(src);
     for (const t of barDetectTimersRef.current) window.clearTimeout(t);
     barDetectTimersRef.current = [];
   }, [src]);
@@ -1208,7 +1231,8 @@ export function VideoPlayer({
     const computeScale = () => {
       const container = containerRef.current;
       const video = videoRef.current;
-      if (!container || !video || !contentBounds || !video.videoWidth || !video.videoHeight) {
+      const posterImg = posterImgRef.current;
+      if (!container || !contentBounds) {
         setAutoScale(1);
         return;
       }
@@ -1219,7 +1243,12 @@ export function VideoPlayer({
         setAutoScale(1);
         return;
       }
-      const videoRatio = video.videoWidth / video.videoHeight;
+      const videoRatio =
+        video && video.videoWidth > 0 && video.videoHeight > 0
+          ? video.videoWidth / video.videoHeight
+          : posterImg && posterImg.naturalWidth > 0 && posterImg.naturalHeight > 0
+            ? posterImg.naturalWidth / posterImg.naturalHeight
+            : 16 / 9;
       let w0: number;
       let h0: number;
       if (W / H > videoRatio) {
@@ -1250,23 +1279,41 @@ export function VideoPlayer({
     return () => ro.disconnect();
   }, [contentBounds, isLandscape]);
 
-  const tryDetectBlackBars = () => {
+  const tryDetectBlackBars = (
+    preferredSource?: HTMLVideoElement | HTMLImageElement | null
+  ) => {
     if (barDetectDoneRef.current) return;
-    const video = videoRef.current;
-    if (!video) return;
-    const res = detectBlackBarContentBounds(video);
-    if (res.status === 'tainted' || res.status === 'ok') {
+    const source = preferredSource ?? videoRef.current;
+    if (!source) return;
+    const res = detectBlackBarContentBounds(source);
+    if (res.status === 'ok') {
       barDetectDoneRef.current = true;
+      cacheDetectedBounds(src, res.bounds);
       setContentBounds(res.bounds);
       for (const t of barDetectTimersRef.current) window.clearTimeout(t);
       barDetectTimersRef.current = [];
-    } else if (barDetectTimersRef.current.length === 0) {
+    } else if (res.status === 'tainted') {
+      // If poster was tainted, still allow video element to try; only stop if video itself is tainted
+      if (source instanceof HTMLVideoElement) {
+        barDetectDoneRef.current = true;
+        cacheDetectedBounds(src, null);
+        setContentBounds(null);
+      }
+    } else if (source instanceof HTMLVideoElement && barDetectTimersRef.current.length === 0) {
       barDetectTimersRef.current = [
-        window.setTimeout(tryDetectBlackBars, 900),
-        window.setTimeout(tryDetectBlackBars, 2200),
+        window.setTimeout(() => tryDetectBlackBars(videoRef.current), 900),
+        window.setTimeout(() => tryDetectBlackBars(videoRef.current), 2200),
       ];
     }
   };
+
+  useEffect(() => {
+    if (barDetectDoneRef.current) return;
+    const img = posterImgRef.current;
+    if (img && img.complete && img.naturalWidth > 0) {
+      tryDetectBlackBars(img);
+    }
+  }, [src]);
 
   return (
     <div
@@ -1315,14 +1362,23 @@ export function VideoPlayer({
               }`}
             >
               <img
+                ref={posterImgRef}
                 src={posterSrc}
                 alt=""
                 referrerPolicy="no-referrer"
+                onLoad={(e) => {
+                  tryDetectBlackBars(e.currentTarget);
+                }}
                 onError={() => {
                   if (posterIdx + 1 < posterCandidates.length) {
                     setPosterIdx((i) => i + 1);
                   }
                 }}
+                style={
+                  autoScale > 1.02
+                    ? { transform: `scale(${autoScale.toFixed(3)})` }
+                    : undefined
+                }
                 className="h-full w-full object-contain brightness-90"
               />
             </div>
@@ -1394,7 +1450,7 @@ export function VideoPlayer({
                   ? { transform: `scale(${autoScale.toFixed(3)})` }
                   : undefined
               }
-              className={`mx-auto block h-full w-full cursor-pointer object-contain transition-[opacity,transform] duration-300 ${
+              className={`mx-auto block h-full w-full cursor-pointer object-contain transition-opacity duration-300 ${
                 hasReadyFrame ? 'opacity-100' : 'opacity-0'
               }`}
             />
