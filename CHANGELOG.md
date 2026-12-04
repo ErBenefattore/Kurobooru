@@ -4,6 +4,10 @@ All notable changes and downloadable Android APK builds of **Kurobooru** are doc
 
 ---
 
+## v1.2.4 (versionCode 9)
+- **Faster First-Boot Image Loading:** Kept staged preview-first loading active for above-the-fold priority cards, prioritized top cards in a 2-slot full-resolution upgrade queue, and released queued slots when cards scroll out of view.
+- **Eliminated Black Placeholder & Scroll Flashes:** Awaited `img.decode()` before revealing full-resolution images and kept the preview placeholder painted underneath during the 240ms crossfade while preserving `aspectRatio`.
+
 ## v1.2.3 (versionCode 8)
 - **Fixed Android Swipe-Back in Fullscreen Viewer:** Disabled predictive-back bypass (`enableOnBackInvokedCallback="false"`), stopped permanently disabling `OnBackPressedCallback`, and read live overlay state via ref so swiping back cleanly exits fullscreen image/video view instead of closing the app.
 - **Gelbooru Reliability & Auto-Recovery:** Added `withGelbooruPace` request pacing, 2-attempt retry on transient 429/5xx/timeouts/HTML responses, native `rating:general`/`rating:sensitive` tokens, JSON-first parsing (avoiding false `api_key` errors), 6.8s All Sites deadline, silent 1.2s per-board auto-retry, and a compact **Retry** pill for transiently unavailable boards.
