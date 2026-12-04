@@ -668,6 +668,8 @@ interface VideoPlayerProps {
   showMobileRotate?: boolean;
   isLandscape?: boolean;
   onToggleLandscape?: () => void;
+  aspectRatio?: number | null;
+  fitViewport?: boolean;
   className?: string;
 }
 
@@ -689,6 +691,8 @@ export function VideoPlayer({
   showMobileRotate = false,
   isLandscape = false,
   onToggleLandscape,
+  aspectRatio = null,
+  fitViewport = false,
   className = '',
 }: VideoPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -710,6 +714,7 @@ export function VideoPlayer({
   const rotateHoveredRef = useRef(false);
 
   const [selectedQuality, setSelectedQuality] = useState<string>(defaultQuality);
+  const [detectedRatio, setDetectedRatio] = useState<number | null>(null);
   const [availableQualities, setAvailableQualities] = useState<
     VideoQualityOption[]
   >([]);
@@ -1090,10 +1095,28 @@ export function VideoPlayer({
       : availableQualities.find((q) => q.id === selectedQuality)?.label.replace(/\s*4K$/i, '') ||
         selectedQuality;
 
+  useEffect(() => {
+    setDetectedRatio(null);
+  }, [src]);
+
+  const effectiveRatio =
+    detectedRatio ??
+    (aspectRatio && aspectRatio > 0.2 && aspectRatio < 5 ? aspectRatio : null);
+
+  const viewportFitStyle =
+    fitViewport && !isLandscape && effectiveRatio
+      ? {
+          aspectRatio: `${effectiveRatio}`,
+          width: `min(98vw, calc(92dvh * ${effectiveRatio}))`,
+          height: `min(92dvh, calc(98vw / ${effectiveRatio}))`,
+        }
+      : undefined;
+
   return (
     <div
       ref={containerRef}
       tabIndex={0}
+      style={viewportFitStyle}
       onKeyDown={handleKeyDown}
       onMouseMove={bumpControls}
       onTouchStart={bumpControls}
@@ -1181,6 +1204,12 @@ export function VideoPlayer({
               }}
               onLoadedMetadata={(e) => {
                 const v = e.currentTarget;
+                if (v.videoWidth > 0 && v.videoHeight > 0) {
+                  const ratio = v.videoWidth / v.videoHeight;
+                  if (ratio > 0.2 && ratio < 5) {
+                    setDetectedRatio(ratio);
+                  }
+                }
                 const dur = Number.isFinite(v.duration) ? v.duration : 0;
                 setDuration(dur);
                 v.volume = volume;

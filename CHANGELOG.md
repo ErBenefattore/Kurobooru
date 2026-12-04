@@ -4,6 +4,9 @@ All notable changes and downloadable Android APK builds of **Kurobooru** are doc
 
 ---
 
+## v1.2.7 (versionCode 12)
+- **Aspect-Ratio-Aware Fullscreen Video:** Replaced the fixed 16:9-biased fullscreen video box with dynamic viewport fitting (`min(98vw, 92dvh * ratio)` × `min(92dvh, 98vw / ratio)`) driven by post dimensions and live `videoWidth / videoHeight` metadata so portrait, square, 4:3, 16:9, and ultrawide videos fill the screen cleanly.
+
 ## v1.2.6 (versionCode 11)
 - **Instant Fullscreen Loading & Gelbooru Image Fix:** Removed direct `no-referrer` hotlinking for `img*.gelbooru.com` (which required a `Referer` header and caused a failed round-trip before falling back to `/api/image`), and added `immediate` mode to `ResilientImage` in `LightboxModal` so fullscreen images bypass the feed's 2-slot queue and start loading immediately.
 
