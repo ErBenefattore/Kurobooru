@@ -3,12 +3,12 @@ import { ImageOff, RefreshCw } from 'lucide-react';
 import { resolveDirectCdnImageUrl } from '../utils/authHeader';
 
 // Limit simultaneous multi-MB full-size upgrades so fast previews, videos, and /api/posts
-// are never starved behind 6 concurrent 15 MB PNG downloads on HTTP/1.1 localhost proxies.
-const MAX_CONCURRENT_FULL_UPGRADES = 3;
+// are never starved behind concurrent 15 MB PNG downloads on HTTP/1.1 localhost proxies.
+const MAX_CONCURRENT_FULL_UPGRADES = 2;
 let activeFullUpgrades = 0;
 const fullUpgradeQueue: Array<() => void> = [];
 
-function enqueueFullUpgrade(grant: () => void): () => void {
+function enqueueFullUpgrade(grant: () => void, highPriority = false): () => void {
   let active = false;
   let cancelled = false;
 
@@ -18,6 +18,8 @@ function enqueueFullUpgrade(grant: () => void): () => void {
       active = true;
       activeFullUpgrades++;
       grant();
+    } else if (highPriority) {
+      fullUpgradeQueue.unshift(tryStart);
     } else {
       fullUpgradeQueue.push(tryStart);
     }
@@ -96,19 +98,22 @@ export function ResilientImage({
   const imgRef = useRef<HTMLImageElement | null>(null);
   const prefetchTimerRef = useRef<number | null>(null);
   const releaseSlotRef = useRef<(() => void) | null>(null);
+  const loadGenRef = useRef(0);
+  const mountedRef = useRef(true);
 
   const [candidateIdx, setCandidateIdx] = useState(0);
   const [loaded, setLoaded] = useState(false);
   const [placeholderLoaded, setPlaceholderLoaded] = useState(false);
+  const [placeholderDismissed, setPlaceholderDismissed] = useState(false);
   const [failed, setFailed] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
 
   const hasStagedPlaceholder = Boolean(
     resolvedPlaceholder && placeholderSrc && placeholderSrc !== src
   );
-  const needsStagedUpgrade = hasStagedPlaceholder && !priority;
+  const needsStagedUpgrade = hasStagedPlaceholder;
 
-  const [inView, setInView] = useState(!needsStagedUpgrade);
+  const [inView, setInView] = useState(!needsStagedUpgrade || priority);
   const [upgradeReady, setUpgradeReady] = useState(!needsStagedUpgrade);
 
   const baseSrc = candidates[candidateIdx] || src;
@@ -118,26 +123,30 @@ export function ResilientImage({
       : baseSrc;
 
   useEffect(() => {
+    loadGenRef.current += 1;
     setCandidateIdx(0);
     setFailed(false);
     setRetryCount(0);
     setPlaceholderLoaded(false);
+    setPlaceholderDismissed(false);
     const staged = Boolean(
-      resolvedPlaceholder && placeholderSrc && placeholderSrc !== src && !priority
+      resolvedPlaceholder && placeholderSrc && placeholderSrc !== src
     );
-    setInView(!staged);
+    setInView(!staged || priority);
     setUpgradeReady(!staged);
     const img = imgRef.current;
     if (!staged && img && img.complete && img.naturalWidth > 0) {
       setLoaded(true);
+      setPlaceholderDismissed(true);
     } else {
       setLoaded(false);
     }
   }, [src, fallbackSrc, placeholderSrc, resolvedPlaceholder, priority]);
 
-  // Only start downloading heavy full-size upgrades when the card is near/in the viewport
+  // Only start downloading heavy full-size upgrades when the card is near/in the viewport;
+  // if a card scrolls out of view before its slot is granted, release the queued slot.
   useEffect(() => {
-    if (!needsStagedUpgrade || inView) return;
+    if (!needsStagedUpgrade || upgradeReady || loaded) return;
     const node = containerRef.current;
     if (!node || typeof IntersectionObserver === 'undefined') {
       setInView(true);
@@ -145,20 +154,24 @@ export function ResilientImage({
     }
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries[0]?.isIntersecting) {
+        const isIntersecting = Boolean(entries[0]?.isIntersecting);
+        if (isIntersecting) {
           setInView(true);
-          observer.disconnect();
+        } else {
+          setInView(false);
+          releaseSlotRef.current?.();
+          releaseSlotRef.current = null;
         }
       },
       { rootMargin: '260px 0px' }
     );
     observer.observe(node);
     return () => observer.disconnect();
-  }, [needsStagedUpgrade, inView]);
+  }, [needsStagedUpgrade, upgradeReady, loaded]);
 
-  // Wait briefly for the fast preview to paint, then acquire one of the 3 full-size upgrade slots
+  // Wait briefly for the fast preview to paint, then acquire one of the full-size upgrade slots
   useEffect(() => {
-    if (!needsStagedUpgrade || !inView || loaded || failed) return;
+    if (!needsStagedUpgrade || !inView || upgradeReady || loaded || failed) return;
     let fallbackTimer: number | null = null;
     let started = false;
 
@@ -168,7 +181,7 @@ export function ResilientImage({
       releaseSlotRef.current?.();
       releaseSlotRef.current = enqueueFullUpgrade(() => {
         setUpgradeReady(true);
-      });
+      }, priority);
     };
 
     if (placeholderLoaded) {
@@ -180,10 +193,12 @@ export function ResilientImage({
     return () => {
       if (fallbackTimer !== null) window.clearTimeout(fallbackTimer);
     };
-  }, [needsStagedUpgrade, inView, placeholderLoaded, loaded, failed]);
+  }, [needsStagedUpgrade, inView, upgradeReady, placeholderLoaded, loaded, failed, priority]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       releaseSlotRef.current?.();
       releaseSlotRef.current = null;
       if (prefetchTimerRef.current !== null) {
@@ -198,8 +213,19 @@ export function ResilientImage({
   };
 
   const handleLoad = () => {
-    releaseUpgradeSlot();
-    setLoaded(true);
+    const gen = loadGenRef.current;
+    const img = imgRef.current;
+    const finish = () => {
+      if (!mountedRef.current || loadGenRef.current !== gen) return;
+      releaseUpgradeSlot();
+      setLoaded(true);
+    };
+
+    if (img && typeof img.decode === 'function') {
+      img.decode().then(finish, finish);
+    } else {
+      finish();
+    }
   };
 
   const handleError = () => {
@@ -238,18 +264,27 @@ export function ResilientImage({
     }
   };
 
-  const style =
-    aspectRatio && aspectRatio > 0.2 && aspectRatio < 5 && !loaded
-      ? { aspectRatio: `${aspectRatio}` }
-      : undefined;
-
   const showPlaceholder = Boolean(
     resolvedPlaceholder &&
       resolvedPlaceholder !== activeSrc &&
       placeholderSrc !== src &&
-      !loaded &&
+      !placeholderDismissed &&
       !failed
   );
+
+  // Keep placeholder painted underneath until the decoded full-res image finishes its 200ms fade-in
+  useEffect(() => {
+    if (!loaded || !showPlaceholder) return;
+    const timer = window.setTimeout(() => {
+      setPlaceholderDismissed(true);
+    }, 240);
+    return () => window.clearTimeout(timer);
+  }, [loaded, showPlaceholder]);
+
+  const style =
+    aspectRatio && aspectRatio > 0.2 && aspectRatio < 5 && (!loaded || showPlaceholder)
+      ? { aspectRatio: `${aspectRatio}` }
+      : undefined;
 
   if (failed) {
     return (
