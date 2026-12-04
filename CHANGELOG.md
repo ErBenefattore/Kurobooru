@@ -4,6 +4,9 @@ All notable changes and downloadable Android APK builds of **Kurobooru** are doc
 
 ---
 
+## v1.2.8 (versionCode 13)
+- **Edge-to-Edge Mobile Fullscreen Video:** Made fullscreen video on mobile portrait use the full screen width and height (`h-full w-full`) with `object-contain` and screen-edge-anchored controls, giving square, vertical, and 4:3 videos maximum uncropped size.
+
 ## v1.2.7 (versionCode 12)
 - **Aspect-Ratio-Aware Fullscreen Video:** Replaced the fixed 16:9-biased fullscreen video box with dynamic viewport fitting (`min(98vw, 92dvh * ratio)` × `min(92dvh, 98vw / ratio)`) driven by post dimensions and live `videoWidth / videoHeight` metadata so portrait, square, 4:3, 16:9, and ultrawide videos fill the screen cleanly.
 

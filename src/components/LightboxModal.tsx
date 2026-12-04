@@ -333,7 +333,7 @@ export function LightboxModal({
           rotatedLandscape
             ? 'shrink-0 px-3 pt-2 pb-14'
             : isVideo
-              ? 'h-full w-full px-1 pt-1 pb-12 sm:px-2 sm:pt-2 sm:pb-14'
+              ? 'h-full w-full px-0 pt-0 pb-12 sm:px-3 sm:pt-2 sm:pb-14'
               : 'h-full w-full px-2 pt-2 pb-16 sm:px-4 sm:pt-3 sm:pb-18'
         }`}
       >
@@ -344,7 +344,7 @@ export function LightboxModal({
             rotatedLandscape
               ? 'h-full w-full'
               : isVideo
-                ? 'max-h-[94dvh] max-w-[98vw]'
+                ? 'h-full w-full sm:max-h-[92dvh] sm:max-w-[98vw]'
                 : zoomed
                   ? 'max-h-[90vh] max-w-[96vw] overflow-auto rounded-[20px]'
                   : 'max-h-[90vh] max-w-[96vw]'
@@ -361,12 +361,10 @@ export function LightboxModal({
               showMobileRotate={isMobile}
               isLandscape={isMobileLandscape}
               onToggleLandscape={handleToggleMobileLandscape}
-              aspectRatio={post.width && post.height ? post.width / post.height : null}
-              fitViewport={!rotatedLandscape}
               className={
                 rotatedLandscape
                   ? 'h-full w-full rounded-[16px] shadow-[0_28px_90px_rgba(0,0,0,0.88)] ring-1 ring-white/10'
-                  : 'h-[92dvh] w-[98vw] rounded-[20px] shadow-[0_28px_90px_rgba(0,0,0,0.88)] ring-1 ring-white/10'
+                  : 'h-full w-full rounded-none sm:h-[90dvh] sm:w-[min(96vw,1440px)] sm:rounded-[20px] shadow-[0_28px_90px_rgba(0,0,0,0.88)] sm:ring-1 sm:ring-white/10'
               }
             />
           ) : (
