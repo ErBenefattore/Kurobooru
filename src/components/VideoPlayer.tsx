@@ -590,6 +590,7 @@ export function InlineScrollVideo({
           }}
           tabIndex={0}
           role="button"
+          data-no-haptic="true"
           aria-label={`Open fullscreen video: ${title}`}
           onError={() => {
             if (audioSrc && activeSrc !== audioSrc) {
@@ -605,6 +606,7 @@ export function InlineScrollVideo({
       ) : (
         <button
           type="button"
+          data-no-haptic="true"
           onClick={onOpenFullscreen}
           aria-label={`Play fullscreen video: ${title}`}
           className="relative z-10 block h-full w-full cursor-pointer bg-transparent transition-colors hover:bg-black/15 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-md-primary"

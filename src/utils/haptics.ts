@@ -41,24 +41,28 @@ export function triggerHaptic(
   let durationMs: number;
   let amplitude: number;
   if (kind === 'confirm') {
-    durationMs = Math.round(9 + ratio * 12); // 10..21ms firm confirmation
+    durationMs = Math.round(14 + ratio * 16); // 16..30ms
     amplitude = Math.round(85 + ratio * 170); // 102..255
   } else if (kind === 'toggle') {
-    durationMs = Math.round(7 + ratio * 10); // 8..17ms snappy switch
+    durationMs = Math.round(12 + ratio * 14); // 13..26ms
     amplitude = Math.round(75 + ratio * 180); // 93..255
   } else if (kind === 'swipe') {
-    durationMs = Math.round(6 + ratio * 8); // 7..14ms light tick
+    durationMs = Math.round(10 + ratio * 10); // 11..20ms
     amplitude = Math.round(55 + ratio * 175); // 72..230
   } else {
-    // 'tap': crisp Gboard-like short click (~11ms at default 55%)
-    durationMs = Math.round(6 + ratio * 10); // 7..16ms
-    amplitude = Math.round(65 + ratio * 190); // 84..255
+    // 'tap': crisp Gboard-like short click (PRIMITIVE_CLICK on Android 11+, short kick on older motors)
+    durationMs = Math.round(12 + ratio * 14); // 13..26ms
+    amplitude = Math.round(60 + ratio * 195); // 80..255
   }
 
   try {
-    const nativeVibrate = window.KurobooruNative?.vibrate;
-    if (typeof nativeVibrate === 'function') {
-      nativeVibrate(durationMs, amplitude);
+    // IMPORTANT: Call directly on window.KurobooruNative (never detach the method,
+    // or Android WebView's Gin Java bridge throws TypeError: Illegal invocation!)
+    if (
+      window.KurobooruNative &&
+      typeof window.KurobooruNative.vibrate === 'function'
+    ) {
+      window.KurobooruNative.vibrate(durationMs, amplitude);
       return;
     }
     if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
@@ -70,11 +74,12 @@ export function triggerHaptic(
 }
 
 const INTERACTIVE_SELECTOR =
-  'button, [role="switch"], [role="tab"], [role="menuitem"], [role="option"], a[href], summary';
+  'button, [role="button"], [role="switch"], [role="tab"], [role="menuitem"], [role="menuitemradio"], [role="option"], a[href], summary, select';
 
 /**
  * Installs a single lightweight delegated listener so every interactive control
- * in the app responds with a crisp haptic tap without vibrating on scroll or empty space.
+ * in the app responds with a crisp haptic tap (except elements marked data-no-haptic="true",
+ * such as opening videos into fullscreen).
  */
 export function installGlobalInteractionHaptics(): () => void {
   if (typeof document === 'undefined') return () => undefined;
@@ -87,7 +92,8 @@ export function installGlobalInteractionHaptics(): () => void {
     if (
       interactive.hasAttribute('disabled') ||
       interactive.getAttribute('aria-disabled') === 'true' ||
-      interactive.dataset.noHaptic === 'true'
+      interactive.dataset.noHaptic === 'true' ||
+      Boolean(target.closest('[data-no-haptic="true"]'))
     ) {
       return;
     }
@@ -95,8 +101,18 @@ export function installGlobalInteractionHaptics(): () => void {
     triggerHaptic(role === 'switch' ? 'toggle' : 'tap');
   };
 
+  const onChange = (e: Event) => {
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    if (target.tagName === 'SELECT' && !target.closest('[data-no-haptic="true"]')) {
+      triggerHaptic('toggle');
+    }
+  };
+
   document.addEventListener('click', onClick, { capture: true, passive: true });
+  document.addEventListener('change', onChange, { capture: true, passive: true });
   return () => {
     document.removeEventListener('click', onClick, { capture: true });
+    document.removeEventListener('change', onChange, { capture: true });
   };
 }

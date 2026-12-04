@@ -4,6 +4,11 @@ All notable changes and downloadable Android APK builds of **Kurobooru** are doc
 
 ---
 
+## v1.2.1 (versionCode 6)
+- **Fixed Android Haptic Feedback:** Fixed the WebView JavaScript bridge invocation (`Illegal invocation` on detached bridge method) and upgraded native Android vibration to use Gboard's crisp `VibrationEffect.Composition.PRIMITIVE_CLICK` (API 30+) with `VibrationAttributes.USAGE_TOUCH` (API 33+) and tuned fallback for older motors.
+- **Complete Click Haptics (Except Fullscreen Video):** Haptics now trigger cleanly on selecting tags, favouriting, opening settings/menus, switching boorus, dropdowns, and switches — while intentionally skipping haptics when opening videos in fullscreen.
+- **Cleaner Header Favourites Icon:** The favourites count badge in the top bar now only shows when Favourites view is selected.
+
 ## v1.2.0 (versionCode 5)
 - **Nested Tag Search History:** Pressing Back (Android system back, browser back, or the search bar back button) steps through your previous tag searches (`tagA tagB` → `tagA` → all posts) instead of clearing to zero tags.
 - **Gboard-Style Haptic Feedback:** Added native Android `VibrationEffect` crisp short taps across app interactions with an On/Off toggle, `10%–100%` strength slider, and **Light / Firm / Strong** presets in **Settings → General**.

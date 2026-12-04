@@ -1167,6 +1167,7 @@ export function SettingsPage({
                                   type="button"
                                   onMouseDown={(e) => {
                                     e.preventDefault();
+                                    triggerHaptic('tap');
                                     addTagsToScope([item.tag]);
                                   }}
                                   className={`flex w-full items-center justify-between gap-3 px-3.5 py-2 text-left text-xs transition-colors ${

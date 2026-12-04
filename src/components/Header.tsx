@@ -326,7 +326,7 @@ export function Header({
               aria-hidden="true"
             />
             <span className="hidden md:inline">Favourites</span>
-            {favouritesCount > 0 && (
+            {showFavourites && favouritesCount > 0 && (
               <span
                 data-testid="favourites-count-badge"
                 className="font-mono text-[11px] tabular-nums"

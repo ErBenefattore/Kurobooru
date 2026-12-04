@@ -5,10 +5,12 @@ import android.app.Dialog
 import android.app.DownloadManager
 import android.content.Intent
 import android.graphics.Color
+import android.media.AudioAttributes
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -289,7 +291,7 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun vibrate(durationMs: Int, amplitude: Int) {
-            val clampedMs = durationMs.coerceIn(1, 40).toLong()
+            val clampedMs = durationMs.coerceIn(8, 45).toLong()
             val clampedAmp = amplitude.coerceIn(1, 255)
             try {
                 val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -301,12 +303,37 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (vibrator != null && vibrator.hasVibrator()) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        val amp = if (vibrator.hasAmplitudeControl()) {
-                            clampedAmp
+                        val effect: VibrationEffect = if (
+                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                            vibrator.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_CLICK)
+                        ) {
+                            // Crisp Gboard-style hardware click primitive scaled smoothly by intensity
+                            val scale = (clampedAmp / 255f).coerceIn(0.18f, 1.0f)
+                            VibrationEffect.startComposition()
+                                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, scale)
+                                .compose()
                         } else {
-                            VibrationEffect.DEFAULT_AMPLITUDE
+                            val amp = if (vibrator.hasAmplitudeControl()) {
+                                clampedAmp
+                            } else {
+                                VibrationEffect.DEFAULT_AMPLITUDE
+                            }
+                            VibrationEffect.createOneShot(clampedMs, amp)
                         }
-                        vibrator.vibrate(VibrationEffect.createOneShot(clampedMs, amp))
+
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            val attrs = VibrationAttributes.Builder()
+                                .setUsage(VibrationAttributes.USAGE_TOUCH)
+                                .build()
+                            vibrator.vibrate(effect, attrs)
+                        } else {
+                            val audioAttrs = AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                .build()
+                            @Suppress("DEPRECATION")
+                            vibrator.vibrate(effect, audioAttrs)
+                        }
                     } else {
                         @Suppress("DEPRECATION")
                         vibrator.vibrate(clampedMs)
@@ -318,6 +345,7 @@ class MainActivity : AppCompatActivity() {
             // Fallback to system keyboard tap haptic if hardware Vibrator call fails
             runOnUiThread {
                 try {
+                    @Suppress("DEPRECATION")
                     webView.performHapticFeedback(
                         HapticFeedbackConstants.KEYBOARD_TAP,
                         HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
