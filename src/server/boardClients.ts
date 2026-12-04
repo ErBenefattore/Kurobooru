@@ -815,6 +815,35 @@ async function withRule34Pace<T>(
   }
 }
 
+let gelbooruQueue: Promise<void> = Promise.resolve();
+let nextGelbooruAt = 0;
+
+async function withGelbooruPace<T>(
+  minGapMs: number,
+  fn: () => Promise<T>
+): Promise<T> {
+  const prev = gelbooruQueue;
+  let release!: () => void;
+  const gate = new Promise<void>((res) => {
+    release = res;
+  });
+  gelbooruQueue = prev.then(() => gate);
+
+  await prev;
+  try {
+    const now = Date.now();
+    if (nextGelbooruAt > now) {
+      await sleep(Math.min(nextGelbooruAt - now, 4000));
+    }
+    const result = await fn();
+    const finished = Date.now();
+    nextGelbooruAt = Math.max(nextGelbooruAt, finished + minGapMs);
+    return result;
+  } finally {
+    release();
+  }
+}
+
 // ── Board Fetchers (with SortOrder + Auth) ──
 
 function hasRatingMetaToken(tokens: Array<{ tag: string }>): boolean {
@@ -834,13 +863,31 @@ function buildDanbooruRatingMeta(
   return `rating:${codes.join(',')}`;
 }
 
+function buildGelbooruNativeRatingTokens(
+  ratingFilter?: RatingFilterSettings
+): string[] {
+  if (!ratingFilter) return [];
+  const { general, sensitive, questionable, explicit } = ratingFilter;
+  if (general && sensitive && questionable && explicit) return [];
+  if (explicit && !general && !sensitive && !questionable) return ['rating:explicit'];
+  if (questionable && !general && !sensitive && !explicit) return ['rating:questionable'];
+  if (sensitive && !general && !questionable && !explicit) return ['rating:sensitive'];
+  if (general && !sensitive && !questionable && !explicit) return ['rating:general'];
+  const tokens: string[] = [];
+  if (!general) tokens.push('-rating:general');
+  if (!sensitive) tokens.push('-rating:sensitive');
+  if (!questionable) tokens.push('-rating:questionable');
+  if (!explicit) tokens.push('-rating:explicit');
+  return tokens;
+}
+
 function buildGelbooruRatingTokens(
   ratingFilter?: RatingFilterSettings
 ): string[] {
   if (!ratingFilter) return [];
   const { general, sensitive, questionable, explicit } = ratingFilter;
   if (general && sensitive && questionable && explicit) return [];
-  // Gelbooru/Rule34/TBIB primarily use safe/general, questionable, explicit
+  // Rule34/TBIB primarily use safe, questionable, explicit
   const tokens: string[] = [];
   const onlyExplicit = explicit && !general && !sensitive && !questionable;
   const onlyQuestionable = questionable && !general && !sensitive && !explicit;
@@ -1103,7 +1150,7 @@ async function fetchGelbooruPosts(
   const queryParts = tokens.map((t) => (t.excluded ? `-${t.tag}` : t.tag));
 
   if (!hasRatingMetaToken(tokens)) {
-    queryParts.push(...buildGelbooruRatingTokens(ratingFilter));
+    queryParts.push(...buildGelbooruNativeRatingTokens(ratingFilter));
   }
 
   if (sort === 'score' || sort === 'popular' || sort === 'views') {
@@ -1129,50 +1176,77 @@ async function fetchGelbooruPosts(
     apiUrl.searchParams.set('tags', queryParts.join(' '));
   }
 
-  const res = await upstreamFetch(apiUrl.toString(), {
-    headers: {
-      'User-Agent': BROWSER_UA,
-      Referer: 'https://gelbooru.com/',
-      Accept: 'application/json',
-    },
-    signal: AbortSignal.timeout(9500),
+  return withGelbooruPace(220, async () => {
+    let lastError: unknown = null;
+    const timeouts = [5000, 6500];
+
+    for (let attempt = 0; attempt < timeouts.length; attempt++) {
+      if (attempt > 0) {
+        await new Promise((r) => setTimeout(r, 350));
+      }
+      try {
+        const res = await upstreamFetch(apiUrl.toString(), {
+          headers: {
+            'User-Agent': BROWSER_UA,
+            Referer: 'https://gelbooru.com/',
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(timeouts[attempt]),
+        });
+
+        if (res.status === 401 || res.status === 403) {
+          const err = new Error(
+            'gelbooru.com requires a User ID & API Key — add yours in Settings → Accounts.'
+          ) as Error & { authRequired?: boolean };
+          err.authRequired = true;
+          throw err;
+        }
+
+        if (res.status === 429 || res.status >= 500) {
+          lastError = new Error(`gelbooru.com API returned HTTP ${res.status}`);
+          continue;
+        }
+        if (!res.ok) {
+          throw new Error(`gelbooru.com API returned HTTP ${res.status}`);
+        }
+
+        const bodyText = (await res.text()).trim();
+        if (!bodyText) return [];
+
+        let parsedJson: unknown;
+        try {
+          parsedJson = JSON.parse(bodyText);
+        } catch {
+          const lower = bodyText.toLowerCase();
+          if (
+            lower.includes('missing authentication') ||
+            (lower.includes('api_key') && lower.includes('user_id'))
+          ) {
+            const err = new Error(
+              'gelbooru.com requires a valid User ID & API Key — add yours in Settings → Accounts.'
+            ) as Error & { authRequired?: boolean };
+            err.authRequired = true;
+            throw err;
+          }
+          // Transient HTML error page from Gelbooru/CDN -> retry once
+          lastError = new Error('gelbooru.com returned an unexpected response');
+          continue;
+        }
+
+        const posts = parseGelbooruJson(parsedJson);
+        const filtered = filterPostsByExcludedTags(posts, tokens).slice(0, 30);
+        return enrichBooruPostsTagCategoriesFast(filtered);
+      } catch (err) {
+        const typed = err as Error & { authRequired?: boolean };
+        if (typed?.authRequired) throw err;
+        lastError = err;
+      }
+    }
+
+    throw lastError instanceof Error
+      ? lastError
+      : new Error('gelbooru.com request timed out');
   });
-
-  if (res.status === 401 || res.status === 403) {
-    const err = new Error(
-      'gelbooru.com requires a User ID & API Key — add yours in Settings → Accounts.'
-    ) as Error & { authRequired?: boolean };
-    err.authRequired = true;
-    throw err;
-  }
-  if (!res.ok) {
-    throw new Error(`gelbooru.com API returned HTTP ${res.status}`);
-  }
-
-  const bodyText = (await res.text()).trim();
-  if (!bodyText) return [];
-
-  if (
-    bodyText.toLowerCase().includes('missing authentication') ||
-    bodyText.toLowerCase().includes('api_key')
-  ) {
-    const err = new Error(
-      'gelbooru.com requires a valid User ID & API Key — add yours in Settings → Accounts.'
-    ) as Error & { authRequired?: boolean };
-    err.authRequired = true;
-    throw err;
-  }
-
-  let parsedJson: unknown;
-  try {
-    parsedJson = JSON.parse(bodyText);
-  } catch {
-    throw new Error('gelbooru.com returned an unexpected response');
-  }
-
-  const posts = parseGelbooruJson(parsedJson);
-  const filtered = filterPostsByExcludedTags(posts, tokens).slice(0, 30);
-  return enrichBooruPostsTagCategoriesFast(filtered);
 }
 
 async function fetchTbibPosts(
@@ -1667,7 +1741,7 @@ export async function fetchBoardPosts(
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         reject(new Error(`${srcName} timed out`));
-      }, 4800);
+      }, 6800);
       promise.then(
         (val) => {
           clearTimeout(timer);

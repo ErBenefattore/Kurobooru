@@ -470,6 +470,63 @@ export default function App() {
         } else {
           setPosts(data.posts);
           setExpandedTagPosts(new Set());
+
+          // Silently retry transiently failed boards once (e.g. Gelbooru/TBIB hiccup) without wiping loaded posts
+          if (source === 'all') {
+            const transientFailed = (data.sourceStatuses || [])
+              .filter((s) => !s.ok && !s.authRequired)
+              .map((s) => s.source);
+            if (transientFailed.length > 0) {
+              window.setTimeout(() => {
+                if (reqId !== requestIdRef.current || controller.signal.aborted) {
+                  return;
+                }
+                void Promise.all(
+                  transientFailed.map(async (failedSrc) => {
+                    try {
+                      const retryParams = new URLSearchParams({
+                        source: failedSrc,
+                        tags: query,
+                        page: '1',
+                        sort,
+                        blockAi: '0',
+                        ratings,
+                      });
+                      const retryRes = await fetch(
+                        `/api/posts?${retryParams.toString()}`,
+                        {
+                          signal: controller.signal,
+                          headers: buildAuthHeaders(siteAuthRef.current),
+                        }
+                      );
+                      if (!retryRes.ok || reqId !== requestIdRef.current) return;
+                      const retryData = (await retryRes.json()) as PostsResponse;
+                      if (reqId !== requestIdRef.current) return;
+                      const freshStatus = retryData.sourceStatuses?.[0];
+                      if (freshStatus?.ok) {
+                        setSourceStatuses((prev) =>
+                          prev.map((st) =>
+                            st.source === failedSrc ? freshStatus : st
+                          )
+                        );
+                        if (retryData.posts.length > 0) {
+                          setPosts((prev) => {
+                            const existing = new Set(prev.map((p) => p.uid));
+                            const fresh = retryData.posts.filter(
+                              (p) => !existing.has(p.uid)
+                            );
+                            return fresh.length > 0 ? [...prev, ...fresh] : prev;
+                          });
+                        }
+                      }
+                    } catch {
+                      // Ignore background retry errors
+                    }
+                  })
+                );
+              }, 1200);
+            }
+          }
         }
       } catch (err) {
         if ((err as Error).name === 'AbortError') return;
@@ -661,26 +718,48 @@ export default function App() {
     return true;
   }, []);
 
+  // Keep fresh refs so Android back gesture handler never observes stale overlay state
+  const backStateRef = useRef({
+    lightboxIndex,
+    tagMenu,
+    stickySearchOpen,
+    settingsOpen,
+    showFavouritesView,
+  });
+  backStateRef.current = {
+    lightboxIndex,
+    tagMenu,
+    stickySearchOpen,
+    settingsOpen,
+    showFavouritesView,
+  };
+
   // Unified Android hardware/gesture Back handler: overlays -> settings -> favourites -> nested tag search history
   useEffect(() => {
     window.__kurobooruHandleBack = () => {
-      if (lightboxIndex !== null) {
+      const st = backStateRef.current;
+      if (st.lightboxIndex !== null) {
+        triggerHaptic('tap');
         setLightboxIndex(null);
         return true;
       }
-      if (tagMenu !== null) {
+      if (st.tagMenu !== null) {
+        triggerHaptic('tap');
         setTagMenu(null);
         return true;
       }
-      if (stickySearchOpen) {
+      if (st.stickySearchOpen) {
+        triggerHaptic('tap');
         setStickySearchOpen(false);
         return true;
       }
-      if (settingsOpen) {
+      if (st.settingsOpen) {
+        triggerHaptic('tap');
         setSettingsOpen(false);
         return true;
       }
-      if (showFavouritesView) {
+      if (st.showFavouritesView) {
+        triggerHaptic('tap');
         setShowFavouritesView(false);
         return true;
       }
@@ -690,14 +769,7 @@ export default function App() {
       }
       return false;
     };
-  }, [
-    lightboxIndex,
-    tagMenu,
-    stickySearchOpen,
-    settingsOpen,
-    showFavouritesView,
-    handleStepBackQuery,
-  ]);
+  }, [handleStepBackQuery]);
 
   const handleSubmitSearch = (query: string) => {
     triggerHaptic('confirm');
@@ -806,6 +878,56 @@ export default function App() {
       setLightboxIndex(null);
     },
     [activeQuery, navigateQuery]
+  );
+
+  const retryFailedSources = useCallback(
+    async (targetSources?: BoardSource[]) => {
+      const toRetry =
+        targetSources && targetSources.length > 0
+          ? targetSources
+          : sourceStatuses
+              .filter((s) => !s.ok && !s.authRequired)
+              .map((s) => s.source);
+      if (toRetry.length === 0) return;
+      const reqId = requestIdRef.current;
+
+      await Promise.all(
+        toRetry.map(async (failedSrc) => {
+          try {
+            const params = new URLSearchParams({
+              source: failedSrc,
+              tags: effectiveQuery,
+              page: '1',
+              sort: sortOrder,
+              blockAi: '0',
+              ratings: ratingsParam,
+            });
+            const res = await fetch(`/api/posts?${params.toString()}`, {
+              headers: buildAuthHeaders(siteAuthRef.current),
+            });
+            if (!res.ok || reqId !== requestIdRef.current) return;
+            const data = (await res.json()) as PostsResponse;
+            if (reqId !== requestIdRef.current) return;
+            const freshStatus = data.sourceStatuses?.[0];
+            if (freshStatus) {
+              setSourceStatuses((prev) =>
+                prev.map((st) => (st.source === failedSrc ? freshStatus : st))
+              );
+            }
+            if (freshStatus?.ok && data.posts.length > 0) {
+              setPosts((prev) => {
+                const existing = new Set(prev.map((p) => p.uid));
+                const fresh = data.posts.filter((p) => !existing.has(p.uid));
+                return fresh.length > 0 ? [...prev, ...fresh] : prev;
+              });
+            }
+          } catch {
+            // Ignore manual retry errors
+          }
+        })
+      );
+    },
+    [sourceStatuses, effectiveQuery, sortOrder, ratingsParam]
   );
 
   const handleRefresh = () => {
@@ -919,6 +1041,7 @@ export default function App() {
           autoFocusTrigger={searchFocusCounter}
           onCloseStickyOverlay={() => setStickySearchOpen(false)}
           onOpenAccountsSettings={() => openSettings('accounts')}
+          onRetryFailedSources={() => void retryFailedSources()}
         />
 
         <main className="min-h-[65vh] pb-20">

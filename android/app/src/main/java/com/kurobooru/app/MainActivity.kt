@@ -50,6 +50,7 @@ class MainActivity : AppCompatActivity() {
 
     private var customFullscreenView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+    private var backCallback: OnBackPressedCallback? = null
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -254,28 +255,49 @@ class MainActivity : AppCompatActivity() {
         ViewCompat.requestApplyInsets(rootContainer)
     }
 
+    override fun onResume() {
+        super.onResume()
+        // Ensure back gesture callback stays active after returning from background
+        backCallback?.isEnabled = true
+    }
+
     private fun setupBackNavigation() {
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+        val cb = object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (customFullscreenView != null) {
                     exitCustomFullscreenView()
                     return
                 }
-                webView.evaluateJavascript(
-                    "(function(){ return window.__kurobooruHandleBack ? window.__kurobooruHandleBack() : false; })()"
-                ) { result ->
-                    if (result == "true") {
+                val js = """
+                    (function(){
+                        try {
+                            if (typeof window.__kurobooruHandleBack === 'function' && window.__kurobooruHandleBack()) {
+                                return 'true';
+                            }
+                            if (document.querySelector('[role="dialog"], [aria-modal="true"]')) {
+                                window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }));
+                                return 'true';
+                            }
+                        } catch (e) {}
+                        return 'false';
+                    })()
+                """.trimIndent()
+                webView.evaluateJavascript(js) { rawResult ->
+                    val handled = rawResult?.trim()?.trim('"') == "true"
+                    if (handled) {
                         return@evaluateJavascript
                     }
                     if (webView.canGoBack()) {
                         webView.goBack()
                     } else {
-                        isEnabled = false
-                        onBackPressedDispatcher.onBackPressed()
+                        // Minimize app cleanly without permanently disabling OnBackPressedCallback
+                        moveTaskToBack(true)
                     }
                 }
             }
-        })
+        }
+        backCallback = cb
+        onBackPressedDispatcher.addCallback(this, cb)
     }
 
     private inner class NativeBridge {

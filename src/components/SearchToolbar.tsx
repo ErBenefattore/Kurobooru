@@ -63,6 +63,7 @@ interface SearchToolbarProps {
   autoFocusTrigger?: number;
   onCloseStickyOverlay?: () => void;
   onOpenAccountsSettings: () => void;
+  onRetryFailedSources?: () => void;
 }
 
 const SOURCE_NAME: Record<SourceFilter, string> = {
@@ -128,6 +129,7 @@ export function SearchToolbar({
   autoFocusTrigger = 0,
   onCloseStickyOverlay,
   onOpenAccountsSettings,
+  onRetryFailedSources,
 }: SearchToolbarProps) {
   const tokens = parseTagQuery(activeQuery);
   const failedSources = sourceStatuses.filter((s) => !s.ok);
@@ -733,6 +735,16 @@ export function SearchToolbar({
                   <span>Set up in Accounts</span>
                 </button>
               )}
+              {onRetryFailedSources &&
+                failedSources.some((s) => !s.authRequired) && (
+                  <button
+                    type="button"
+                    onClick={onRetryFailedSources}
+                    className="inline-flex items-center gap-1 rounded-full border border-md-outline-variant/60 bg-md-surface-high px-2.5 py-0.5 text-[11px] font-semibold text-md-on-surface hover:border-md-primary/60 hover:text-md-primary transition-colors"
+                  >
+                    <span>Retry</span>
+                  </button>
+                )}
             </div>
           )}
         </div>

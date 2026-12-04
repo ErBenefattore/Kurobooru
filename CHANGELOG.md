@@ -4,6 +4,10 @@ All notable changes and downloadable Android APK builds of **Kurobooru** are doc
 
 ---
 
+## v1.2.3 (versionCode 8)
+- **Fixed Android Swipe-Back in Fullscreen Viewer:** Disabled predictive-back bypass (`enableOnBackInvokedCallback="false"`), stopped permanently disabling `OnBackPressedCallback`, and read live overlay state via ref so swiping back cleanly exits fullscreen image/video view instead of closing the app.
+- **Gelbooru Reliability & Auto-Recovery:** Added `withGelbooruPace` request pacing, 2-attempt retry on transient 429/5xx/timeouts/HTML responses, native `rating:general`/`rating:sensitive` tokens, JSON-first parsing (avoiding false `api_key` errors), 6.8s All Sites deadline, silent 1.2s per-board auto-retry, and a compact **Retry** pill for transiently unavailable boards.
+
 ## v1.2.2 (versionCode 7)
 - **Haptic Feedback Polish:** Enabled crisp haptic feedback when opening videos in fullscreen and on double-tap ±10s seek (including rapid seek bursts).
 - **Scroll-to-Top on Search & Back:** Automatically scrolls back to the top whenever adding/changing tags, stepping back to a previous search, or switching boorus.
