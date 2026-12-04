@@ -30,13 +30,14 @@ class LocalProxyServer(
 
     private val okHttp = OkHttpClient.Builder()
         .dispatcher(Dispatcher().apply {
-            maxRequests = 64
-            maxRequestsPerHost = 16
+            maxRequests = 80
+            maxRequestsPerHost = 20
         })
-        .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
+        .connectionPool(ConnectionPool(20, 5, TimeUnit.MINUTES))
+        .retryOnConnectionFailure(true)
         .followRedirects(false)
         .followSslRedirects(false)
-        .connectTimeout(12, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()

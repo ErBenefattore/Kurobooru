@@ -4,6 +4,11 @@ All notable changes and downloadable Android APK builds of **Kurobooru** are doc
 
 ---
 
+## v1.2.2 (versionCode 7)
+- **Haptic Feedback Polish:** Enabled crisp haptic feedback when opening videos in fullscreen and on double-tap ±10s seek (including rapid seek bursts).
+- **Scroll-to-Top on Search & Back:** Automatically scrolls back to the top whenever adding/changing tags, stepping back to a previous search, or switching boorus.
+- **Much Faster Post Loading:** Aborts stale background video warms/image prefetches immediately on new searches, prioritizes Android `/__relay` API calls, defers background tag-type warmups so they don't compete for sockets, extends posts cache TTL to 3 minutes for instant back-navigation, and caps slow straggler boards at 4.8s in All Sites mode.
+
 ## v1.2.1 (versionCode 6)
 - **Fixed Android Haptic Feedback:** Fixed the WebView JavaScript bridge invocation (`Illegal invocation` on detached bridge method) and upgraded native Android vibration to use Gboard's crisp `VibrationEffect.Composition.PRIMITIVE_CLICK` (API 30+) with `VibrationAttributes.USAGE_TOUCH` (API 33+) and tuned fallback for older motors.
 - **Complete Click Haptics (Except Fullscreen Video):** Haptics now trigger cleanly on selecting tags, favouriting, opening settings/menus, switching boorus, dropdowns, and switches — while intentionally skipping haptics when opening videos in fullscreen.

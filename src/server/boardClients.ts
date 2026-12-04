@@ -366,8 +366,8 @@ interface CachedPosts {
   data: PostsResponse;
 }
 const postsCache = new Map<string, CachedPosts>();
-const POSTS_CACHE_TTL_MS = 45_000;
-const MAX_POSTS_CACHE = 120;
+const POSTS_CACHE_TTL_MS = 180_000;
+const MAX_POSTS_CACHE = 160;
 
 interface CachedTags {
   expiresAt: number;
@@ -649,6 +649,25 @@ async function lookupRemainingTagTypesForBooru(
  * Non-blocking tag category enrichment: applies already-cached tag categories in <1ms
  * and warms uncached tags in the background so /api/posts never stalls waiting on Danbooru.
  */
+let deferredTagWarmTimer: ReturnType<typeof setTimeout> | null = null;
+const deferredTagWarmSet = new Set<string>();
+
+function scheduleDeferredTagWarm(tags: string[]): void {
+  for (const t of tags) {
+    if (deferredTagWarmSet.size >= 100) break;
+    deferredTagWarmSet.add(t);
+  }
+  if (deferredTagWarmTimer !== null || deferredTagWarmSet.size === 0) return;
+  deferredTagWarmTimer = setTimeout(() => {
+    deferredTagWarmTimer = null;
+    const batch = Array.from(deferredTagWarmSet).slice(0, 100);
+    deferredTagWarmSet.clear();
+    if (batch.length > 0) {
+      void lookupTagTypesBatch(batch, 100).catch(() => undefined);
+    }
+  }, 1800);
+}
+
 function enrichBooruPostsTagCategoriesFast(posts: BoardPost[]): BoardPost[] {
   if (posts.length === 0) return posts;
 
@@ -663,15 +682,15 @@ function enrichBooruPostsTagCategoriesFast(posts: BoardPost[]): BoardPost[] {
       const hit = getGlobalTagType(key);
       if (hit !== undefined) {
         cachedMap.set(key, hit);
-      } else if (uncachedTags.length < 300) {
+      } else if (uncachedTags.length < 100) {
         uncachedTags.push(key);
       }
     }
   }
 
-  // Fire-and-forget background warmup for future pages and instant tag drawer opens
+  // Defer background tag-type warmup so it never competes with initial post/image sockets
   if (uncachedTags.length > 0) {
-    void lookupTagTypesBatch(uncachedTags, 300).catch(() => undefined);
+    scheduleDeferredTagWarm(uncachedTags);
   }
 
   if (cachedMap.size === 0) return posts;
@@ -1389,7 +1408,7 @@ async function queryRule34VideoAutocompleteEndpoint(
         Accept: 'application/json,text/plain,*/*',
         'X-Requested-With': 'XMLHttpRequest',
       },
-      signal: AbortSignal.timeout(4500),
+      signal: AbortSignal.timeout(2400),
     });
     if (!res.ok) return [];
     const json = await res.json();
@@ -1640,6 +1659,28 @@ export async function fetchBoardPosts(
         ]
       : [source];
 
+  const withAllSitesDeadline = <T,>(
+    promise: Promise<T>,
+    srcName: BoardSource
+  ): Promise<T> => {
+    if (source !== 'all') return promise;
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`${srcName} timed out`));
+      }, 4800);
+      promise.then(
+        (val) => {
+          clearTimeout(timer);
+          resolve(val);
+        },
+        (err) => {
+          clearTimeout(timer);
+          reject(err);
+        }
+      );
+    });
+  };
+
   const results = await Promise.all(
     targetSources.map(
       async (
@@ -1653,58 +1694,74 @@ export async function fetchBoardPosts(
         try {
           let posts: BoardPost[];
           if (src === 'danbooru') {
-            posts = await fetchDanbooruPosts(
-              rawTags,
-              page,
-              sort,
-              clientAuth?.danbooru,
-              ratingFilter
+            posts = await withAllSitesDeadline(
+              fetchDanbooruPosts(
+                rawTags,
+                page,
+                sort,
+                clientAuth?.danbooru,
+                ratingFilter
+              ),
+              src
             );
           } else if (src === 'paheal') {
-            posts = await fetchPahealPosts(
-              rawTags,
-              page,
-              sort,
-              clientAuth?.paheal
+            posts = await withAllSitesDeadline(
+              fetchPahealPosts(rawTags, page, sort, clientAuth?.paheal),
+              src
             );
           } else if (src === 'gelbooru') {
-            posts = await fetchGelbooruPosts(
-              rawTags,
-              page,
-              sort,
-              clientAuth?.gelbooru,
-              ratingFilter
+            posts = await withAllSitesDeadline(
+              fetchGelbooruPosts(
+                rawTags,
+                page,
+                sort,
+                clientAuth?.gelbooru,
+                ratingFilter
+              ),
+              src
             );
           } else if (src === 'tbib') {
-            posts = await fetchTbibPosts(
-              rawTags,
-              page,
-              sort,
-              clientAuth?.tbib,
-              ratingFilter
+            posts = await withAllSitesDeadline(
+              fetchTbibPosts(
+                rawTags,
+                page,
+                sort,
+                clientAuth?.tbib,
+                ratingFilter
+              ),
+              src
             );
           } else if (src === 'allthefallen') {
-            posts = await fetchAllTheFallenPosts(
-              rawTags,
-              page,
-              sort,
-              clientAuth?.allthefallen,
-              ratingFilter
+            posts = await withAllSitesDeadline(
+              fetchAllTheFallenPosts(
+                rawTags,
+                page,
+                sort,
+                clientAuth?.allthefallen,
+                ratingFilter
+              ),
+              src
             );
           } else if (src === 'rule34video') {
-            posts = await fetchRule34VideoPosts(
-              rawTags,
-              page,
-              sort,
-              clientAuth?.rule34video
+            posts = await withAllSitesDeadline(
+              fetchRule34VideoPosts(
+                rawTags,
+                page,
+                sort,
+                clientAuth?.rule34video
+              ),
+              src
             );
           } else {
-            posts = await fetchRule34Posts(
-              rawTags,
-              page,
-              sort,
-              clientAuth?.rule34,
-              ratingFilter
+            posts = await withAllSitesDeadline(
+              fetchRule34Posts(
+                rawTags,
+                page,
+                sort,
+                clientAuth?.rule34,
+                ratingFilter
+              ),
+              src
             );
           }
           return {

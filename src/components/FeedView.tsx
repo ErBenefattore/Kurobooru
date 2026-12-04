@@ -165,7 +165,6 @@ export function FeedView({
                 </button>
                 <button
                   type="button"
-                  data-no-haptic={post.mediaType === 'video' ? 'true' : undefined}
                   onClick={() => onOpenLightbox(index)}
                   aria-label={`Open full view for ${post.title}`}
                   className="flex h-9 w-9 items-center justify-center rounded-full text-md-on-surface-variant hover:bg-md-surface-high hover:text-md-on-surface focus-visible:outline-2 focus-visible:outline-md-primary transition-colors"

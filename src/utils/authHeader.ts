@@ -131,7 +131,26 @@ const MAX_WARMED_VIDEOS = 120;
 const MAX_CONCURRENT_VIDEO_WARMS = 3;
 let activeVideoWarms = 0;
 const videoWarmQueue: string[] = [];
+const activeWarmControllers = new Map<string, AbortController>();
 const postTagsListeners = new Set<(data: PostTagsResponse) => void>();
+
+/**
+ * Cancels queued image prefetches and in-flight/queued video warms when starting a new search
+ * or switching boards so localhost proxy sockets are immediately free for /api/posts.
+ */
+export function cancelPendingVideoWarms(): void {
+  imagePrefetchQueue.length = 0;
+  videoWarmQueue.length = 0;
+  for (const [scopedUrl, controller] of activeWarmControllers.entries()) {
+    try {
+      controller.abort();
+    } catch {
+      // Ignore abort errors
+    }
+    warmedVideoUrls.delete(scopedUrl);
+  }
+  activeWarmControllers.clear();
+}
 
 export function onWarmedPostTags(
   listener: (data: PostTagsResponse) => void
@@ -156,22 +175,34 @@ function handleWarmResponse(res: Response): Promise<void> {
     .catch(() => undefined);
 }
 
+function runWarmFetch(
+  scopedUrl: string,
+  warmUrl: string,
+  priority: 'high' | 'low'
+): void {
+  activeVideoWarms++;
+  const controller = new AbortController();
+  activeWarmControllers.set(scopedUrl, controller);
+  fetch(warmUrl, { priority, signal: controller.signal } as RequestInit)
+    .then(handleWarmResponse)
+    .catch(() => undefined)
+    .finally(() => {
+      activeWarmControllers.delete(scopedUrl);
+      activeVideoWarms = Math.max(0, activeVideoWarms - 1);
+      pumpVideoWarmQueue();
+    });
+}
+
 function pumpVideoWarmQueue(): void {
   while (
     activeVideoWarms < MAX_CONCURRENT_VIDEO_WARMS &&
     videoWarmQueue.length > 0
   ) {
     // FIFO so top-of-viewport cards warm first instead of being evicted
-    const warmUrl = videoWarmQueue.shift();
-    if (!warmUrl) continue;
-    activeVideoWarms++;
-    fetch(warmUrl, { priority: 'low' } as RequestInit)
-      .then(handleWarmResponse)
-      .catch(() => undefined)
-      .finally(() => {
-        activeVideoWarms = Math.max(0, activeVideoWarms - 1);
-        pumpVideoWarmQueue();
-      });
+    const scopedUrl = videoWarmQueue.shift();
+    if (!scopedUrl) continue;
+    const warmUrl = scopedUrl.replace(/^\/api\/video\?/, '/api/video-warm?');
+    runWarmFetch(scopedUrl, warmUrl, 'low');
   }
 }
 
@@ -209,21 +240,15 @@ export function warmVideoStream(
   const warmUrl = scopedUrl.replace(/^\/api\/video\?/, '/api/video-warm?');
 
   if (urgent && activeVideoWarms < MAX_CONCURRENT_VIDEO_WARMS + 1) {
-    activeVideoWarms++;
-    fetch(warmUrl, { priority: 'high' } as RequestInit)
-      .then(handleWarmResponse)
-      .catch(() => undefined)
-      .finally(() => {
-        activeVideoWarms = Math.max(0, activeVideoWarms - 1);
-        pumpVideoWarmQueue();
-      });
+    runWarmFetch(scopedUrl, warmUrl, 'high');
     return;
   }
 
   if (videoWarmQueue.length >= 24) {
-    videoWarmQueue.shift();
+    const evicted = videoWarmQueue.shift();
+    if (evicted) warmedVideoUrls.delete(evicted);
   }
-  videoWarmQueue.push(warmUrl);
+  videoWarmQueue.push(scopedUrl);
   pumpVideoWarmQueue();
 }
 

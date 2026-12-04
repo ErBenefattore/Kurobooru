@@ -209,7 +209,8 @@ export function installAndroidApiShim(): void {
         redirect,
       }),
       signal: init?.signal ?? undefined,
-    });
+      priority: 'high',
+    } as RequestInit);
 
     const upstreamStatus = Number.parseInt(
       relayRes.headers.get('X-Relay-Status') || String(relayRes.status),

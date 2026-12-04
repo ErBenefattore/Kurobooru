@@ -34,7 +34,11 @@ import {
   detectAndroidSystemAccentColor,
   generateM3DarkPaletteFromHex,
 } from './utils/m3Theme';
-import { buildAuthHeaders, onWarmedPostTags } from './utils/authHeader';
+import {
+  buildAuthHeaders,
+  cancelPendingVideoWarms,
+  onWarmedPostTags,
+} from './utils/authHeader';
 import {
   installGlobalInteractionHaptics,
   setHapticsConfig,
@@ -308,6 +312,7 @@ export default function App() {
       setTagMenu(null);
       setLightboxIndex(null);
       setStickySearchOpen(false);
+      window.scrollTo({ top: 0, behavior: 'auto' });
     };
 
     window.addEventListener('popstate', onPopState);
@@ -427,6 +432,7 @@ export default function App() {
       if (append) {
         setIsLoadingMore(true);
       } else {
+        cancelPendingVideoWarms();
         setIsLoading(true);
         setError(null);
       }
@@ -629,6 +635,7 @@ export default function App() {
     if (next === current) return;
     setQueryHistory((prev) => [...prev.slice(-39), current]);
     setActiveQuery(next);
+    window.scrollTo({ top: 0, behavior: 'auto' });
     try {
       window.history.pushState({ kurobooruQuery: next }, '');
     } catch {
@@ -645,6 +652,7 @@ export default function App() {
     setTagMenu(null);
     setLightboxIndex(null);
     setStickySearchOpen(false);
+    window.scrollTo({ top: 0, behavior: 'auto' });
     try {
       window.history.replaceState({ kurobooruQuery: previous }, '');
     } catch {
@@ -856,6 +864,7 @@ export default function App() {
             setTagMenu(null);
             setLightboxIndex(null);
             setStickySearchOpen(false);
+            window.scrollTo({ top: 0, behavior: 'auto' });
           }}
           onRefresh={handleRefresh}
           onOpenSettings={() => openSettings('general')}
