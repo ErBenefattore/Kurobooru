@@ -1176,7 +1176,7 @@ async function fetchGelbooruPosts(
     apiUrl.searchParams.set('tags', queryParts.join(' '));
   }
 
-  return withGelbooruPace(220, async () => {
+  return withGelbooruPace(80, async () => {
     let lastError: unknown = null;
     const timeouts = [5000, 6500];
 

@@ -4,6 +4,10 @@ All notable changes and downloadable Android APK builds of **Kurobooru** are doc
 
 ---
 
+## v1.2.5 (versionCode 10)
+- **Fixed Double Vibration on Back Gesture:** Removed the app-side haptic tap in `__kurobooruHandleBack` so Android's system back gesture only triggers the OS haptic once (tapping outside the image in fullscreen still triggers normal tap feedback).
+- **Faster Gelbooru Loading:** Enabled direct CDN image loading for `img*.gelbooru.com` (with automatic `/api/image` fallback) and reduced Gelbooru API pacing delay from 220ms to 80ms.
+
 ## v1.2.4 (versionCode 9)
 - **Faster First-Boot Image Loading:** Kept staged preview-first loading active for above-the-fold priority cards, prioritized top cards in a 2-slot full-resolution upgrade queue, and released queued slots when cards scroll out of view.
 - **Eliminated Black Placeholder & Scroll Flashes:** Awaited `img.decode()` before revealing full-resolution images and kept the preview placeholder painted underneath during the 240ms crossfade while preserving `aspectRatio`.

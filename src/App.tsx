@@ -739,32 +739,26 @@ export default function App() {
     window.__kurobooruHandleBack = () => {
       const st = backStateRef.current;
       if (st.lightboxIndex !== null) {
-        triggerHaptic('tap');
         setLightboxIndex(null);
         return true;
       }
       if (st.tagMenu !== null) {
-        triggerHaptic('tap');
         setTagMenu(null);
         return true;
       }
       if (st.stickySearchOpen) {
-        triggerHaptic('tap');
         setStickySearchOpen(false);
         return true;
       }
       if (st.settingsOpen) {
-        triggerHaptic('tap');
         setSettingsOpen(false);
         return true;
       }
       if (st.showFavouritesView) {
-        triggerHaptic('tap');
         setShowFavouritesView(false);
         return true;
       }
       if (queryHistoryRef.current.length > 0) {
-        triggerHaptic('tap');
         return handleStepBackQuery();
       }
       return false;
