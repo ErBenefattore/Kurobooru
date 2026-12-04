@@ -381,6 +381,7 @@ export function LightboxModal({
                 fallbackSrc={post.previewUrl}
                 placeholderSrc={post.previewUrl}
                 alt={post.title}
+                immediate
                 priority
                 loadingMinHeightClass=""
                 containerClassName="bg-transparent"

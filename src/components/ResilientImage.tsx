@@ -52,6 +52,7 @@ interface ResilientImageProps {
   loadingMinHeightClass?: string;
   aspectRatio?: number | null;
   priority?: boolean;
+  immediate?: boolean;
   onImageClick?: () => void;
   onPrefetch?: () => void;
   imageAriaLabel?: string;
@@ -69,6 +70,7 @@ export function ResilientImage({
   loadingMinHeightClass = 'min-h-[180px]',
   aspectRatio = null,
   priority = false,
+  immediate = false,
   onImageClick,
   onPrefetch,
   imageAriaLabel,
@@ -111,7 +113,7 @@ export function ResilientImage({
   const hasStagedPlaceholder = Boolean(
     resolvedPlaceholder && placeholderSrc && placeholderSrc !== src
   );
-  const needsStagedUpgrade = hasStagedPlaceholder;
+  const needsStagedUpgrade = hasStagedPlaceholder && !immediate;
 
   const [inView, setInView] = useState(!needsStagedUpgrade || priority);
   const [upgradeReady, setUpgradeReady] = useState(!needsStagedUpgrade);
@@ -130,7 +132,7 @@ export function ResilientImage({
     setPlaceholderLoaded(false);
     setPlaceholderDismissed(false);
     const staged = Boolean(
-      resolvedPlaceholder && placeholderSrc && placeholderSrc !== src
+      resolvedPlaceholder && placeholderSrc && placeholderSrc !== src && !immediate
     );
     setInView(!staged || priority);
     setUpgradeReady(!staged);
@@ -141,7 +143,7 @@ export function ResilientImage({
     } else {
       setLoaded(false);
     }
-  }, [src, fallbackSrc, placeholderSrc, resolvedPlaceholder, priority]);
+  }, [src, fallbackSrc, placeholderSrc, resolvedPlaceholder, priority, immediate]);
 
   // Only start downloading heavy full-size upgrades when the card is near/in the viewport;
   // if a card scrolls out of view before its slot is granted, release the queued slot.

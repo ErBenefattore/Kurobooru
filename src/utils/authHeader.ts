@@ -67,8 +67,7 @@ export function resolveDirectCdnImageUrl(proxyUrl?: string | null): string | nul
     if (
       target.protocol === 'https:' &&
       ((source === 'danbooru' && host === 'cdn.donmai.us') ||
-        (source === 'tbib' && host === 'tbib.org') ||
-        (source === 'gelbooru' && /^img\d*\.gelbooru\.com$/.test(host)))
+        (source === 'tbib' && host === 'tbib.org'))
     ) {
       return rawUrl;
     }

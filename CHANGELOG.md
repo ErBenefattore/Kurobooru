@@ -4,6 +4,9 @@ All notable changes and downloadable Android APK builds of **Kurobooru** are doc
 
 ---
 
+## v1.2.6 (versionCode 11)
+- **Instant Fullscreen Loading & Gelbooru Image Fix:** Removed direct `no-referrer` hotlinking for `img*.gelbooru.com` (which required a `Referer` header and caused a failed round-trip before falling back to `/api/image`), and added `immediate` mode to `ResilientImage` in `LightboxModal` so fullscreen images bypass the feed's 2-slot queue and start loading immediately.
+
 ## v1.2.5 (versionCode 10)
 - **Fixed Double Vibration on Back Gesture:** Removed the app-side haptic tap in `__kurobooruHandleBack` so Android's system back gesture only triggers the OS haptic once (tapping outside the image in fullscreen still triggers normal tap feedback).
 - **Faster Gelbooru Loading:** Enabled direct CDN image loading for `img*.gelbooru.com` (with automatic `/api/image` fallback) and reduced Gelbooru API pacing delay from 220ms to 80ms.
