@@ -1,0 +1,444 @@
+package com.kurobooru.app
+
+import android.annotation.SuppressLint
+import android.app.Dialog
+import android.app.DownloadManager
+import android.content.Intent
+import android.graphics.Color
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.DownloadListener
+import android.webkit.JavascriptInterface
+import android.webkit.URLUtil
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONObject
+import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var rootContainer: FrameLayout
+    private lateinit var webView: WebView
+    private var proxyServer: LocalProxyServer? = null
+    private var serverPort: Int = PREFERRED_PORT
+
+    private var customFullscreenView: View? = null
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        @Suppress("DEPRECATION")
+        window.statusBarColor = Color.parseColor("#0D1510")
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = Color.parseColor("#0D1510")
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+
+        val accentHex = readAndroidDynamicAccentHex()
+        val realWebViewUa = try {
+            WebSettings.getDefaultUserAgent(this)
+        } catch (_: Exception) {
+            null
+        }
+        startLocalProxy(accentHex, realWebViewUa)
+
+        rootContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#0D1510"))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        webView = WebView(this).apply {
+            setBackgroundColor(Color.parseColor("#0D1510"))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }
+
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, insets ->
+            val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            if (customFullscreenView == null) {
+                view.setPadding(
+                    sysBars.left,
+                    sysBars.top,
+                    sysBars.right,
+                    maxOf(sysBars.bottom, ime.bottom)
+                )
+            } else {
+                view.setPadding(0, 0, 0, 0)
+            }
+            WindowInsetsCompat.CONSUMED
+        }
+
+        configureWebView(webView)
+        rootContainer.addView(webView)
+        setContentView(rootContainer)
+
+        setupBackNavigation()
+
+        if (savedInstanceState != null) {
+            webView.restoreState(savedInstanceState)
+        } else {
+            webView.loadUrl("http://127.0.0.1:$serverPort/")
+        }
+    }
+
+    private fun startLocalProxy(accentHex: String?, webViewUserAgent: String?) {
+        for (candidatePort in PREFERRED_PORT..(PREFERRED_PORT + 10)) {
+            val candidate = LocalProxyServer(applicationContext, candidatePort, accentHex, webViewUserAgent)
+            try {
+                candidate.start(60_000, false)
+                proxyServer = candidate
+                serverPort = candidatePort
+                return
+            } catch (_: Exception) {
+                try {
+                    candidate.stop()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        val fallback = LocalProxyServer(applicationContext, 0, accentHex, webViewUserAgent)
+        fallback.start(60_000, false)
+        proxyServer = fallback
+        serverPort = fallback.listeningPort
+    }
+
+    private fun readAndroidDynamicAccentHex(): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
+        return try {
+            val colorInt = ContextCompat.getColor(this, android.R.color.system_accent1_500)
+            String.format("#%06X", 0xFFFFFF and colorInt)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun configureWebView(view: WebView) {
+        view.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            mediaPlaybackRequiresUserGesture = false
+            allowFileAccess = false
+            allowContentAccess = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            builtInZoomControls = false
+            displayZoomControls = false
+            setSupportZoom(false)
+            cacheMode = WebSettings.LOAD_DEFAULT
+        }
+
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
+        view.addJavascriptInterface(NativeBridge(), "KurobooruNative")
+
+        view.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                wv: WebView?,
+                request: WebResourceRequest?
+            ): Boolean {
+                val uri = request?.url ?: return false
+                val host = uri.host ?: return false
+                if (host == "127.0.0.1" && uri.port == serverPort) {
+                    return false
+                }
+                // Open external board/post links in the user's browser
+                if (uri.scheme == "http" || uri.scheme == "https") {
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, uri))
+                    } catch (_: Exception) {
+                    }
+                    return true
+                }
+                return false
+            }
+        }
+
+        view.webChromeClient = object : WebChromeClient() {
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                if (view == null) return
+                if (customFullscreenView != null) {
+                    callback?.onCustomViewHidden()
+                    return
+                }
+                customFullscreenView = view
+                customViewCallback = callback
+                rootContainer.setPadding(0, 0, 0, 0)
+                rootContainer.addView(
+                    view,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                )
+                webView.visibility = View.GONE
+                WindowInsetsControllerCompat(window, window.decorView).apply {
+                    hide(WindowInsetsCompat.Type.systemBars())
+                    systemBarsBehavior =
+                        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                }
+            }
+
+            override fun onHideCustomView() {
+                exitCustomFullscreenView()
+            }
+        }
+
+        view.setDownloadListener(DownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+            try {
+                val req = DownloadManager.Request(Uri.parse(url))
+                req.setMimeType(mimeType)
+                req.addRequestHeader("User-Agent", userAgent)
+                val filename = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                req.setTitle(filename)
+                req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename)
+                val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
+                dm.enqueue(req)
+                Toast.makeText(this, "Downloading $filename", Toast.LENGTH_SHORT).show()
+            } catch (_: Exception) {
+                Toast.makeText(this, "Unable to start download", Toast.LENGTH_SHORT).show()
+            }
+        })
+    }
+
+    private fun exitCustomFullscreenView() {
+        val fsView = customFullscreenView ?: return
+        rootContainer.removeView(fsView)
+        customFullscreenView = null
+        customViewCallback?.onCustomViewHidden()
+        customViewCallback = null
+        webView.visibility = View.VISIBLE
+        WindowInsetsControllerCompat(window, window.decorView)
+            .show(WindowInsetsCompat.Type.systemBars())
+        ViewCompat.requestApplyInsets(rootContainer)
+    }
+
+    private fun setupBackNavigation() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (customFullscreenView != null) {
+                    exitCustomFullscreenView()
+                    return
+                }
+                webView.evaluateJavascript(
+                    "(function(){ return window.__kurobooruHandleBack ? window.__kurobooruHandleBack() : false; })()"
+                ) { result ->
+                    if (result == "true") {
+                        return@evaluateJavascript
+                    }
+                    if (webView.canGoBack()) {
+                        webView.goBack()
+                    } else {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
+                }
+            }
+        })
+    }
+
+    private inner class NativeBridge {
+        @JavascriptInterface
+        fun openSiteVerification(url: String, siteId: String) {
+            val normSite = siteId.trim().lowercase()
+            if (normSite !in UrlSafety.VALID_BOARD_SOURCES) return
+            if (!UrlSafety.isAllowedMediaUrl(url, normSite)) return
+            runOnUiThread {
+                showSiteVerificationDialog(url, normSite)
+            }
+        }
+
+        @JavascriptInterface
+        fun vibrate(durationMs: Int, amplitude: Int) {
+            val clampedMs = durationMs.coerceIn(1, 40).toLong()
+            val clampedAmp = amplitude.coerceIn(1, 255)
+            try {
+                val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val vm = getSystemService(VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                    vm?.defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    getSystemService(VIBRATOR_SERVICE) as? Vibrator
+                }
+                if (vibrator != null && vibrator.hasVibrator()) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        val amp = if (vibrator.hasAmplitudeControl()) {
+                            clampedAmp
+                        } else {
+                            VibrationEffect.DEFAULT_AMPLITUDE
+                        }
+                        vibrator.vibrate(VibrationEffect.createOneShot(clampedMs, amp))
+                    } else {
+                        @Suppress("DEPRECATION")
+                        vibrator.vibrate(clampedMs)
+                    }
+                    return
+                }
+            } catch (_: Exception) {
+            }
+            // Fallback to system keyboard tap haptic if hardware Vibrator call fails
+            runOnUiThread {
+                try {
+                    webView.performHapticFeedback(
+                        HapticFeedbackConstants.KEYBOARD_TAP,
+                        HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun showSiteVerificationDialog(url: String, siteId: String) {
+        val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val density = resources.displayMetrics.density
+        val padH = (16 * density).toInt()
+        val padV = (12 * density).toInt()
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0D1510"))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#141F18"))
+            setPadding(padH, padV, padH, padV)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val titleView = TextView(this).apply {
+            text = "Complete verification, then tap Done"
+            setTextColor(Color.parseColor("#E2EDE5"))
+            textSize = 14f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val doneBtn = Button(this).apply {
+            text = "Done"
+            isAllCaps = false
+            setTextColor(Color.parseColor("#0D1510"))
+            setBackgroundColor(Color.parseColor("#8BD5A1"))
+            setPadding((14 * density).toInt(), (6 * density).toInt(), (14 * density).toInt(), (6 * density).toInt())
+            setOnClickListener { dialog.dismiss() }
+        }
+
+        header.addView(titleView)
+        header.addView(doneBtn)
+
+        val authWebView = WebView(this).apply {
+            setBackgroundColor(Color.parseColor("#0D1510"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
+            settings.cacheMode = WebSettings.LOAD_DEFAULT
+        }
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(authWebView, true)
+
+        authWebView.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, loadedUrl: String?) {
+                super.onPageFinished(view, loadedUrl)
+                CookieManager.getInstance().flush()
+                val title = view?.title ?: ""
+                if (title.isNotBlank() && !title.contains("Verification", ignoreCase = true)) {
+                    titleView.text = "Verified — tap Done to save"
+                }
+            }
+        }
+
+        root.addView(header)
+        root.addView(authWebView)
+        dialog.setContentView(root)
+
+        dialog.setOnDismissListener {
+            try {
+                CookieManager.getInstance().flush()
+                val cookie = CookieManager.getInstance().getCookie(url)?.trim() ?: ""
+                if (cookie.isNotEmpty()) {
+                    val js = "window.__kurobooruOnSiteVerified && window.__kurobooruOnSiteVerified(${JSONObject.quote(siteId)}, ${JSONObject.quote(cookie)});"
+                    webView.evaluateJavascript(js, null)
+                }
+            } catch (_: Exception) {
+            } finally {
+                try {
+                    authWebView.destroy()
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        dialog.show()
+        authWebView.loadUrl(url)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        webView.saveState(outState)
+    }
+
+    override fun onDestroy() {
+        proxyServer?.stop()
+        proxyServer = null
+        webView.destroy()
+        super.onDestroy()
+    }
+
+    companion object {
+        private const val PREFERRED_PORT = 18421
+    }
+}

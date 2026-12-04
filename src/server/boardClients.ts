@@ -1,0 +1,3178 @@
+type FetchFn = typeof globalThis.fetch;
+let upstreamFetchImpl: FetchFn = (input, init) => globalThis.fetch(input, init);
+
+export function setUpstreamFetch(fn: FetchFn): void {
+  upstreamFetchImpl = fn;
+}
+
+function upstreamFetch(
+  input: Parameters<FetchFn>[0],
+  init?: Parameters<FetchFn>[1]
+): ReturnType<FetchFn> {
+  return upstreamFetchImpl(input, init);
+}
+
+function readEnv(key: string): string {
+  if (typeof process === 'undefined' || !process.env) return '';
+  return process.env[key] || '';
+}
+
+function hashShortHex(input: string, len = 16): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193);
+    h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b);
+  }
+  const hex =
+    ((h1 >>> 0).toString(16).padStart(8, '0') +
+      (h2 >>> 0).toString(16).padStart(8, '0'));
+  return hex.slice(0, len);
+}
+
+function encodeBase64Utf8(str: string): string {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(str, 'utf8').toString('base64');
+  }
+  const bytes = new TextEncoder().encode(str);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+import type {
+  AuthStatusResponse,
+  BoardAuthMap,
+  BoardPost,
+  BoardSource,
+  CategorizedTags,
+  PostsResponse,
+  PostTagsResponse,
+  RatingFilterSettings,
+  SiteCredentials,
+  SortOrder,
+  SourceFilter,
+  SourceStatus,
+  TagSuggestionsResponse,
+  VideoQualitiesResponse,
+} from '../types/post';
+import {
+  ALL_RATINGS_ENABLED,
+  filterAiPosts,
+  filterPostsByExcludedTags,
+  filterPostsByRatings,
+  interleavePosts,
+  mergeAndSortTagSuggestions,
+  parseTagQuery,
+  serializeRatingFilter,
+} from '../utils/tagQuery';
+import {
+  categorizeTagsFromTypeMap,
+  classifyFlatTags,
+  deriveBooruHighResCandidates,
+  deriveBooruVideoCandidates,
+  extractRule34VideoQualities,
+  isAllowedMediaUrl,
+  normalizeKeyPairCredentials,
+  parseAllTheFallenAutocompleteJson,
+  parseAllTheFallenPostsJson,
+  parseBooruTagTypesXmlToMap,
+  parseDanbooruAutocompleteJson,
+  parseDanbooruPostsJson,
+  parseDanbooruTagTypesJson,
+  parseGelbooruAutocompleteJson,
+  parseGelbooruJson,
+  parsePahealAutocompleteJson,
+  parsePahealXml,
+  parseRule34AutocompleteJson,
+  parseRule34VideoAutocompleteJson,
+  parseRule34VideoDetailTags,
+  parseRule34VideoListHtml,
+  parseRule34XxxJson,
+  parseTbibAutocompleteJson,
+  parseTbibTagListHtml,
+  parseTbibTagsXml,
+  parseTbibXml,
+  pickQualityVariant,
+  type ParsedVideoQuality,
+  type RawTagSuggestion,
+} from './urlSafety';
+
+const BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const DANBOORU_UA = 'Kurobooru/1.0 (multi-board browser)';
+
+export const REFERER_BY_SOURCE: Record<BoardSource, string> = {
+  danbooru: 'https://danbooru.donmai.us/',
+  paheal: 'https://rule34.paheal.net/',
+  rule34: 'https://rule34.xxx/',
+  gelbooru: 'https://gelbooru.com/',
+  tbib: 'https://tbib.org/',
+  allthefallen: 'https://booru.allthefallen.moe/',
+  rule34video: 'https://rule34video.com/',
+};
+
+// ── Server + Client Credential Resolution (never logs or exposes secret values) ──
+
+function getServerDanbooruCreds(): { username: string; apiKey: string } | null {
+  const username = (
+    readEnv('DANBOORU_USERNAME') ||
+    readEnv('DANBOORU_LOGIN') ||
+    ''
+  ).trim();
+  const apiKey = readEnv('DANBOORU_API_KEY').trim();
+  return username && apiKey ? { username, apiKey } : null;
+}
+
+function getServerPahealCreds(): { username?: string; authToken?: string } | null {
+  const username = readEnv('PAHEAL_USERNAME').trim() || undefined;
+  const authToken = (
+    readEnv('PAHEAL_AUTH_TOKEN') ||
+    readEnv('PAHEAL_COOKIE') ||
+    ''
+  ).trim() || undefined;
+  return username || authToken ? { username, authToken } : null;
+}
+
+function getServerRule34Creds(): { apiKey: string; userId: string } | null {
+  const rawKey =
+    readEnv('RULE34_API_KEY') ||
+    readEnv('R34_API_KEY') ||
+    readEnv('RULE34_KEY') ||
+    readEnv('RULE34_CREDENTIALS') ||
+    '';
+  const rawUser =
+    readEnv('RULE34_USER_ID') ||
+    readEnv('R34_USER_ID') ||
+    readEnv('RULE34_UID') ||
+    readEnv('RULE34_USER') ||
+    '';
+  return normalizeKeyPairCredentials(rawKey, rawUser);
+}
+
+function getServerGelbooruCreds(): { apiKey: string; userId: string } | null {
+  const rawKey =
+    readEnv('GELBOORU_API_KEY') ||
+    readEnv('GELBOORU_KEY') ||
+    readEnv('GELBOORU_CREDENTIALS') ||
+    '';
+  const rawUser =
+    readEnv('GELBOORU_USER_ID') ||
+    readEnv('GELBOORU_UID') ||
+    readEnv('GELBOORU_USER') ||
+    '';
+  return normalizeKeyPairCredentials(rawKey, rawUser);
+}
+
+function getServerTbibCreds(): {
+  apiKey?: string;
+  userId?: string;
+  authToken?: string;
+} | null {
+  const pair = normalizeKeyPairCredentials(
+    readEnv('TBIB_API_KEY') || readEnv('TBIB_KEY') || readEnv('TBIB_CREDENTIALS'),
+    readEnv('TBIB_USER_ID') || readEnv('TBIB_UID') || readEnv('TBIB_USER')
+  );
+  const authToken = (
+    readEnv('TBIB_COOKIE') ||
+    readEnv('TBIB_AUTH_TOKEN') ||
+    ''
+  ).trim() || undefined;
+  if (!pair && !authToken) return null;
+  return { apiKey: pair?.apiKey, userId: pair?.userId, authToken };
+}
+
+function getServerAllTheFallenCreds(): {
+  username?: string;
+  apiKey?: string;
+  authToken?: string;
+} | null {
+  const username = (
+    readEnv('ATF_USERNAME') ||
+    readEnv('ALLTHEFALLEN_USERNAME') ||
+    readEnv('ATF_LOGIN') ||
+    ''
+  ).trim() || undefined;
+  const apiKey = (
+    readEnv('ATF_API_KEY') ||
+    readEnv('ALLTHEFALLEN_API_KEY') ||
+    ''
+  ).trim() || undefined;
+  const authToken = (
+    readEnv('ATF_COOKIE') ||
+    readEnv('ALLTHEFALLEN_COOKIE') ||
+    readEnv('ATF_AUTH_TOKEN') ||
+    ''
+  ).trim() || undefined;
+  return (username && apiKey) || authToken
+    ? { username, apiKey, authToken }
+    : null;
+}
+
+function getServerRule34VideoCreds(): { username?: string; authToken?: string } | null {
+  const username = readEnv('RULE34VIDEO_USERNAME').trim() || undefined;
+  const authToken = (
+    readEnv('RULE34VIDEO_AUTH_TOKEN') ||
+    readEnv('RULE34VIDEO_COOKIE') ||
+    ''
+  ).trim() || undefined;
+  return username || authToken ? { username, authToken } : null;
+}
+
+export function getServerAuthStatus(): AuthStatusResponse {
+  return {
+    serverConfigured: {
+      danbooru: Boolean(getServerDanbooruCreds()),
+      paheal: Boolean(getServerPahealCreds()),
+      rule34: Boolean(getServerRule34Creds()),
+      gelbooru: Boolean(getServerGelbooruCreds()),
+      tbib: Boolean(getServerTbibCreds()),
+      allthefallen: Boolean(getServerAllTheFallenCreds()),
+      rule34video: Boolean(getServerRule34VideoCreds()),
+    },
+  };
+}
+
+function resolveDanbooruAuth(
+  client?: SiteCredentials
+): { username: string; apiKey: string } | null {
+  const cUser = client?.username?.trim() || client?.userId?.trim() || '';
+  const cKey = client?.apiKey?.trim() || client?.authToken?.trim() || '';
+  if (cUser && cKey) return { username: cUser, apiKey: cKey };
+  return getServerDanbooruCreds();
+}
+
+function resolvePahealAuth(
+  client?: SiteCredentials
+): { username?: string; authToken?: string } | null {
+  const cUser = client?.username?.trim() || client?.userId?.trim() || undefined;
+  const cToken = client?.authToken?.trim() || client?.apiKey?.trim() || undefined;
+  if (cUser || cToken) return { username: cUser, authToken: cToken };
+  return getServerPahealCreds();
+}
+
+function resolveRule34Auth(
+  client?: SiteCredentials
+): { apiKey: string; userId: string } | null {
+  const fromClient = normalizeKeyPairCredentials(
+    client?.apiKey || client?.authToken,
+    client?.userId || client?.username
+  );
+  if (fromClient) return fromClient;
+  return getServerRule34Creds();
+}
+
+function resolveGelbooruAuth(
+  client?: SiteCredentials
+): { apiKey: string; userId: string } | null {
+  const fromClient = normalizeKeyPairCredentials(
+    client?.apiKey || client?.authToken,
+    client?.userId || client?.username
+  );
+  if (fromClient) return fromClient;
+  return getServerGelbooruCreds();
+}
+
+function resolveTbibAuth(client?: SiteCredentials): {
+  apiKey?: string;
+  userId?: string;
+  authToken?: string;
+} | null {
+  const pair = normalizeKeyPairCredentials(
+    client?.apiKey,
+    client?.userId || client?.username
+  );
+  const authToken = client?.authToken?.trim() || undefined;
+  if (pair || authToken) {
+    return { apiKey: pair?.apiKey, userId: pair?.userId, authToken };
+  }
+  return getServerTbibCreds();
+}
+
+function resolveAllTheFallenAuth(client?: SiteCredentials): {
+  username?: string;
+  apiKey?: string;
+  authToken?: string;
+} | null {
+  const username = client?.username?.trim() || client?.userId?.trim() || undefined;
+  const apiKey = client?.apiKey?.trim() || undefined;
+  const authToken = client?.authToken?.trim() || undefined;
+  if ((username && apiKey) || authToken) {
+    return { username, apiKey, authToken };
+  }
+  return getServerAllTheFallenCreds();
+}
+
+function resolveRule34VideoAuth(
+  client?: SiteCredentials
+): { username?: string; authToken?: string } | null {
+  const cUser = client?.username?.trim() || undefined;
+  const cToken = client?.authToken?.trim() || client?.apiKey?.trim() || undefined;
+  if (cUser || cToken) return { username: cUser, authToken: cToken };
+  return getServerRule34VideoCreds();
+}
+
+function authFingerprint(auth?: BoardAuthMap): string {
+  if (!auth) return 'anon';
+  const keys = Object.keys(auth).sort();
+  if (keys.length === 0) return 'anon';
+  const hash = hashShortHex(JSON.stringify(auth), 12);
+  return `auth:${hash}`;
+}
+
+function sanitizeCookieHeader(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw
+    .replace(/[\r\n]/g, '')
+    .trim()
+    .replace(/^cookie\s*:\s*/i, '')
+    .trim();
+  if (!cleaned) return undefined;
+  return cleaned.includes('=') ? cleaned : `shm_session=${cleaned}`;
+}
+
+// ── Caches (Resolved URLs, Posts, Tags, Post Detail Tags, Image Byte LRU) ──
+
+const resolvedMediaCache = new Map<string, { url: string; expiresAt: number }>();
+const MAX_RESOLVED_CACHE = 1500;
+const RESOLVED_MEDIA_TTL_MS = 10 * 60 * 1000;
+
+function getResolvedCache(key: string): string | undefined {
+  const hit = resolvedMediaCache.get(key);
+  if (!hit) return undefined;
+  if (hit.expiresAt <= Date.now()) {
+    resolvedMediaCache.delete(key);
+    return undefined;
+  }
+  return hit.url;
+}
+
+function setResolvedCache(key: string, url: string): void {
+  if (resolvedMediaCache.size >= MAX_RESOLVED_CACHE) {
+    const firstKey = resolvedMediaCache.keys().next().value;
+    if (firstKey !== undefined) resolvedMediaCache.delete(firstKey);
+  }
+  resolvedMediaCache.set(key, {
+    url,
+    expiresAt: Date.now() + RESOLVED_MEDIA_TTL_MS,
+  });
+}
+
+interface CachedPosts {
+  expiresAt: number;
+  data: PostsResponse;
+}
+const postsCache = new Map<string, CachedPosts>();
+const POSTS_CACHE_TTL_MS = 45_000;
+const MAX_POSTS_CACHE = 120;
+
+interface CachedTags {
+  expiresAt: number;
+  data: TagSuggestionsResponse;
+}
+const tagsCache = new Map<string, CachedTags>();
+const TAGS_CACHE_TTL_MS = 120_000;
+const MAX_TAGS_CACHE = 300;
+
+interface CachedPostTags {
+  expiresAt: number;
+  data: PostTagsResponse;
+}
+const postTagsCache = new Map<string, CachedPostTags>();
+const POST_TAGS_CACHE_TTL_MS = 30 * 60 * 1000;
+const MAX_POST_TAGS_CACHE = 600;
+
+// Global tag-category cache (0=general, 1=artist, 3=copyright, 4=character, 5=meta)
+const globalTagTypeCache = new Map<string, { type: number; expiresAt: number }>();
+const TAG_TYPE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_TAG_TYPE_CACHE = 20_000;
+
+function getGlobalTagType(tagLower: string): number | undefined {
+  const hit = globalTagTypeCache.get(tagLower);
+  if (!hit) return undefined;
+  if (hit.expiresAt <= Date.now()) {
+    globalTagTypeCache.delete(tagLower);
+    return undefined;
+  }
+  return hit.type;
+}
+
+function setGlobalTagType(tagLower: string, type: number): void {
+  if (!tagLower || !Number.isFinite(type)) return;
+  if (globalTagTypeCache.size >= MAX_TAG_TYPE_CACHE) {
+    const oldest = globalTagTypeCache.keys().next().value;
+    if (oldest !== undefined) globalTagTypeCache.delete(oldest);
+  }
+  globalTagTypeCache.set(tagLower, {
+    type,
+    expiresAt: Date.now() + TAG_TYPE_CACHE_TTL_MS,
+  });
+}
+
+const TAG_CATEGORY_TO_CODE: Record<string, number> = {
+  general: 0,
+  tag: 0,
+  artist: 1,
+  copyright: 3,
+  character: 4,
+  meta: 5,
+  metadata: 5,
+};
+
+async function lookupTagTypesBatch(
+  tags: string[],
+  maxUncached = 400
+): Promise<Map<string, number>> {
+  const result = new Map<string, number>();
+  const uncached: string[] = [];
+  const seen = new Set<string>();
+
+  for (const raw of tags) {
+    const key = raw.trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+
+    const cached = getGlobalTagType(key);
+    if (cached !== undefined) {
+      result.set(key, cached);
+    } else if (uncached.length < maxUncached) {
+      uncached.push(key);
+    }
+  }
+
+  if (uncached.length === 0) return result;
+
+  // Danbooru tags.json supports up to 100 tags per comma-separated batch without auth
+  const CHUNK_SIZE = 100;
+  const chunks: string[][] = [];
+  for (let i = 0; i < uncached.length; i += CHUNK_SIZE) {
+    chunks.push(uncached.slice(i, i + CHUNK_SIZE));
+  }
+
+  const batchMaps = await Promise.all(
+    chunks.map(async (chunk) => {
+      try {
+        const url = new URL('https://danbooru.donmai.us/tags.json');
+        url.searchParams.set('limit', '100');
+        url.searchParams.set('search[name_comma]', chunk.join(','));
+        const res = await upstreamFetch(url.toString(), {
+          headers: {
+            'User-Agent': DANBOORU_UA,
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(4500),
+        });
+        if (!res.ok) return new Map<string, number>();
+        return parseDanbooruTagTypesJson(await res.json());
+      } catch {
+        return new Map<string, number>();
+      }
+    })
+  );
+
+  for (const map of batchMaps) {
+    for (const [k, v] of map.entries()) {
+      result.set(k, v);
+      setGlobalTagType(k, v);
+    }
+  }
+
+  return result;
+}
+
+async function lookupRemainingTagTypesForBooru(
+  source: 'rule34' | 'gelbooru' | 'tbib',
+  missingTags: string[],
+  clientAuth?: BoardAuthMap
+): Promise<Map<string, number>> {
+  const found = new Map<string, number>();
+  const uniqueMissing = Array.from(
+    new Set(missingTags.map((t) => t.trim().toLowerCase()).filter(Boolean))
+  ).slice(0, 30);
+  if (uniqueMissing.length === 0) return found;
+
+  // 1. For Gelbooru, s=tag&q=index&names=... supports multi-tag batch lookup
+  if (source === 'gelbooru') {
+    try {
+      const creds = resolveGelbooruAuth(clientAuth?.gelbooru);
+      const url = new URL('https://gelbooru.com/index.php');
+      url.searchParams.set('page', 'dapi');
+      url.searchParams.set('s', 'tag');
+      url.searchParams.set('q', 'index');
+      url.searchParams.set('limit', '100');
+      url.searchParams.set('names', uniqueMissing.join(' '));
+      if (creds) {
+        url.searchParams.set('api_key', creds.apiKey);
+        url.searchParams.set('user_id', creds.userId);
+      }
+      const res = await upstreamFetch(url.toString(), {
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Referer: REFERER_BY_SOURCE.gelbooru,
+          Accept: 'application/xml,text/xml,*/*',
+        },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (res.ok) {
+        const xmlMap = parseBooruTagTypesXmlToMap(await res.text());
+        for (const [k, v] of xmlMap.entries()) {
+          if (uniqueMissing.includes(k)) {
+            found.set(k, v);
+            setGlobalTagType(k, v);
+          }
+        }
+      }
+    } catch {
+      // Fall through to autocomplete2 fallback
+    }
+  }
+
+  // 2. For Rule34.xxx (Gelbooru 0.2), s=tag&q=index requires singular `name=` per tag with creds
+  if (source === 'rule34') {
+    const creds = resolveRule34Auth(clientAuth?.rule34);
+    if (creds) {
+      const toQuery = uniqueMissing.slice(0, 12);
+      const waveSize = 4;
+      for (let i = 0; i < toQuery.length; i += waveSize) {
+        const wave = toQuery.slice(i, i + waveSize);
+        const waveMaps = await Promise.all(
+          wave.map(async (tagName) => {
+            try {
+              const url = new URL('https://api.rule34.xxx/index.php');
+              url.searchParams.set('page', 'dapi');
+              url.searchParams.set('s', 'tag');
+              url.searchParams.set('q', 'index');
+              url.searchParams.set('name', tagName);
+              url.searchParams.set('api_key', creds.apiKey);
+              url.searchParams.set('user_id', creds.userId);
+
+              const res = await upstreamFetch(url.toString(), {
+                headers: {
+                  'User-Agent': BROWSER_UA,
+                  Referer: REFERER_BY_SOURCE.rule34,
+                  Accept: 'application/xml,text/xml,*/*',
+                },
+                signal: AbortSignal.timeout(3500),
+              });
+              if (!res.ok) return new Map<string, number>();
+              return parseBooruTagTypesXmlToMap(await res.text());
+            } catch {
+              return new Map<string, number>();
+            }
+          })
+        );
+        for (const m of waveMaps) {
+          for (const [k, v] of m.entries()) {
+            found.set(k, v);
+            setGlobalTagType(k, v);
+          }
+        }
+      }
+    }
+  }
+
+  // 2b. For TBIB (Gelbooru 0.2), s=tag&q=index&name=... works without auth
+  if (source === 'tbib') {
+    const toQuery = uniqueMissing.slice(0, 12);
+    const waveSize = 4;
+    for (let i = 0; i < toQuery.length; i += waveSize) {
+      const wave = toQuery.slice(i, i + waveSize);
+      const waveMaps = await Promise.all(
+        wave.map(async (tagName) => {
+          try {
+            const url = new URL('https://tbib.org/index.php');
+            url.searchParams.set('page', 'dapi');
+            url.searchParams.set('s', 'tag');
+            url.searchParams.set('q', 'index');
+            url.searchParams.set('name', tagName);
+
+            const res = await upstreamFetch(url.toString(), {
+              headers: {
+                'User-Agent': BROWSER_UA,
+                Referer: REFERER_BY_SOURCE.tbib,
+                Accept: 'application/xml,text/xml,*/*',
+              },
+              signal: AbortSignal.timeout(3500),
+            });
+            if (!res.ok) return new Map<string, number>();
+            return parseBooruTagTypesXmlToMap(await res.text());
+          } catch {
+            return new Map<string, number>();
+          }
+        })
+      );
+      for (const m of waveMaps) {
+        for (const [k, v] of m.entries()) {
+          found.set(k, v);
+          setGlobalTagType(k, v);
+        }
+      }
+    }
+  }
+
+  // 3. Fast un-authed Gelbooru autocomplete2 exact-match fallback for any tags still unmapped
+  const stillMissing = uniqueMissing
+    .filter((tag) => !found.has(tag))
+    .slice(0, 12);
+  if (stillMissing.length > 0) {
+    const autoResults = await Promise.all(
+      stillMissing.map(async (tagName) => {
+        try {
+          const items = await queryGelbooruAutocomplete(tagName);
+          const exact = items.find(
+            (item) => item.tag.toLowerCase() === tagName
+          );
+          if (exact?.category && exact.category in TAG_CATEGORY_TO_CODE) {
+            return { tagName, code: TAG_CATEGORY_TO_CODE[exact.category] };
+          }
+          return null;
+        } catch {
+          return null;
+        }
+      })
+    );
+    for (const hit of autoResults) {
+      if (hit) {
+        found.set(hit.tagName, hit.code);
+        setGlobalTagType(hit.tagName, hit.code);
+      }
+    }
+  }
+
+  return found;
+}
+
+/**
+ * Non-blocking tag category enrichment: applies already-cached tag categories in <1ms
+ * and warms uncached tags in the background so /api/posts never stalls waiting on Danbooru.
+ */
+function enrichBooruPostsTagCategoriesFast(posts: BoardPost[]): BoardPost[] {
+  if (posts.length === 0) return posts;
+
+  const cachedMap = new Map<string, number>();
+  const uncachedTags: string[] = [];
+
+  for (const post of posts) {
+    for (const tag of post.tags) {
+      const key = tag.trim().toLowerCase();
+      if (!key) continue;
+      if (cachedMap.has(key)) continue;
+      const hit = getGlobalTagType(key);
+      if (hit !== undefined) {
+        cachedMap.set(key, hit);
+      } else if (uncachedTags.length < 300) {
+        uncachedTags.push(key);
+      }
+    }
+  }
+
+  // Fire-and-forget background warmup for future pages and instant tag drawer opens
+  if (uncachedTags.length > 0) {
+    void lookupTagTypesBatch(uncachedTags, 300).catch(() => undefined);
+  }
+
+  if (cachedMap.size === 0) return posts;
+
+  return posts.map((post) => {
+    const categorized = categorizeTagsFromTypeMap(post.tags, cachedMap);
+    return {
+      ...post,
+      categorizedTags: categorized,
+      author: categorized.artists[0]
+        ? categorized.artists[0].replace(/_/g, ' ')
+        : post.author,
+    };
+  });
+}
+
+interface CachedImageBytes {
+  buffer: Buffer;
+  contentType: string;
+  etag: string;
+  expiresAt: number;
+}
+const imageByteCache = new Map<string, CachedImageBytes>();
+let imageByteCacheTotal = 0;
+const MAX_IMAGE_BYTE_CACHE_TOTAL = 128 * 1024 * 1024; // 128 MB
+const MAX_IMAGE_BYTE_CACHE_ENTRIES = 450;
+const IMAGE_BYTE_CACHE_TTL_MS = 20 * 60 * 1000;
+const LARGE_IMAGE_STREAM_THRESHOLD = 1024 * 1024; // Stream >1MB uncached images immediately
+const inFlightImageFetches = new Map<
+  string,
+  Promise<{ buffer: Buffer; contentType: string; etag: string } | null>
+>();
+
+function getCachedImageBytes(
+  key: string
+): { buffer: Buffer; contentType: string; etag: string } | null {
+  const hit = imageByteCache.get(key);
+  if (!hit) return null;
+  if (hit.expiresAt <= Date.now()) {
+    imageByteCache.delete(key);
+    imageByteCacheTotal = Math.max(0, imageByteCacheTotal - hit.buffer.length);
+    return null;
+  }
+  // Refresh LRU order
+  imageByteCache.delete(key);
+  imageByteCache.set(key, hit);
+  return { buffer: hit.buffer, contentType: hit.contentType, etag: hit.etag };
+}
+
+function setCachedImageBytes(
+  key: string,
+  buffer: Buffer,
+  contentType: string,
+  etag: string
+): void {
+  // Don't cache giant >6MB files in memory to preserve cache breadth
+  if (buffer.length > 6 * 1024 * 1024) return;
+  const existing = imageByteCache.get(key);
+  if (existing) {
+    imageByteCacheTotal = Math.max(
+      0,
+      imageByteCacheTotal - existing.buffer.length
+    );
+    imageByteCache.delete(key);
+  }
+  while (
+    imageByteCache.size >= MAX_IMAGE_BYTE_CACHE_ENTRIES ||
+    imageByteCacheTotal + buffer.length > MAX_IMAGE_BYTE_CACHE_TOTAL
+  ) {
+    const oldestKey = imageByteCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = imageByteCache.get(oldestKey);
+    if (oldest) {
+      imageByteCacheTotal = Math.max(
+        0,
+        imageByteCacheTotal - oldest.buffer.length
+      );
+    }
+    imageByteCache.delete(oldestKey);
+  }
+  imageByteCache.set(key, {
+    buffer,
+    contentType,
+    etag,
+    expiresAt: Date.now() + IMAGE_BYTE_CACHE_TTL_MS,
+  });
+  imageByteCacheTotal += buffer.length;
+}
+
+// ── Rate Pacing for Rule34.xxx ──
+
+let rule34Queue: Promise<void> = Promise.resolve();
+let nextRule34At = 0;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function withRule34Pace<T>(
+  minGapMs: number,
+  fn: () => Promise<T>
+): Promise<T> {
+  const prev = rule34Queue;
+  let release!: () => void;
+  const gate = new Promise<void>((res) => {
+    release = res;
+  });
+  rule34Queue = prev.then(() => gate);
+
+  await prev;
+  try {
+    const now = Date.now();
+    if (nextRule34At > now) {
+      await sleep(Math.min(nextRule34At - now, 4000));
+    }
+    const result = await fn();
+    const finished = Date.now();
+    nextRule34At = Math.max(nextRule34At, finished + minGapMs);
+    return result;
+  } finally {
+    release();
+  }
+}
+
+// ── Board Fetchers (with SortOrder + Auth) ──
+
+function hasRatingMetaToken(tokens: Array<{ tag: string }>): boolean {
+  return tokens.some((t) => /^rating:/i.test(t.tag));
+}
+
+function buildDanbooruRatingMeta(
+  ratingFilter?: RatingFilterSettings
+): string | null {
+  if (!ratingFilter) return null;
+  const codes: string[] = [];
+  if (ratingFilter.general) codes.push('g');
+  if (ratingFilter.sensitive) codes.push('s');
+  if (ratingFilter.questionable) codes.push('q');
+  if (ratingFilter.explicit) codes.push('e');
+  if (codes.length === 0 || codes.length === 4) return null;
+  return `rating:${codes.join(',')}`;
+}
+
+function buildGelbooruRatingTokens(
+  ratingFilter?: RatingFilterSettings
+): string[] {
+  if (!ratingFilter) return [];
+  const { general, sensitive, questionable, explicit } = ratingFilter;
+  if (general && sensitive && questionable && explicit) return [];
+  // Gelbooru/Rule34/TBIB primarily use safe/general, questionable, explicit
+  const tokens: string[] = [];
+  const onlyExplicit = explicit && !general && !sensitive && !questionable;
+  const onlyQuestionable = questionable && !general && !sensitive && !explicit;
+  const onlyGeneral = general && !sensitive && !questionable && !explicit;
+  if (onlyExplicit) return ['rating:explicit'];
+  if (onlyQuestionable) return ['rating:questionable'];
+  if (onlyGeneral) return ['rating:safe'];
+  if (!general && !sensitive) tokens.push('-rating:safe');
+  if (!questionable) tokens.push('-rating:questionable');
+  if (!explicit) tokens.push('-rating:explicit');
+  return tokens;
+}
+
+async function fetchDanbooruPosts(
+  rawTags: string,
+  page: number,
+  sort: SortOrder,
+  clientCreds?: SiteCredentials,
+  ratingFilter?: RatingFilterSettings
+): Promise<BoardPost[]> {
+  const tokens = parseTagQuery(rawTags);
+  const auth = resolveDanbooruAuth(clientCreds);
+
+  const maxServerTags = auth ? 6 : 2;
+  const includedTokens = tokens.filter((t) => !t.excluded);
+  const excludedTokens = tokens.filter((t) => t.excluded);
+
+  let orderMeta: string | null = null;
+  if (sort === 'score') orderMeta = 'order:score';
+  else if (sort === 'popular' || sort === 'views') orderMeta = 'order:favcount';
+  else if (sort === 'oldest') orderMeta = 'order:id_asc';
+  else if (sort === 'random') orderMeta = 'order:random';
+
+  const ratingMeta = !hasRatingMetaToken(tokens)
+    ? buildDanbooruRatingMeta(ratingFilter)
+    : null;
+  const metaReserve = (orderMeta ? 1 : 0) + (ratingMeta ? 1 : 0);
+
+  const serverQueryParts: string[] = [];
+  const tagSlots =
+    metaReserve > 0 && includedTokens.length < maxServerTags
+      ? Math.max(1, maxServerTags - metaReserve)
+      : maxServerTags;
+
+  for (const t of includedTokens) {
+    if (serverQueryParts.length < tagSlots) {
+      serverQueryParts.push(t.tag);
+    }
+  }
+  if (ratingMeta && serverQueryParts.length < maxServerTags) {
+    serverQueryParts.push(ratingMeta);
+  }
+  if (orderMeta && serverQueryParts.length < maxServerTags) {
+    serverQueryParts.push(orderMeta);
+  }
+  for (const t of excludedTokens) {
+    if (serverQueryParts.length < maxServerTags) {
+      serverQueryParts.push(`-${t.tag}`);
+    }
+  }
+
+  const apiUrl = new URL('https://danbooru.donmai.us/posts.json');
+  apiUrl.searchParams.set('limit', '30');
+  apiUrl.searchParams.set('page', String(page));
+  if (serverQueryParts.length > 0) {
+    apiUrl.searchParams.set('tags', serverQueryParts.join(' '));
+  }
+
+  const headers: Record<string, string> = {
+    'User-Agent': DANBOORU_UA,
+    Accept: 'application/json',
+  };
+  if (auth) {
+    headers.Authorization = `Basic ${encodeBase64Utf8(
+      `${auth.username}:${auth.apiKey}`
+    )}`;
+  }
+
+  const res = await upstreamFetch(apiUrl.toString(), {
+    headers,
+    signal: AbortSignal.timeout(9000),
+  });
+
+  if (res.status === 401 || res.status === 403) {
+    throw new Error(
+      'danbooru.donmai.us rejected credentials — check your Danbooru username & API key in Settings → Accounts'
+    );
+  }
+  if (!res.ok) {
+    throw new Error(`danbooru.donmai.us returned HTTP ${res.status}`);
+  }
+
+  const json = await res.json();
+  let posts = parseDanbooruPostsJson(json);
+
+  if (includedTokens.length > tagSlots) {
+    const extraRequired = includedTokens
+      .slice(tagSlots)
+      .map((t) => t.tag.toLowerCase());
+    posts = posts.filter((post) => {
+      const postTagSet = new Set(post.tags.map((t) => t.toLowerCase()));
+      return extraRequired.every((req) => postTagSet.has(req));
+    });
+  }
+
+  return filterPostsByExcludedTags(posts, tokens).slice(0, 30);
+}
+
+async function fetchPahealPosts(
+  rawTags: string,
+  page: number,
+  sort: SortOrder,
+  clientCreds?: SiteCredentials
+): Promise<BoardPost[]> {
+  const tokens = parseTagQuery(rawTags);
+  const auth = resolvePahealAuth(clientCreds);
+  const queryParts = tokens.map((t) => (t.excluded ? `-${t.tag}` : t.tag));
+
+  if (sort === 'score' || sort === 'popular' || sort === 'views') {
+    queryParts.push('order=score');
+  } else if (sort === 'oldest') {
+    queryParts.push('order=id_asc');
+  } else if (sort === 'random') {
+    queryParts.push('order=random');
+  }
+
+  const apiUrl = new URL('https://rule34.paheal.net/api/danbooru/find_posts');
+  apiUrl.searchParams.set('limit', '30');
+  apiUrl.searchParams.set('page', String(page));
+  if (queryParts.length > 0) {
+    apiUrl.searchParams.set('tags', queryParts.join(' '));
+  }
+
+  const headers: Record<string, string> = {
+    'User-Agent': BROWSER_UA,
+    Accept: 'application/xml,text/xml,*/*',
+    Referer: 'https://rule34.paheal.net/',
+  };
+  const cookie = sanitizeCookieHeader(auth?.authToken);
+  if (cookie) {
+    headers.Cookie = cookie;
+  }
+
+  const res = await upstreamFetch(apiUrl.toString(), {
+    headers,
+    signal: AbortSignal.timeout(9500),
+  });
+
+  if (!res.ok) {
+    throw new Error(`rule34.paheal.net returned HTTP ${res.status}`);
+  }
+
+  const xml = await res.text();
+  const posts = parsePahealXml(xml);
+  return filterPostsByExcludedTags(posts, tokens).slice(0, 30);
+}
+
+async function fetchRule34Posts(
+  rawTags: string,
+  page: number,
+  sort: SortOrder,
+  clientCreds?: SiteCredentials,
+  ratingFilter?: RatingFilterSettings
+): Promise<BoardPost[]> {
+  const creds = resolveRule34Auth(clientCreds);
+
+  if (!creds) {
+    const err = new Error(
+      'rule34.xxx requires a User ID and API Key. Save them in Settings → Accounts or configure RULE34_API_KEY and RULE34_USER_ID in Secrets.'
+    ) as Error & { authRequired?: boolean };
+    err.authRequired = true;
+    throw err;
+  }
+
+  const tokens = parseTagQuery(rawTags);
+  const queryParts = tokens.map((t) => (t.excluded ? `-${t.tag}` : t.tag));
+
+  if (!hasRatingMetaToken(tokens)) {
+    queryParts.push(...buildGelbooruRatingTokens(ratingFilter));
+  }
+
+  if (sort === 'score' || sort === 'popular' || sort === 'views') {
+    queryParts.push('sort:score:desc');
+  } else if (sort === 'oldest') {
+    queryParts.push('sort:id:asc');
+  } else if (sort === 'random') {
+    queryParts.push('sort:random');
+  }
+
+  const apiUrl = new URL('https://api.rule34.xxx/index.php');
+  apiUrl.searchParams.set('page', 'dapi');
+  apiUrl.searchParams.set('s', 'post');
+  apiUrl.searchParams.set('q', 'index');
+  apiUrl.searchParams.set('json', '1');
+  apiUrl.searchParams.set('limit', '30');
+  apiUrl.searchParams.set('pid', String(Math.max(0, page - 1)));
+  apiUrl.searchParams.set('api_key', creds.apiKey);
+  apiUrl.searchParams.set('user_id', creds.userId);
+  if (queryParts.length > 0) {
+    apiUrl.searchParams.set('tags', queryParts.join(' '));
+  }
+
+  return withRule34Pace(350, async () => {
+    const res = await upstreamFetch(apiUrl.toString(), {
+      headers: {
+        'User-Agent': BROWSER_UA,
+        Referer: 'https://rule34.xxx/',
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(9000),
+    });
+
+    if (!res.ok) {
+      throw new Error(`rule34.xxx API returned HTTP ${res.status}`);
+    }
+
+    const bodyText = (await res.text()).trim();
+    if (!bodyText) {
+      return [];
+    }
+
+    if (
+      bodyText.toLowerCase().includes('missing authentication') ||
+      bodyText.toLowerCase().includes('access denied')
+    ) {
+      const err = new Error(
+        'rule34.xxx rejected your User ID / API Key — verify them in Settings → Accounts (you can paste the full &api_key=...&user_id=... string).'
+      ) as Error & { authRequired?: boolean };
+      err.authRequired = true;
+      throw err;
+    }
+
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(bodyText);
+    } catch {
+      throw new Error('rule34.xxx returned an unexpected response');
+    }
+
+    if (typeof parsedJson === 'string') {
+      throw new Error(`rule34.xxx: ${parsedJson}`);
+    }
+
+    const posts = parseRule34XxxJson(parsedJson);
+    const filtered = filterPostsByExcludedTags(posts, tokens).slice(0, 30);
+    return enrichBooruPostsTagCategoriesFast(filtered);
+  });
+}
+
+async function fetchGelbooruPosts(
+  rawTags: string,
+  page: number,
+  sort: SortOrder,
+  clientCreds?: SiteCredentials,
+  ratingFilter?: RatingFilterSettings
+): Promise<BoardPost[]> {
+  const creds = resolveGelbooruAuth(clientCreds);
+
+  const tokens = parseTagQuery(rawTags);
+  const queryParts = tokens.map((t) => (t.excluded ? `-${t.tag}` : t.tag));
+
+  if (!hasRatingMetaToken(tokens)) {
+    queryParts.push(...buildGelbooruRatingTokens(ratingFilter));
+  }
+
+  if (sort === 'score' || sort === 'popular' || sort === 'views') {
+    queryParts.push('sort:score:desc');
+  } else if (sort === 'oldest') {
+    queryParts.push('sort:id:asc');
+  } else if (sort === 'random') {
+    queryParts.push('sort:random');
+  }
+
+  const apiUrl = new URL('https://gelbooru.com/index.php');
+  apiUrl.searchParams.set('page', 'dapi');
+  apiUrl.searchParams.set('s', 'post');
+  apiUrl.searchParams.set('q', 'index');
+  apiUrl.searchParams.set('json', '1');
+  apiUrl.searchParams.set('limit', '30');
+  apiUrl.searchParams.set('pid', String(Math.max(0, page - 1)));
+  if (creds) {
+    apiUrl.searchParams.set('api_key', creds.apiKey);
+    apiUrl.searchParams.set('user_id', creds.userId);
+  }
+  if (queryParts.length > 0) {
+    apiUrl.searchParams.set('tags', queryParts.join(' '));
+  }
+
+  const res = await upstreamFetch(apiUrl.toString(), {
+    headers: {
+      'User-Agent': BROWSER_UA,
+      Referer: 'https://gelbooru.com/',
+      Accept: 'application/json',
+    },
+    signal: AbortSignal.timeout(9500),
+  });
+
+  if (res.status === 401 || res.status === 403) {
+    const err = new Error(
+      'gelbooru.com requires a User ID & API Key — add yours in Settings → Accounts.'
+    ) as Error & { authRequired?: boolean };
+    err.authRequired = true;
+    throw err;
+  }
+  if (!res.ok) {
+    throw new Error(`gelbooru.com API returned HTTP ${res.status}`);
+  }
+
+  const bodyText = (await res.text()).trim();
+  if (!bodyText) return [];
+
+  if (
+    bodyText.toLowerCase().includes('missing authentication') ||
+    bodyText.toLowerCase().includes('api_key')
+  ) {
+    const err = new Error(
+      'gelbooru.com requires a valid User ID & API Key — add yours in Settings → Accounts.'
+    ) as Error & { authRequired?: boolean };
+    err.authRequired = true;
+    throw err;
+  }
+
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(bodyText);
+  } catch {
+    throw new Error('gelbooru.com returned an unexpected response');
+  }
+
+  const posts = parseGelbooruJson(parsedJson);
+  const filtered = filterPostsByExcludedTags(posts, tokens).slice(0, 30);
+  return enrichBooruPostsTagCategoriesFast(filtered);
+}
+
+async function fetchTbibPosts(
+  rawTags: string,
+  page: number,
+  sort: SortOrder,
+  clientCreds?: SiteCredentials,
+  ratingFilter?: RatingFilterSettings
+): Promise<BoardPost[]> {
+  const tokens = parseTagQuery(rawTags);
+  const creds = resolveTbibAuth(clientCreds);
+  const queryParts = tokens.map((t) => (t.excluded ? `-${t.tag}` : t.tag));
+
+  if (!hasRatingMetaToken(tokens)) {
+    queryParts.push(...buildGelbooruRatingTokens(ratingFilter));
+  }
+
+  if (sort === 'score' || sort === 'popular' || sort === 'views') {
+    queryParts.push('sort:score:desc');
+  } else if (sort === 'oldest') {
+    queryParts.push('sort:id:asc');
+  } else if (sort === 'random') {
+    queryParts.push('sort:random');
+  }
+
+  const apiUrl = new URL('https://tbib.org/index.php');
+  apiUrl.searchParams.set('page', 'dapi');
+  apiUrl.searchParams.set('s', 'post');
+  apiUrl.searchParams.set('q', 'index');
+  apiUrl.searchParams.set('limit', '30');
+  apiUrl.searchParams.set('pid', String(Math.max(0, page - 1)));
+  if (creds?.apiKey && creds?.userId) {
+    apiUrl.searchParams.set('api_key', creds.apiKey);
+    apiUrl.searchParams.set('user_id', creds.userId);
+  }
+  if (queryParts.length > 0) {
+    apiUrl.searchParams.set('tags', queryParts.join(' '));
+  }
+
+  const headers: Record<string, string> = {
+    'User-Agent': BROWSER_UA,
+    Referer: REFERER_BY_SOURCE.tbib,
+    Accept: 'application/xml,text/xml,*/*',
+  };
+  const cookie = sanitizeCookieHeader(creds?.authToken);
+  if (cookie) {
+    headers.Cookie = cookie;
+  }
+
+  let res: Response | null = null;
+  let lastError: unknown = null;
+  for (const timeoutMs of [5500, 7500]) {
+    try {
+      const attempt = await upstreamFetch(apiUrl.toString(), {
+        headers,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      res = attempt;
+      break;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  if (!res) {
+    throw lastError instanceof Error
+      ? lastError
+      : new Error('tbib.org request timed out');
+  }
+
+  if (!res.ok) {
+    throw new Error(`tbib.org API returned HTTP ${res.status}`);
+  }
+
+  const xml = (await res.text()).trim();
+  if (!xml) return [];
+
+  const posts = parseTbibXml(xml);
+  const filtered = filterPostsByExcludedTags(posts, tokens).slice(0, 30);
+  return enrichBooruPostsTagCategoriesFast(filtered);
+}
+
+async function fetchAllTheFallenPosts(
+  rawTags: string,
+  page: number,
+  sort: SortOrder,
+  clientCreds?: SiteCredentials,
+  ratingFilter?: RatingFilterSettings
+): Promise<BoardPost[]> {
+  const tokens = parseTagQuery(rawTags);
+  const auth = resolveAllTheFallenAuth(clientCreds);
+
+  const maxServerTags = auth?.username && auth?.apiKey ? 6 : 2;
+  const includedTokens = tokens.filter((t) => !t.excluded);
+  const excludedTokens = tokens.filter((t) => t.excluded);
+
+  let orderMeta: string | null = null;
+  if (sort === 'score') orderMeta = 'order:score';
+  else if (sort === 'popular' || sort === 'views') orderMeta = 'order:favcount';
+  else if (sort === 'oldest') orderMeta = 'order:id_asc';
+  else if (sort === 'random') orderMeta = 'order:random';
+
+  const ratingMeta = !hasRatingMetaToken(tokens)
+    ? buildDanbooruRatingMeta(ratingFilter)
+    : null;
+  const metaReserve = (orderMeta ? 1 : 0) + (ratingMeta ? 1 : 0);
+
+  const serverQueryParts: string[] = [];
+  const tagSlots =
+    metaReserve > 0 && includedTokens.length < maxServerTags
+      ? Math.max(1, maxServerTags - metaReserve)
+      : maxServerTags;
+
+  for (const t of includedTokens) {
+    if (serverQueryParts.length < tagSlots) {
+      serverQueryParts.push(t.tag);
+    }
+  }
+  if (ratingMeta && serverQueryParts.length < maxServerTags) {
+    serverQueryParts.push(ratingMeta);
+  }
+  if (orderMeta && serverQueryParts.length < maxServerTags) {
+    serverQueryParts.push(orderMeta);
+  }
+  for (const t of excludedTokens) {
+    if (serverQueryParts.length < maxServerTags) {
+      serverQueryParts.push(`-${t.tag}`);
+    }
+  }
+
+  const apiUrl = new URL('https://booru.allthefallen.moe/posts.json');
+  apiUrl.searchParams.set('limit', '30');
+  apiUrl.searchParams.set('page', String(page));
+  if (serverQueryParts.length > 0) {
+    apiUrl.searchParams.set('tags', serverQueryParts.join(' '));
+  }
+  if (auth?.username && auth?.apiKey) {
+    apiUrl.searchParams.set('login', auth.username);
+    apiUrl.searchParams.set('api_key', auth.apiKey);
+  }
+
+  const headers: Record<string, string> = {
+    'User-Agent': BROWSER_UA,
+    Referer: REFERER_BY_SOURCE.allthefallen,
+    Accept: 'application/json',
+  };
+  if (auth?.username && auth?.apiKey) {
+    headers.Authorization = `Basic ${encodeBase64Utf8(
+      `${auth.username}:${auth.apiKey}`
+    )}`;
+  }
+  const cookie = sanitizeCookieHeader(auth?.authToken);
+  if (cookie) {
+    headers.Cookie = cookie;
+  }
+
+  const res = await upstreamFetch(apiUrl.toString(), {
+    headers,
+    signal: AbortSignal.timeout(9500),
+  });
+
+  if (res.status === 401 || res.status === 403) {
+    const err = new Error(
+      'booru.allthefallen.moe rejected credentials or requires verification — check your Username, API Key, or verify in browser under Settings → Accounts.'
+    ) as Error & { authRequired?: boolean };
+    err.authRequired = true;
+    throw err;
+  }
+
+  const bodyText = (await res.text()).trim();
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (
+    !contentType.includes('application/json') &&
+    (bodyText.startsWith('<!DOCTYPE') ||
+      bodyText.startsWith('<html') ||
+      bodyText.includes('Verification'))
+  ) {
+    const err = new Error(
+      'booru.allthefallen.moe requires browser verification before API access — tap "Verify in browser" (or paste your Cookie) in Settings → Accounts.'
+    ) as Error & { authRequired?: boolean };
+    err.authRequired = true;
+    throw err;
+  }
+
+  if (!res.ok) {
+    throw new Error(`booru.allthefallen.moe returned HTTP ${res.status}`);
+  }
+
+  let json: unknown;
+  try {
+    json = JSON.parse(bodyText);
+  } catch {
+    throw new Error('booru.allthefallen.moe returned an unexpected response');
+  }
+
+  let posts = parseAllTheFallenPostsJson(json);
+
+  if (includedTokens.length > tagSlots) {
+    const extraRequired = includedTokens
+      .slice(tagSlots)
+      .map((t) => t.tag.toLowerCase());
+    posts = posts.filter((post) => {
+      const postTagSet = new Set(post.tags.map((t) => t.toLowerCase()));
+      return extraRequired.every((req) => postTagSet.has(req));
+    });
+  }
+
+  return filterPostsByExcludedTags(posts, tokens).slice(0, 30);
+}
+
+// ── Rule34Video Real Tag / Category / Artist ID Resolution ──
+
+const r34vIdCache = new Map<
+  string,
+  { id: string; kind: 'tag' | 'category' | 'model'; expiresAt: number }
+>();
+
+async function queryRule34VideoAutocompleteEndpoint(
+  endpoint: 'tags_json.php' | 'categories_json.php' | 'models_json.php',
+  kind: 'tag' | 'category' | 'model',
+  term: string
+): Promise<RawTagSuggestion[]> {
+  try {
+    const url = new URL(`https://rule34video.com/${endpoint}`);
+    url.searchParams.set('q', term.replace(/_/g, ' '));
+    url.searchParams.set('id', 'true');
+    url.searchParams.set('advanced_search', 'true');
+
+    const res = await upstreamFetch(url.toString(), {
+      headers: {
+        'User-Agent': BROWSER_UA,
+        Referer: 'https://rule34video.com/',
+        Accept: 'application/json,text/plain,*/*',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (!res.ok) return [];
+    const json = await res.json();
+    const parsed = parseRule34VideoAutocompleteJson(json, kind);
+    for (const item of parsed) {
+      if (item.r34vId) {
+        const normKey = item.tag.toLowerCase().replace(/\s+/g, '_');
+        const entry = {
+          id: item.r34vId,
+          kind,
+          expiresAt: Date.now() + 30 * 60 * 1000,
+        };
+        r34vIdCache.set(normKey, entry);
+        r34vIdCache.set(item.tag.toLowerCase(), entry);
+      }
+    }
+    return parsed;
+  } catch {
+    return [];
+  }
+}
+
+async function resolveRule34VideoTagId(
+  tag: string
+): Promise<{ id: string; kind: 'tag' | 'category' | 'model' } | null> {
+  const key = tag.trim().toLowerCase().replace(/\s+/g, '_');
+  const cached = r34vIdCache.get(key) || r34vIdCache.get(tag.trim().toLowerCase());
+  if (cached && cached.expiresAt > Date.now()) {
+    return { id: cached.id, kind: cached.kind };
+  }
+
+  const spaced = key.replace(/_/g, ' ');
+  const [tagsRes, catsRes, modelsRes] = await Promise.all([
+    queryRule34VideoAutocompleteEndpoint('tags_json.php', 'tag', spaced),
+    queryRule34VideoAutocompleteEndpoint(
+      'categories_json.php',
+      'category',
+      spaced
+    ),
+    queryRule34VideoAutocompleteEndpoint('models_json.php', 'model', spaced),
+  ]);
+
+  const all = [...tagsRes, ...catsRes, ...modelsRes];
+  const exact = all.find(
+    (i) =>
+      i.tag.toLowerCase().replace(/\s+/g, '_') === key && Boolean(i.r34vId)
+  );
+  if (exact && exact.r34vId && exact.r34vKind) {
+    return { id: exact.r34vId, kind: exact.r34vKind };
+  }
+
+  const best = all
+    .filter((i) => Boolean(i.r34vId))
+    .sort((a, b) => b.count - a.count)[0];
+  if (best && best.r34vId && best.r34vKind) {
+    return { id: best.r34vId, kind: best.r34vKind };
+  }
+
+  return null;
+}
+
+function getRule34VideoSortParam(sort: SortOrder): string {
+  if (sort === 'score') return 'rating';
+  if (sort === 'popular' || sort === 'views') return 'video_viewed';
+  if (sort === 'random') return 'pseudo_rand';
+  return 'post_date';
+}
+
+async function fetchRule34VideoPosts(
+  rawTags: string,
+  page: number,
+  sort: SortOrder,
+  clientCreds?: SiteCredentials
+): Promise<BoardPost[]> {
+  const tokens = parseTagQuery(rawTags);
+  const auth = resolveRule34VideoAuth(clientCreds);
+  const included = tokens.filter((t) => !t.excluded);
+  const sortParam = getRule34VideoSortParam(sort);
+
+  let targetUrl: string;
+  if (included.length === 0) {
+    const basePath =
+      sort === 'score'
+        ? 'top-rated'
+        : sort === 'popular' || sort === 'views'
+          ? 'most-popular'
+          : 'latest-updates';
+    targetUrl =
+      page > 1
+        ? `https://rule34video.com/${basePath}/${page}/`
+        : `https://rule34video.com/${basePath}/`;
+    if (sort === 'random') {
+      targetUrl = `https://rule34video.com/search/?sort_by=pseudo_rand${
+        page > 1 ? `&from_videos=${page}` : ''
+      }`;
+    }
+  } else {
+    const resolved = await Promise.all(
+      included.slice(0, 6).map((t) => resolveRule34VideoTagId(t.tag))
+    );
+    const tagIds: string[] = [];
+    const categoryIds: string[] = [];
+    const modelIds: string[] = [];
+    const fallbackWords: string[] = [];
+
+    included.slice(0, 6).forEach((tok, idx) => {
+      const hit = resolved[idx];
+      if (!hit) {
+        fallbackWords.push(tok.tag.replace(/_/g, ' '));
+      } else if (hit.kind === 'tag') {
+        tagIds.push(hit.id);
+      } else if (hit.kind === 'category') {
+        categoryIds.push(hit.id);
+      } else {
+        modelIds.push(hit.id);
+      }
+    });
+
+    if (tagIds.length > 0 || categoryIds.length > 0 || modelIds.length > 0) {
+      const url = new URL('https://rule34video.com/search/');
+      if (tagIds.length > 0) {
+        url.searchParams.set('tag_ids', `all,${tagIds.join(',')}`);
+      }
+      if (categoryIds.length > 0) {
+        url.searchParams.set('category_ids', `all,${categoryIds.join(',')}`);
+      }
+      if (modelIds.length > 0) {
+        url.searchParams.set('model_ids', modelIds.join(','));
+      }
+      if (fallbackWords.length > 0) {
+        url.searchParams.set('q', fallbackWords.join(' '));
+      }
+      url.searchParams.set('sort_by', sortParam);
+      if (page > 1) {
+        url.searchParams.set('from_videos', String(page));
+      }
+      targetUrl = url.toString();
+    } else {
+      const slug = included
+        .map((t) => t.tag.replace(/_/g, ' '))
+        .join(' ')
+        .trim()
+        .toLowerCase()
+        .replace(/\s+/g, '-');
+      const encoded = encodeURIComponent(slug);
+      targetUrl =
+        page > 1
+          ? `https://rule34video.com/search/${encoded}/${page}/?sort_by=${sortParam}`
+          : `https://rule34video.com/search/${encoded}/?sort_by=${sortParam}`;
+    }
+  }
+
+  const headers: Record<string, string> = {
+    'User-Agent': BROWSER_UA,
+    Accept: 'text/html,application/xhtml+xml,*/*',
+    'Accept-Language': 'en-US,en;q=0.9',
+    Referer: 'https://rule34video.com/',
+  };
+  const cookie = sanitizeCookieHeader(auth?.authToken);
+  if (cookie) {
+    headers.Cookie = cookie;
+  }
+
+  const res = await upstreamFetch(targetUrl, {
+    headers,
+    signal: AbortSignal.timeout(9500),
+  });
+
+  if (res.status === 404) {
+    return [];
+  }
+  if (!res.ok) {
+    throw new Error(`rule34video.com returned HTTP ${res.status}`);
+  }
+
+  const html = await res.text();
+  const posts = parseRule34VideoListHtml(html).map((post) => {
+    const cachedTags = postTagsCache.get(post.uid);
+    if (cachedTags && cachedTags.expiresAt > Date.now()) {
+      return {
+        ...post,
+        tags: cachedTags.data.tags,
+        categorizedTags: cachedTags.data.categorizedTags,
+        author: cachedTags.data.author || post.author,
+        tagsLoaded: true,
+      };
+    }
+    return post;
+  });
+  if (sort === 'oldest') {
+    posts.reverse();
+  }
+  return filterPostsByExcludedTags(posts, tokens).slice(0, 24);
+}
+
+// ── Main Multi-Board Fetch ──
+
+function applyBlockAiToResponse(
+  response: PostsResponse,
+  blockAi: boolean
+): PostsResponse {
+  if (!blockAi) return response;
+  const filteredPosts = filterAiPosts(response.posts, true);
+  const countBySource = new Map<BoardSource, number>();
+  for (const post of filteredPosts) {
+    countBySource.set(post.source, (countBySource.get(post.source) || 0) + 1);
+  }
+  return {
+    ...response,
+    posts: filteredPosts,
+    sourceStatuses: response.sourceStatuses.map((st) => ({
+      ...st,
+      count: st.ok ? countBySource.get(st.source) || 0 : 0,
+    })),
+  };
+}
+
+export async function fetchBoardPosts(
+  source: SourceFilter,
+  rawTags: string,
+  page: number,
+  sort: SortOrder = 'recent',
+  blockAi = false,
+  clientAuth?: BoardAuthMap,
+  ratingFilter: RatingFilterSettings = ALL_RATINGS_ENABLED
+): Promise<PostsResponse> {
+  const authKey = authFingerprint(clientAuth);
+  const ratingsKey = serializeRatingFilter(ratingFilter);
+  const cacheKey = `${source}|${rawTags.trim().toLowerCase()}|${page}|${sort}|${ratingsKey}|${authKey}`;
+
+  if (sort !== 'random') {
+    const cached = postsCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return applyBlockAiToResponse(cached.data, blockAi);
+    }
+  }
+
+  const targetSources: BoardSource[] =
+    source === 'all'
+      ? [
+          'danbooru',
+          'paheal',
+          'rule34',
+          'gelbooru',
+          'tbib',
+          'allthefallen',
+          'rule34video',
+        ]
+      : [source];
+
+  const results = await Promise.all(
+    targetSources.map(
+      async (
+        src
+      ): Promise<{
+        source: BoardSource;
+        posts: BoardPost[];
+        error?: string;
+        authRequired?: boolean;
+      }> => {
+        try {
+          let posts: BoardPost[];
+          if (src === 'danbooru') {
+            posts = await fetchDanbooruPosts(
+              rawTags,
+              page,
+              sort,
+              clientAuth?.danbooru,
+              ratingFilter
+            );
+          } else if (src === 'paheal') {
+            posts = await fetchPahealPosts(
+              rawTags,
+              page,
+              sort,
+              clientAuth?.paheal
+            );
+          } else if (src === 'gelbooru') {
+            posts = await fetchGelbooruPosts(
+              rawTags,
+              page,
+              sort,
+              clientAuth?.gelbooru,
+              ratingFilter
+            );
+          } else if (src === 'tbib') {
+            posts = await fetchTbibPosts(
+              rawTags,
+              page,
+              sort,
+              clientAuth?.tbib,
+              ratingFilter
+            );
+          } else if (src === 'allthefallen') {
+            posts = await fetchAllTheFallenPosts(
+              rawTags,
+              page,
+              sort,
+              clientAuth?.allthefallen,
+              ratingFilter
+            );
+          } else if (src === 'rule34video') {
+            posts = await fetchRule34VideoPosts(
+              rawTags,
+              page,
+              sort,
+              clientAuth?.rule34video
+            );
+          } else {
+            posts = await fetchRule34Posts(
+              rawTags,
+              page,
+              sort,
+              clientAuth?.rule34,
+              ratingFilter
+            );
+          }
+          return {
+            source: src,
+            posts: filterPostsByRatings(posts, ratingFilter),
+          };
+        } catch (err) {
+          const typed = err as Error & { authRequired?: boolean };
+          const message = typed?.message || 'Upstream request failed';
+          return {
+            source: src,
+            posts: [],
+            error: message,
+            authRequired: Boolean(typed?.authRequired),
+          };
+        }
+      }
+    )
+  );
+
+  const sourceStatuses: SourceStatus[] = results.map((r) => ({
+    source: r.source,
+    ok: !r.error,
+    count: r.posts.length,
+    error: r.error,
+    authRequired: r.authRequired,
+  }));
+
+  const mergedPosts =
+    source === 'all'
+      ? interleavePosts(results.map((r) => r.posts))
+      : results[0]?.posts || [];
+
+  const response: PostsResponse = {
+    posts: mergedPosts,
+    page,
+    hasMore: mergedPosts.length > 0 && page < 50,
+    sourceStatuses,
+  };
+
+  const hasTransientFailure = sourceStatuses.some(
+    (s) => !s.ok && !s.authRequired
+  );
+  if (sort !== 'random' && mergedPosts.length > 0 && !hasTransientFailure) {
+    if (postsCache.size >= MAX_POSTS_CACHE) {
+      const oldest = postsCache.keys().next().value;
+      if (oldest !== undefined) postsCache.delete(oldest);
+    }
+    postsCache.set(cacheKey, {
+      expiresAt: Date.now() + POSTS_CACHE_TTL_MS,
+      data: response,
+    });
+  }
+
+  return applyBlockAiToResponse(response, blockAi);
+}
+
+// ── Single-Fetch Rule34Video Detail Caching (caches ALL MP4 quality streams & exact site tags) ──
+
+interface Rule34VideoDetailResult {
+  mp4Url: string | null;
+  qualities: ParsedVideoQuality[];
+  tags: string[];
+  categorizedTags: CategorizedTags;
+  author: string | null;
+}
+
+const videoQualitiesCache = new Map<
+  string,
+  { qualities: ParsedVideoQuality[]; expiresAt: number }
+>();
+const MAX_VIDEO_QUALITIES_CACHE = 600;
+const VIDEO_QUALITIES_TTL_MS = 15 * 60 * 1000;
+
+function getCachedVideoQualities(
+  postUrl: string
+): ParsedVideoQuality[] | undefined {
+  const hit = videoQualitiesCache.get(postUrl);
+  if (!hit) return undefined;
+  if (hit.expiresAt <= Date.now()) {
+    videoQualitiesCache.delete(postUrl);
+    return undefined;
+  }
+  return hit.qualities;
+}
+
+function setCachedVideoQualities(
+  postUrl: string,
+  qualities: ParsedVideoQuality[]
+): void {
+  if (qualities.length === 0) return;
+  if (videoQualitiesCache.size >= MAX_VIDEO_QUALITIES_CACHE) {
+    const oldest = videoQualitiesCache.keys().next().value;
+    if (oldest !== undefined) videoQualitiesCache.delete(oldest);
+  }
+  videoQualitiesCache.set(postUrl, {
+    qualities,
+    expiresAt: Date.now() + VIDEO_QUALITIES_TTL_MS,
+  });
+}
+
+const inFlightRule34VideoDetails = new Map<
+  string,
+  Promise<Rule34VideoDetailResult | null>
+>();
+
+async function fetchAndCacheRule34VideoDetail(
+  postUrl: string,
+  idHint?: string,
+  clientAuth?: BoardAuthMap
+): Promise<Rule34VideoDetailResult | null> {
+  if (!isAllowedMediaUrl(postUrl, 'rule34video')) return null;
+
+  const existingFlight = inFlightRule34VideoDetails.get(postUrl);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  const task = (async (): Promise<Rule34VideoDetailResult | null> => {
+    try {
+      const auth = resolveRule34VideoAuth(clientAuth?.rule34video);
+      const headers: Record<string, string> = {
+        'User-Agent': BROWSER_UA,
+        Referer: 'https://rule34video.com/',
+        Accept: 'text/html,application/xhtml+xml,*/*',
+      };
+      const cookie = sanitizeCookieHeader(auth?.authToken);
+      if (cookie) headers.Cookie = cookie;
+
+      const res = await upstreamFetch(postUrl, {
+        headers,
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) return null;
+
+      const html = await res.text();
+      const qualities = extractRule34VideoQualities(html);
+      const validMp4 = qualities[0]?.url || null;
+      if (qualities.length > 0) {
+        setCachedVideoQualities(postUrl, qualities);
+      }
+      if (validMp4) {
+        setResolvedCache(`video:rule34video:${postUrl}`, validMp4);
+      }
+
+      const parsed = parseRule34VideoDetailTags(html);
+      const idMatch = idHint || postUrl.match(/\/video\/(\d+)\//i)?.[1];
+      if (idMatch && parsed.tags.length > 0) {
+        const uid = `rule34video:${idMatch}`;
+        if (postTagsCache.size >= MAX_POST_TAGS_CACHE) {
+          const oldest = postTagsCache.keys().next().value;
+          if (oldest !== undefined) postTagsCache.delete(oldest);
+        }
+        postTagsCache.set(uid, {
+          expiresAt: Date.now() + POST_TAGS_CACHE_TTL_MS,
+          data: {
+            uid,
+            tags: parsed.tags,
+            categorizedTags: parsed.categorizedTags,
+            author: parsed.author,
+          },
+        });
+      }
+
+      return {
+        mp4Url: validMp4,
+        qualities,
+        tags: parsed.tags,
+        categorizedTags: parsed.categorizedTags,
+        author: parsed.author,
+      };
+    } catch {
+      return null;
+    }
+  })();
+
+  inFlightRule34VideoDetails.set(postUrl, task);
+  try {
+    return await task;
+  } finally {
+    inFlightRule34VideoDetails.delete(postUrl);
+  }
+}
+
+// ── On-Demand Post Categorized Tag Fetching (/api/post-tags) ──
+
+export async function fetchPostCategorizedTags(
+  source: BoardSource,
+  id: string,
+  postUrl: string,
+  existingTags: string[],
+  clientAuth?: BoardAuthMap
+): Promise<PostTagsResponse> {
+  const uid = `${source}:${id}`;
+  const cached = postTagsCache.get(uid);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+
+  let result: PostTagsResponse = {
+    uid,
+    tags: existingTags,
+    categorizedTags:
+      source === 'paheal'
+        ? {
+            artists: [],
+            copyrights: [],
+            characters: [],
+            general: existingTags,
+            meta: [],
+          }
+        : classifyFlatTags(existingTags),
+    author: null,
+  };
+
+  if (source === 'rule34video' && isAllowedMediaUrl(postUrl, 'rule34video')) {
+    const detail = await fetchAndCacheRule34VideoDetail(
+      postUrl,
+      id,
+      clientAuth
+    );
+    if (detail) {
+      result = {
+        uid,
+        tags: detail.tags,
+        categorizedTags: detail.categorizedTags,
+        author: detail.author,
+      };
+    }
+  } else if (
+    (source === 'rule34' || source === 'gelbooru' || source === 'tbib') &&
+    existingTags.length > 0
+  ) {
+    try {
+      // Step 1: Fast batch lookup (global cache + Danbooru tags.json batch of 100)
+      const typeMap = await lookupTagTypesBatch(existingTags, 200);
+
+      // Step 2: Resolve any tags still missing (e.g. Rule34-specific artists / OCs)
+      const missingTags = existingTags.filter(
+        (tag) => !typeMap.has(tag.trim().toLowerCase())
+      );
+      if (missingTags.length > 0) {
+        const extraMap = await lookupRemainingTagTypesForBooru(
+          source,
+          missingTags,
+          clientAuth
+        );
+        for (const [k, v] of extraMap.entries()) {
+          typeMap.set(k, v);
+        }
+      }
+
+      const categorized = categorizeTagsFromTypeMap(existingTags, typeMap);
+      result = {
+        uid,
+        tags: existingTags,
+        categorizedTags: categorized,
+        author: categorized.artists[0]
+          ? categorized.artists[0].replace(/_/g, ' ')
+          : null,
+      };
+    } catch {
+      // Fallback to flat tags
+    }
+  }
+
+  if (result.tags.length > 0) {
+    if (postTagsCache.size >= MAX_POST_TAGS_CACHE) {
+      const oldest = postTagsCache.keys().next().value;
+      if (oldest !== undefined) postTagsCache.delete(oldest);
+    }
+    postTagsCache.set(uid, {
+      expiresAt: Date.now() + POST_TAGS_CACHE_TTL_MS,
+      data: result,
+    });
+  }
+
+  return result;
+}
+
+// ── Fast Image Proxy (LRU Byte Cache + Streaming + In-Flight Deduplication + ETag) ──
+
+function createLinkedTimeoutSignal(
+  timeoutMs: number,
+  parent?: AbortSignal
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onParentAbort = () => controller.abort();
+  if (parent) {
+    if (parent.aborted) {
+      controller.abort();
+    } else {
+      parent.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (parent) parent.removeEventListener('abort', onParentAbort);
+    },
+  };
+}
+
+async function findFirstValidCandidate(
+  candidates: string[],
+  probe: (candidate: string, signal: AbortSignal) => Promise<boolean>
+): Promise<string | null> {
+  if (candidates.length === 0) return null;
+  const controller = new AbortController();
+  const outcomes: Array<boolean | undefined> = new Array(candidates.length);
+  let settled = false;
+
+  return new Promise<string | null>((resolve) => {
+    const evaluate = () => {
+      if (settled) return;
+      for (let i = 0; i < candidates.length; i++) {
+        if (outcomes[i] === true) {
+          settled = true;
+          controller.abort();
+          resolve(candidates[i]);
+          return;
+        }
+        if (outcomes[i] === undefined) {
+          return;
+        }
+      }
+      settled = true;
+      resolve(null);
+    };
+
+    candidates.forEach((candidate, idx) => {
+      probe(candidate, controller.signal)
+        .then((ok) => {
+          outcomes[idx] = ok;
+          evaluate();
+        })
+        .catch(() => {
+          outcomes[idx] = false;
+          evaluate();
+        });
+    });
+  });
+}
+
+async function safeFetchImage(
+  url: string,
+  source: BoardSource,
+  externalSignal?: AbortSignal
+): Promise<Response | null> {
+  let currentUrl = url;
+  const referer = REFERER_BY_SOURCE[source];
+
+  for (let hop = 0; hop < 3; hop++) {
+    if (!isAllowedMediaUrl(currentUrl, source)) {
+      return null;
+    }
+
+    const { signal, cleanup } = createLinkedTimeoutSignal(10000, externalSignal);
+    let res: Response;
+    try {
+      res = await upstreamFetch(currentUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          'User-Agent': source === 'danbooru' ? DANBOORU_UA : BROWSER_UA,
+          Referer: referer,
+          Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+        },
+        signal,
+      });
+    } finally {
+      cleanup();
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      res.body?.cancel?.().catch(() => undefined);
+      if (!location) return null;
+      try {
+        currentUrl = new URL(location, currentUrl).toString();
+      } catch {
+        return null;
+      }
+      continue;
+    }
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (res.ok && contentType.startsWith('image/')) {
+      return res;
+    }
+    res.body?.cancel?.().catch(() => undefined);
+    return null;
+  }
+
+  return null;
+}
+
+async function probeImageCandidate(
+  url: string,
+  source: BoardSource,
+  parentSignal?: AbortSignal
+): Promise<boolean> {
+  if (!isAllowedMediaUrl(url, source)) return false;
+  const { signal, cleanup } = createLinkedTimeoutSignal(3000, parentSignal);
+  try {
+    const res = await upstreamFetch(url, {
+      method: 'HEAD',
+      redirect: 'manual',
+      headers: {
+        'User-Agent': source === 'danbooru' ? DANBOORU_UA : BROWSER_UA,
+        Referer: REFERER_BY_SOURCE[source],
+        Accept: 'image/*',
+      },
+      signal,
+    });
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const contentLength = Number(res.headers.get('content-length') || '0');
+    return (
+      res.ok &&
+      contentType.startsWith('image/') &&
+      contentLength <= 20 * 1024 * 1024
+    );
+  } catch {
+    return false;
+  } finally {
+    cleanup();
+  }
+}
+
+function getImageCacheKey(
+  rawUrl: string,
+  source: BoardSource,
+  mode: 'preview' | 'full' | 'thumb'
+): string {
+  const needsModeDerivation =
+    (source === 'rule34' || source === 'gelbooru') &&
+    rawUrl.includes('/thumbnails/') &&
+    mode !== 'thumb';
+  return needsModeDerivation ? `${source}:${mode}:${rawUrl}` : `${source}:${rawUrl}`;
+}
+
+async function resolveImageCandidates(
+  rawUrl: string,
+  source: BoardSource,
+  mode: 'preview' | 'full' | 'thumb',
+  cacheKey: string,
+  fallbackUrl?: string
+): Promise<string[]> {
+  const cachedResolved = getResolvedCache(cacheKey);
+  const candidates: string[] = [];
+
+  if (cachedResolved) {
+    candidates.push(cachedResolved);
+  } else if (
+    (source === 'rule34' || source === 'gelbooru') &&
+    rawUrl.includes('/thumbnails/') &&
+    mode !== 'thumb'
+  ) {
+    const derived = deriveBooruHighResCandidates(rawUrl, mode);
+    const highResCandidates = derived.slice(0, -1);
+    const winner = await findFirstValidCandidate(highResCandidates, (c, sig) =>
+      probeImageCandidate(c, source, sig)
+    );
+    if (winner) {
+      candidates.push(winner);
+    }
+    candidates.push(rawUrl);
+  } else {
+    candidates.push(rawUrl);
+  }
+
+  if (
+    fallbackUrl &&
+    isAllowedMediaUrl(fallbackUrl, source) &&
+    !candidates.includes(fallbackUrl)
+  ) {
+    candidates.push(fallbackUrl);
+  }
+
+  return candidates;
+}
+
+export type ProxiedImageResult =
+  | {
+      kind: 'cached';
+      buffer: Buffer;
+      contentType: string;
+      etag: string;
+    }
+  | {
+      kind: 'stream';
+      response: Response;
+      contentType: string;
+      contentLength: number | null;
+    };
+
+export async function openProxiedImage(
+  rawUrl: string,
+  source: BoardSource,
+  mode: 'preview' | 'full' | 'thumb',
+  fallbackUrl?: string,
+  externalSignal?: AbortSignal
+): Promise<ProxiedImageResult | null> {
+  if (!isAllowedMediaUrl(rawUrl, source)) {
+    return null;
+  }
+
+  const cacheKey = getImageCacheKey(rawUrl, source, mode);
+  const cachedBytes = getCachedImageBytes(cacheKey);
+  if (cachedBytes) {
+    return { kind: 'cached', ...cachedBytes };
+  }
+
+  const existingFlight = inFlightImageFetches.get(cacheKey);
+  if (existingFlight) {
+    const hit = await existingFlight;
+    return hit ? { kind: 'cached', ...hit } : null;
+  }
+
+  const candidates = await resolveImageCandidates(
+    rawUrl,
+    source,
+    mode,
+    cacheKey,
+    fallbackUrl
+  );
+
+  for (const candidate of candidates) {
+    try {
+      const res = await safeFetchImage(candidate, source, externalSignal);
+      if (!res) continue;
+
+      const contentLength = Number(res.headers.get('content-length') || '0');
+      if (contentLength > 20 * 1024 * 1024) {
+        res.body?.cancel?.().catch(() => undefined);
+        continue;
+      }
+
+      const contentType = res.headers.get('content-type') || 'image/jpeg';
+
+      // Stream full-size or large (>1MB) uncached images directly to client for instant progressive paint
+      if (
+        res.body &&
+        (contentLength > LARGE_IMAGE_STREAM_THRESHOLD ||
+          (mode === 'full' && (contentLength === 0 || contentLength > 512 * 1024)))
+      ) {
+        setResolvedCache(cacheKey, candidate);
+        return {
+          kind: 'stream',
+          response: res,
+          contentType,
+          contentLength: Number.isFinite(contentLength) && contentLength > 0 ? contentLength : null,
+        };
+      }
+
+      const bufferTask = (async () => {
+        const arrayBuffer = await res.arrayBuffer();
+        if (
+          arrayBuffer.byteLength === 0 ||
+          arrayBuffer.byteLength > 20 * 1024 * 1024
+        ) {
+          return null;
+        }
+        const buffer = (
+          typeof Buffer !== 'undefined'
+            ? Buffer.from(arrayBuffer)
+            : new Uint8Array(arrayBuffer)
+        ) as Buffer;
+        const etag = `"${hashShortHex(`${candidate}:${buffer.length}`, 16)}"`;
+        setResolvedCache(cacheKey, candidate);
+        setCachedImageBytes(cacheKey, buffer, contentType, etag);
+        return { buffer, contentType, etag };
+      })();
+
+      inFlightImageFetches.set(cacheKey, bufferTask);
+      try {
+        const loaded = await bufferTask;
+        if (loaded) {
+          return { kind: 'cached', ...loaded };
+        }
+      } finally {
+        inFlightImageFetches.delete(cacheKey);
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  return null;
+}
+
+export async function fetchProxiedImage(
+  rawUrl: string,
+  source: BoardSource,
+  mode: 'preview' | 'full' | 'thumb',
+  fallbackUrl?: string
+): Promise<{ buffer: Buffer; contentType: string; etag: string } | null> {
+  if (!isAllowedMediaUrl(rawUrl, source)) {
+    return null;
+  }
+
+  const cacheKey = getImageCacheKey(rawUrl, source, mode);
+  const cachedBytes = getCachedImageBytes(cacheKey);
+  if (cachedBytes) {
+    return cachedBytes;
+  }
+
+  const existingFlight = inFlightImageFetches.get(cacheKey);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  const task = (async () => {
+    const candidates = await resolveImageCandidates(
+      rawUrl,
+      source,
+      mode,
+      cacheKey,
+      fallbackUrl
+    );
+
+    for (const candidate of candidates) {
+      try {
+        const res = await safeFetchImage(candidate, source);
+        if (!res) continue;
+
+        const contentLength = Number(res.headers.get('content-length') || '0');
+        if (contentLength > 20 * 1024 * 1024) {
+          res.body?.cancel?.().catch(() => undefined);
+          continue;
+        }
+
+        const arrayBuffer = await res.arrayBuffer();
+        if (
+          arrayBuffer.byteLength === 0 ||
+          arrayBuffer.byteLength > 20 * 1024 * 1024
+        ) {
+          continue;
+        }
+
+        const buffer = (
+          typeof Buffer !== 'undefined'
+            ? Buffer.from(arrayBuffer)
+            : new Uint8Array(arrayBuffer)
+        ) as Buffer;
+        const contentType = res.headers.get('content-type') || 'image/jpeg';
+        const etag = `"${hashShortHex(`${candidate}:${buffer.length}`, 16)}"`;
+
+        setResolvedCache(cacheKey, candidate);
+        setCachedImageBytes(cacheKey, buffer, contentType, etag);
+        return { buffer, contentType, etag };
+      } catch {
+        // Try next candidate
+      }
+    }
+
+    return null;
+  })();
+
+  inFlightImageFetches.set(cacheKey, task);
+  try {
+    return await task;
+  } finally {
+    inFlightImageFetches.delete(cacheKey);
+  }
+}
+
+// ── Strictly Site-Scoped Autocomplete ──
+
+async function queryRule34Autocomplete(term: string): Promise<RawTagSuggestion[]> {
+  try {
+    const res = await upstreamFetch(
+      `https://api.rule34.xxx/autocomplete.php?q=${encodeURIComponent(term)}`,
+      {
+        headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
+        signal: AbortSignal.timeout(3500),
+      }
+    );
+    return res.ok ? parseRule34AutocompleteJson(await res.json()) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function queryTbibAutocomplete(
+  term: string,
+  includeWildcard = true
+): Promise<RawTagSuggestion[]> {
+  const cleanTerm = term.trim().replace(/\s+/g, '_');
+  if (!cleanTerm) return [];
+
+  const headers = {
+    'User-Agent': BROWSER_UA,
+    Referer: REFERER_BY_SOURCE.tbib,
+  };
+
+  // 1. Fast prefix autocomplete (~190ms, sorted by count)
+  const prefixTask = upstreamFetch(
+    `https://tbib.org/autocomplete.php?q=${encodeURIComponent(cleanTerm)}`,
+    {
+      headers: { ...headers, Accept: 'application/json' },
+      signal: AbortSignal.timeout(2500),
+    }
+  )
+    .then(async (res) =>
+      res.ok ? parseTbibAutocompleteJson(await res.json()) : []
+    )
+    .catch(() => [] as RawTagSuggestion[]);
+
+  if (!includeWildcard || cleanTerm.length < 2) {
+    return prefixTask;
+  }
+
+  // 2. Full TBIB wildcard tag list sorted by highest post count (finds substring tags like `honkai:_star_rail` for `star_rail`)
+  const wildcardListUrl = new URL('https://tbib.org/index.php');
+  wildcardListUrl.searchParams.set('page', 'tags');
+  wildcardListUrl.searchParams.set('s', 'list');
+  wildcardListUrl.searchParams.set('tags', `*${cleanTerm}*`);
+  wildcardListUrl.searchParams.set('sort', 'desc');
+  wildcardListUrl.searchParams.set('order_by', 'index_count');
+
+  const wildcardTask = upstreamFetch(wildcardListUrl.toString(), {
+    headers: { ...headers, Accept: 'text/html,*/*' },
+    signal: AbortSignal.timeout(2400),
+  })
+    .then(async (res) =>
+      res.ok ? parseTbibTagListHtml(await res.text()) : []
+    )
+    .catch(() => [] as RawTagSuggestion[]);
+
+  const [prefixHits, wildcardHits] = await Promise.all([
+    prefixTask,
+    wildcardTask,
+  ]);
+  const combined = [...prefixHits, ...wildcardHits];
+
+  // Fallback to DAPI wildcard XML only when both returned sparse hits (e.g. >1000 matches refine notice)
+  if (combined.length < 5 && cleanTerm.length >= 3) {
+    try {
+      const xmlUrl = new URL('https://tbib.org/index.php');
+      xmlUrl.searchParams.set('page', 'dapi');
+      xmlUrl.searchParams.set('s', 'tag');
+      xmlUrl.searchParams.set('q', 'index');
+      xmlUrl.searchParams.set('limit', '25');
+      xmlUrl.searchParams.set('name_pattern', `%${cleanTerm}%`);
+      const xmlRes = await upstreamFetch(xmlUrl.toString(), {
+        headers: { ...headers, Accept: 'application/xml,text/xml,*/*' },
+        signal: AbortSignal.timeout(1800),
+      });
+      if (xmlRes.ok) {
+        combined.push(...parseTbibTagsXml(await xmlRes.text()));
+      }
+    } catch {
+      // Ignore fallback timeout
+    }
+  }
+
+  return combined;
+}
+
+async function queryAllTheFallenAutocomplete(
+  term: string,
+  clientCreds?: SiteCredentials
+): Promise<RawTagSuggestion[]> {
+  try {
+    const auth = resolveAllTheFallenAuth(clientCreds);
+    const url = new URL('https://booru.allthefallen.moe/autocomplete.json');
+    url.searchParams.set('search[query]', term);
+    url.searchParams.set('search[type]', 'tag_query');
+    url.searchParams.set('limit', '15');
+    if (auth?.username && auth?.apiKey) {
+      url.searchParams.set('login', auth.username);
+      url.searchParams.set('api_key', auth.apiKey);
+    }
+
+    const headers: Record<string, string> = {
+      'User-Agent': BROWSER_UA,
+      Referer: REFERER_BY_SOURCE.allthefallen,
+      Accept: 'application/json',
+    };
+    if (auth?.username && auth?.apiKey) {
+      headers.Authorization = `Basic ${encodeBase64Utf8(
+        `${auth.username}:${auth.apiKey}`
+      )}`;
+    }
+    const cookie = sanitizeCookieHeader(auth?.authToken);
+    if (cookie) {
+      headers.Cookie = cookie;
+    }
+
+    const res = await upstreamFetch(url.toString(), {
+      headers,
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!res.ok) return [];
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('application/json')) return [];
+    return parseAllTheFallenAutocompleteJson(await res.json());
+  } catch {
+    return [];
+  }
+}
+
+async function queryGelbooruAutocomplete(
+  term: string
+): Promise<RawTagSuggestion[]> {
+  try {
+    const url = new URL('https://gelbooru.com/index.php');
+    url.searchParams.set('page', 'autocomplete2');
+    url.searchParams.set('term', term);
+    url.searchParams.set('type', 'tag_query');
+    url.searchParams.set('limit', '15');
+
+    const res = await upstreamFetch(url.toString(), {
+      headers: {
+        'User-Agent': BROWSER_UA,
+        Referer: 'https://gelbooru.com/',
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(3500),
+    });
+    return res.ok ? parseGelbooruAutocompleteJson(await res.json()) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function queryDanbooruAutocomplete(
+  term: string
+): Promise<RawTagSuggestion[]> {
+  try {
+    const url = new URL('https://danbooru.donmai.us/autocomplete.json');
+    url.searchParams.set('search[query]', term);
+    url.searchParams.set('search[type]', 'tag_query');
+    url.searchParams.set('limit', '15');
+
+    const res = await upstreamFetch(url.toString(), {
+      headers: { 'User-Agent': DANBOORU_UA, Accept: 'application/json' },
+      signal: AbortSignal.timeout(3500),
+    });
+    return res.ok ? parseDanbooruAutocompleteJson(await res.json()) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function queryPahealAutocomplete(
+  term: string
+): Promise<RawTagSuggestion[]> {
+  try {
+    const res = await upstreamFetch(
+      `https://rule34.paheal.net/api/internal/autocomplete?s=${encodeURIComponent(
+        term
+      )}`,
+      {
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Referer: 'https://rule34.paheal.net/',
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(3500),
+      }
+    );
+    return res.ok ? parsePahealAutocompleteJson(await res.json()) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function queryRule34VideoAutocomplete(
+  term: string
+): Promise<RawTagSuggestion[]> {
+  const [tags, cats, models] = await Promise.all([
+    queryRule34VideoAutocompleteEndpoint('tags_json.php', 'tag', term),
+    queryRule34VideoAutocompleteEndpoint(
+      'categories_json.php',
+      'category',
+      term
+    ),
+    queryRule34VideoAutocompleteEndpoint('models_json.php', 'model', term),
+  ]);
+  return [...tags, ...cats, ...models];
+}
+
+export async function fetchTagSuggestions(
+  rawQuery: string,
+  source: SourceFilter,
+  clientAuth?: BoardAuthMap
+): Promise<TagSuggestionsResponse> {
+  const query = rawQuery.trim();
+  if (!query) {
+    return { query: '', suggestions: [] };
+  }
+
+  const authKey =
+    source === 'allthefallen' || source === 'all'
+      ? authFingerprint(clientAuth)
+      : 'anon';
+  const cacheKey = `${source}|${query.toLowerCase()}|${authKey}`;
+  const cached = tagsCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+
+  const booruQuery = query.replace(/\s+/g, '_');
+  const words = query.replace(/_/g, ' ').split(/\s+/).filter(Boolean);
+  const queryVariants = [booruQuery];
+  if (words.length === 2) {
+    const reversed = `${words[1]}_${words[0]}`;
+    if (reversed.toLowerCase() !== booruQuery.toLowerCase()) {
+      queryVariants.push(reversed);
+    }
+  }
+
+  const tasks: Array<Promise<RawTagSuggestion[]>> = [];
+
+  // Strict single-site isolation so tags NEVER mix across platforms when viewing a specific site
+  if (source === 'danbooru') {
+    for (const q of queryVariants) tasks.push(queryDanbooruAutocomplete(q));
+  } else if (source === 'paheal') {
+    for (const q of queryVariants) tasks.push(queryPahealAutocomplete(q));
+  } else if (source === 'rule34') {
+    for (const q of queryVariants) tasks.push(queryRule34Autocomplete(q));
+  } else if (source === 'gelbooru') {
+    for (const q of queryVariants) tasks.push(queryGelbooruAutocomplete(q));
+  } else if (source === 'tbib') {
+    for (const q of queryVariants) tasks.push(queryTbibAutocomplete(q, true));
+  } else if (source === 'allthefallen') {
+    for (const q of queryVariants)
+      tasks.push(queryAllTheFallenAutocomplete(q, clientAuth?.allthefallen));
+  } else if (source === 'rule34video') {
+    tasks.push(queryRule34VideoAutocomplete(query));
+  } else {
+    for (const q of queryVariants) {
+      tasks.push(queryDanbooruAutocomplete(q));
+      tasks.push(queryRule34Autocomplete(q));
+      tasks.push(queryGelbooruAutocomplete(q));
+      tasks.push(queryTbibAutocomplete(q, false));
+    }
+    tasks.push(
+      queryAllTheFallenAutocomplete(booruQuery, clientAuth?.allthefallen)
+    );
+    tasks.push(queryPahealAutocomplete(booruQuery));
+    tasks.push(queryRule34VideoAutocomplete(query));
+  }
+
+  const allRaw = (await Promise.all(tasks)).flat();
+  const scopedRaw =
+    source === 'all' ? allRaw : allRaw.filter((item) => item.source === source);
+
+  const preserveExact = source === 'rule34video' || source === 'paheal';
+  const suggestions = mergeAndSortTagSuggestions(
+    scopedRaw,
+    query,
+    15,
+    preserveExact
+  );
+  const response: TagSuggestionsResponse = { query, suggestions };
+
+  if (suggestions.length > 0) {
+    if (tagsCache.size >= MAX_TAGS_CACHE) {
+      const oldest = tagsCache.keys().next().value;
+      if (oldest !== undefined) tagsCache.delete(oldest);
+    }
+    tagsCache.set(cacheKey, {
+      expiresAt: Date.now() + TAGS_CACHE_TTL_MS,
+      data: response,
+    });
+  }
+
+  return response;
+}
+
+// ── Video Streaming Proxy (Redirect Cache + 768KB Head-Chunk Pre-Warm Buffer) ──
+
+export const VIDEO_HEAD_CHUNK_BYTES = 768 * 1024;
+const MAX_VIDEO_HEAD_CACHE_BYTES = 48 * 1024 * 1024; // 48 MB
+const MAX_VIDEO_HEAD_CACHE_ENTRIES = 64;
+const VIDEO_HEAD_CACHE_TTL_MS = 10 * 60 * 1000;
+
+const videoRedirectCache = new Map<string, { url: string; expiresAt: number }>();
+const MAX_VIDEO_REDIRECT_CACHE = 600;
+const VIDEO_REDIRECT_TTL_MS = 8 * 60 * 1000;
+
+function getVideoRedirectCache(source: BoardSource, url: string): string | undefined {
+  const key = `${source}:${url}`;
+  const hit = videoRedirectCache.get(key);
+  if (!hit) return undefined;
+  if (hit.expiresAt <= Date.now()) {
+    videoRedirectCache.delete(key);
+    return undefined;
+  }
+  return hit.url;
+}
+
+function setVideoRedirectCache(source: BoardSource, url: string, finalUrl: string): void {
+  if (!finalUrl || finalUrl === url || !isAllowedMediaUrl(finalUrl, source)) return;
+  const key = `${source}:${url}`;
+  if (videoRedirectCache.size >= MAX_VIDEO_REDIRECT_CACHE) {
+    const oldest = videoRedirectCache.keys().next().value;
+    if (oldest !== undefined) videoRedirectCache.delete(oldest);
+  }
+  videoRedirectCache.set(key, {
+    url: finalUrl,
+    expiresAt: Date.now() + VIDEO_REDIRECT_TTL_MS,
+  });
+}
+
+function deleteVideoRedirectCache(source: BoardSource, url: string): void {
+  videoRedirectCache.delete(`${source}:${url}`);
+}
+
+export interface CachedVideoHead {
+  bytes: Uint8Array;
+  contentType: string;
+  totalSize: number | null;
+  finalUrl: string;
+  expiresAt: number;
+}
+
+const videoHeadCache = new Map<string, CachedVideoHead>();
+let videoHeadCacheTotalBytes = 0;
+const inFlightVideoWarms = new Map<string, Promise<boolean>>();
+
+export function getCachedVideoHead(
+  resolvedUrl: string,
+  source: BoardSource
+): CachedVideoHead | null {
+  const key = `${source}:${resolvedUrl}`;
+  const hit = videoHeadCache.get(key);
+  if (!hit) return null;
+  if (hit.expiresAt <= Date.now()) {
+    videoHeadCache.delete(key);
+    videoHeadCacheTotalBytes = Math.max(0, videoHeadCacheTotalBytes - hit.bytes.byteLength);
+    return null;
+  }
+  // Refresh LRU order
+  videoHeadCache.delete(key);
+  videoHeadCache.set(key, hit);
+  return hit;
+}
+
+export function setCachedVideoHead(
+  resolvedUrl: string,
+  source: BoardSource,
+  entry: Omit<CachedVideoHead, 'expiresAt'>
+): void {
+  if (entry.bytes.byteLength === 0 || entry.bytes.byteLength > VIDEO_HEAD_CHUNK_BYTES) {
+    return;
+  }
+  const key = `${source}:${resolvedUrl}`;
+  const existing = videoHeadCache.get(key);
+  if (existing) {
+    videoHeadCacheTotalBytes = Math.max(
+      0,
+      videoHeadCacheTotalBytes - existing.bytes.byteLength
+    );
+    videoHeadCache.delete(key);
+  }
+  while (
+    videoHeadCache.size >= MAX_VIDEO_HEAD_CACHE_ENTRIES ||
+    videoHeadCacheTotalBytes + entry.bytes.byteLength > MAX_VIDEO_HEAD_CACHE_BYTES
+  ) {
+    const oldestKey = videoHeadCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = videoHeadCache.get(oldestKey);
+    if (oldest) {
+      videoHeadCacheTotalBytes = Math.max(
+        0,
+        videoHeadCacheTotalBytes - oldest.bytes.byteLength
+      );
+    }
+    videoHeadCache.delete(oldestKey);
+  }
+  videoHeadCache.set(key, {
+    ...entry,
+    expiresAt: Date.now() + VIDEO_HEAD_CACHE_TTL_MS,
+  });
+  videoHeadCacheTotalBytes += entry.bytes.byteLength;
+}
+
+export function evictCachedVideoHead(resolvedUrl: string, source: BoardSource): void {
+  const key = `${source}:${resolvedUrl}`;
+  const existing = videoHeadCache.get(key);
+  if (existing) {
+    videoHeadCacheTotalBytes = Math.max(
+      0,
+      videoHeadCacheTotalBytes - existing.bytes.byteLength
+    );
+    videoHeadCache.delete(key);
+  }
+  deleteVideoRedirectCache(source, resolvedUrl);
+}
+
+async function probeVideoCandidate(
+  url: string,
+  source: BoardSource,
+  parentSignal?: AbortSignal
+): Promise<boolean> {
+  if (!isAllowedMediaUrl(url, source)) return false;
+  const { signal, cleanup } = createLinkedTimeoutSignal(3000, parentSignal);
+  try {
+    const res = await upstreamFetch(url, {
+      method: 'HEAD',
+      redirect: 'manual',
+      headers: {
+        'User-Agent': source === 'danbooru' ? DANBOORU_UA : BROWSER_UA,
+        Referer: REFERER_BY_SOURCE[source],
+        Accept: 'video/mp4,video/webm,video/*',
+      },
+      signal,
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (loc) {
+        const nextUrl = new URL(loc, url).toString();
+        return isAllowedMediaUrl(nextUrl, source);
+      }
+    }
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    return (
+      res.ok &&
+      (contentType.startsWith('video/') ||
+        contentType === 'application/octet-stream')
+    );
+  } catch {
+    return false;
+  } finally {
+    cleanup();
+  }
+}
+
+export async function fetchVideoQualities(
+  rawUrl: string,
+  source: BoardSource
+): Promise<VideoQualitiesResponse> {
+  if (!isAllowedMediaUrl(rawUrl, source)) {
+    return { qualities: [], defaultQuality: null };
+  }
+
+  if (
+    source === 'rule34video' &&
+    /^https:\/\/rule34video\.com\/video\/\d+\//i.test(rawUrl)
+  ) {
+    let qualities = getCachedVideoQualities(rawUrl);
+    if (!qualities) {
+      const detail = await fetchAndCacheRule34VideoDetail(rawUrl);
+      qualities = detail?.qualities || [];
+    }
+    const stripped = qualities.map(({ id, label, height }) => ({
+      id,
+      label,
+      height,
+    }));
+    return {
+      qualities: stripped,
+      defaultQuality: stripped[0]?.id || null,
+    };
+  }
+
+  return {
+    qualities: [{ id: 'original', label: 'Original', height: 0 }],
+    defaultQuality: 'original',
+  };
+}
+
+export async function resolveVideoMediaUrl(
+  rawUrl: string,
+  source: BoardSource,
+  preferredQuality = 'max'
+): Promise<string | null> {
+  if (!isAllowedMediaUrl(rawUrl, source)) return null;
+
+  const normQuality = (preferredQuality || 'max').trim().toLowerCase();
+  const isMax = !normQuality || normQuality === 'max';
+
+  if (
+    source === 'rule34video' &&
+    /^https:\/\/rule34video\.com\/video\/\d+\//i.test(rawUrl)
+  ) {
+    let qualities = getCachedVideoQualities(rawUrl);
+    if (!qualities) {
+      const detail = await fetchAndCacheRule34VideoDetail(rawUrl);
+      qualities = detail?.qualities || [];
+    }
+    const picked = pickQualityVariant(qualities, normQuality);
+    if (picked?.url && isAllowedMediaUrl(picked.url, 'rule34video')) {
+      return picked.url;
+    }
+    return null;
+  }
+
+  const cacheKey = isMax
+    ? `video:${source}:${rawUrl}`
+    : `video:${source}:${normQuality}:${rawUrl}`;
+  const cached = getResolvedCache(cacheKey);
+  if (cached && isAllowedMediaUrl(cached, source)) {
+    return cached;
+  }
+
+  if (
+    source === 'rule34video' &&
+    rawUrl.includes('rule34video.com/get_file/')
+  ) {
+    return rawUrl;
+  }
+
+  if (
+    source === 'danbooru' ||
+    source === 'paheal' ||
+    source === 'tbib' ||
+    source === 'allthefallen'
+  ) {
+    setResolvedCache(cacheKey, rawUrl);
+    return rawUrl;
+  }
+
+  const candidates = deriveBooruVideoCandidates(rawUrl, source);
+  if (candidates.length === 1) {
+    setResolvedCache(cacheKey, candidates[0]);
+    return candidates[0];
+  }
+  if (candidates.length > 1) {
+    const winner = await findFirstValidCandidate(candidates, (c, sig) =>
+      probeVideoCandidate(c, source, sig)
+    );
+    if (winner) {
+      setResolvedCache(cacheKey, winner);
+      return winner;
+    }
+  }
+
+  return null;
+}
+
+export async function safeFetchVideoStream(
+  url: string,
+  source: BoardSource,
+  rangeHeader: string | undefined,
+  signal: AbortSignal
+): Promise<{ response: Response; finalUrl: string } | null> {
+  const referer = REFERER_BY_SOURCE[source];
+
+  const makeHeaders = (): Record<string, string> => {
+    const headers: Record<string, string> = {
+      'User-Agent': source === 'danbooru' ? DANBOORU_UA : BROWSER_UA,
+      Referer: referer,
+      Accept: 'video/mp4,video/webm,video/*;q=0.9,*/*;q=0.5',
+    };
+    if (rangeHeader) {
+      headers.Range = rangeHeader;
+    }
+    return headers;
+  };
+
+  // Fast path: skip 302 redirect chains by hitting cached final CDN URL directly
+  const cachedFinal = getVideoRedirectCache(source, url);
+  if (cachedFinal && cachedFinal !== url && isAllowedMediaUrl(cachedFinal, source)) {
+    try {
+      const directRes = await upstreamFetch(cachedFinal, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: makeHeaders(),
+        signal,
+      });
+      if (directRes.ok || directRes.status === 206 || directRes.status === 416) {
+        return { response: directRes, finalUrl: cachedFinal };
+      }
+      directRes.body?.cancel?.().catch(() => undefined);
+      deleteVideoRedirectCache(source, url);
+    } catch {
+      if (signal.aborted) return null;
+      deleteVideoRedirectCache(source, url);
+    }
+  }
+
+  let currentUrl = url;
+  for (let hop = 0; hop < 4; hop++) {
+    if (!isAllowedMediaUrl(currentUrl, source)) {
+      return null;
+    }
+
+    const res = await upstreamFetch(currentUrl, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: makeHeaders(),
+      signal,
+    });
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      res.body?.cancel?.().catch(() => undefined);
+      if (!location) return null;
+      try {
+        currentUrl = new URL(location, currentUrl).toString();
+      } catch {
+        return null;
+      }
+      continue;
+    }
+
+    if ((res.ok || res.status === 206) && currentUrl !== url) {
+      setVideoRedirectCache(source, url, currentUrl);
+    }
+
+    return { response: res, finalUrl: currentUrl };
+  }
+
+  return null;
+}
+
+function parseContentRangeTotal(contentRange: string | null): number | null {
+  if (!contentRange) return null;
+  const match = contentRange.match(/bytes\s+\d+-\d+\/(\d+)/i);
+  if (!match) return null;
+  const total = Number.parseInt(match[1], 10);
+  return Number.isFinite(total) && total > 0 ? total : null;
+}
+
+export function getCachedPostTagsForVideoUrl(
+  rawUrl: string,
+  source: BoardSource
+): PostTagsResponse | null {
+  if (source !== 'rule34video') return null;
+  const idMatch = rawUrl.match(/\/video\/(\d+)\//i)?.[1];
+  if (!idMatch) return null;
+  const cached = postTagsCache.get(`rule34video:${idMatch}`);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+  return null;
+}
+
+export async function warmVideoMedia(
+  rawUrl: string,
+  source: BoardSource,
+  preferredQuality = 'max'
+): Promise<boolean> {
+  if (!isAllowedMediaUrl(rawUrl, source)) return false;
+
+  const normQuality = (preferredQuality || 'max').trim().toLowerCase();
+  const warmKey = `${source}:${normQuality}:${rawUrl}`;
+  const existingFlight = inFlightVideoWarms.get(warmKey);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  const task = (async (): Promise<boolean> => {
+    try {
+      const resolvedUrl = await resolveVideoMediaUrl(
+        rawUrl,
+        source,
+        normQuality
+      );
+      if (!resolvedUrl || !isAllowedMediaUrl(resolvedUrl, source)) {
+        return false;
+      }
+      if (getCachedVideoHead(resolvedUrl, source)) {
+        return true;
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 7000);
+      try {
+        const rangeEnd = VIDEO_HEAD_CHUNK_BYTES - 1;
+        const streamResult = await safeFetchVideoStream(
+          resolvedUrl,
+          source,
+          `bytes=0-${rangeEnd}`,
+          controller.signal
+        );
+        if (!streamResult) return false;
+
+        const { response: upstream, finalUrl } = streamResult;
+        const rawCt = (upstream.headers.get('content-type') || '').toLowerCase();
+        if (
+          (!upstream.ok && upstream.status !== 206) ||
+          (!rawCt.startsWith('video/') && rawCt !== 'application/octet-stream')
+        ) {
+          upstream.body?.cancel?.().catch(() => undefined);
+          return false;
+        }
+
+        const contentType = rawCt.startsWith('video/')
+          ? rawCt
+          : finalUrl.toLowerCase().includes('.webm')
+            ? 'video/webm'
+            : 'video/mp4';
+
+        let totalSize = parseContentRangeTotal(
+          upstream.headers.get('content-range')
+        );
+        if (totalSize === null && upstream.status === 200) {
+          const cl = Number.parseInt(
+            upstream.headers.get('content-length') || '',
+            10
+          );
+          if (Number.isFinite(cl) && cl > 0) {
+            totalSize = cl;
+          }
+        }
+
+        // Read up to VIDEO_HEAD_CHUNK_BYTES cleanly even if upstream ignored Range
+        let bytes: Uint8Array;
+        if (upstream.status === 206) {
+          const ab = await upstream.arrayBuffer();
+          bytes = new Uint8Array(
+            ab,
+            0,
+            Math.min(ab.byteLength, VIDEO_HEAD_CHUNK_BYTES)
+          );
+        } else if (upstream.body) {
+          const reader = upstream.body.getReader();
+          const chunks: Uint8Array[] = [];
+          let received = 0;
+          try {
+            while (received < VIDEO_HEAD_CHUNK_BYTES) {
+              const { done, value } = await reader.read();
+              if (done || !value) break;
+              const remaining = VIDEO_HEAD_CHUNK_BYTES - received;
+              const slice =
+                value.byteLength > remaining
+                  ? value.subarray(0, remaining)
+                  : value;
+              chunks.push(slice);
+              received += slice.byteLength;
+              if (received >= VIDEO_HEAD_CHUNK_BYTES) {
+                reader.cancel().catch(() => undefined);
+                break;
+              }
+            }
+          } catch {
+            // Partial read is fine if aborted
+          }
+          bytes = new Uint8Array(received);
+          let offset = 0;
+          for (const c of chunks) {
+            bytes.set(c, offset);
+            offset += c.byteLength;
+          }
+        } else {
+          return false;
+        }
+
+        if (bytes.byteLength > 0) {
+          setCachedVideoHead(resolvedUrl, source, {
+            bytes,
+            contentType,
+            totalSize,
+            finalUrl,
+          });
+          return true;
+        }
+        return false;
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      return false;
+    }
+  })();
+
+  inFlightVideoWarms.set(warmKey, task);
+  try {
+    return await task;
+  } finally {
+    inFlightVideoWarms.delete(warmKey);
+  }
+}

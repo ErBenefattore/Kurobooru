@@ -1,0 +1,2 @@
+-keep class com.kurobooru.app.** { *; }
+-dontwarn fi.iki.elonen.**

@@ -1,0 +1,6 @@
+{
+  "name": "Kurobooru",
+  "description": "Fast dark-mode browser for gelbooru.com, pixiv.net, and rule34.com with instant Gallery/Feed switching, in-feed tag drawers, multi-tag search, and high-resolution lightbox viewing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

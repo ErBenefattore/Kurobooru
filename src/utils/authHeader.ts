@@ -1,0 +1,229 @@
+import type {
+  BoardAuthMap,
+  PostTagsResponse,
+  SiteCredentials,
+} from '../types/post';
+
+export function hasAnyCredentials(creds?: SiteCredentials): boolean {
+  if (!creds) return false;
+  return Boolean(
+    creds.username?.trim() ||
+      creds.userId?.trim() ||
+      creds.apiKey?.trim() ||
+      creds.authToken?.trim()
+  );
+}
+
+export function encodeBoardAuthHeader(siteAuth?: BoardAuthMap): string | null {
+  if (!siteAuth) return null;
+  const cleaned: BoardAuthMap = {};
+  for (const [site, creds] of Object.entries(siteAuth)) {
+    if (!hasAnyCredentials(creds)) continue;
+    cleaned[site as keyof BoardAuthMap] = {
+      username: creds?.username?.trim() || undefined,
+      userId: creds?.userId?.trim() || undefined,
+      apiKey: creds?.apiKey?.trim() || undefined,
+      authToken: creds?.authToken?.trim() || undefined,
+    };
+  }
+  if (Object.keys(cleaned).length === 0) return null;
+
+  try {
+    const json = JSON.stringify(cleaned);
+    const bytes = new TextEncoder().encode(json);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary);
+  } catch {
+    return null;
+  }
+}
+
+export function buildAuthHeaders(
+  siteAuth?: BoardAuthMap
+): Record<string, string> {
+  const encoded = encodeBoardAuthHeader(siteAuth);
+  return encoded ? { 'X-Board-Auth': encoded } : {};
+}
+
+/**
+ * Extracts a direct CDN URL for boards that permit no-referrer hotlinking (Danbooru cdn.donmai.us
+ * and TBIB tbib.org), letting the browser/WebView load images over native HTTP/2 & HTTP/3 without
+ * consuming localhost proxy sockets. Automatically falls back to /api/image on error.
+ */
+export function resolveDirectCdnImageUrl(proxyUrl?: string | null): string | null {
+  if (!proxyUrl || typeof window === 'undefined') return null;
+  if (!proxyUrl.startsWith('/api/image?')) return null;
+
+  try {
+    const parsed = new URL(proxyUrl, window.location.origin);
+    const source = (parsed.searchParams.get('source') || '').toLowerCase();
+    const rawUrl = parsed.searchParams.get('url');
+    if (!rawUrl) return null;
+    const target = new URL(rawUrl);
+    const host = target.hostname.toLowerCase();
+    if (
+      target.protocol === 'https:' &&
+      ((source === 'danbooru' && host === 'cdn.donmai.us') ||
+        (source === 'tbib' && host === 'tbib.org'))
+    ) {
+      return rawUrl;
+    }
+  } catch {
+    // Fall back to proxy URL
+  }
+  return null;
+}
+
+// Client-side image prefetcher (deduplicated, concurrency-limited, low-priority)
+const prefetchedUrls = new Set<string>();
+const MAX_PREFETCHED = 180;
+const MAX_CONCURRENT_IMAGE_PREFETCH = 2;
+let activeImagePrefetches = 0;
+const imagePrefetchQueue: string[] = [];
+
+function pumpImagePrefetchQueue(): void {
+  while (
+    activeImagePrefetches < MAX_CONCURRENT_IMAGE_PREFETCH &&
+    imagePrefetchQueue.length > 0
+  ) {
+    // LIFO so the most recently hovered/adjacent image loads first
+    const nextUrl = imagePrefetchQueue.pop();
+    if (!nextUrl) continue;
+    activeImagePrefetches++;
+    const img = new Image();
+    img.decoding = 'async';
+    img.referrerPolicy = 'no-referrer';
+    if ('fetchPriority' in img) {
+      (img as HTMLImageElement & { fetchPriority: string }).fetchPriority = 'low';
+    }
+    const finish = () => {
+      activeImagePrefetches = Math.max(0, activeImagePrefetches - 1);
+      pumpImagePrefetchQueue();
+    };
+    img.onload = finish;
+    img.onerror = finish;
+    img.src = nextUrl;
+  }
+}
+
+export function prefetchImageUrl(url?: string | null): void {
+  if (!url || typeof window === 'undefined') return;
+  const targetUrl = resolveDirectCdnImageUrl(url) || url;
+  if (prefetchedUrls.has(targetUrl)) return;
+  if (prefetchedUrls.size >= MAX_PREFETCHED) {
+    const first = prefetchedUrls.values().next().value;
+    if (first) prefetchedUrls.delete(first);
+  }
+  prefetchedUrls.add(targetUrl);
+  if (imagePrefetchQueue.length >= 12) {
+    imagePrefetchQueue.shift();
+  }
+  imagePrefetchQueue.push(targetUrl);
+  pumpImagePrefetchQueue();
+}
+
+// Concurrency-limited video pre-warmer (resolves redirects, buffers initial 768KB, & hydrates R34Video tag counts)
+const warmedVideoUrls = new Set<string>();
+const MAX_WARMED_VIDEOS = 120;
+const MAX_CONCURRENT_VIDEO_WARMS = 3;
+let activeVideoWarms = 0;
+const videoWarmQueue: string[] = [];
+const postTagsListeners = new Set<(data: PostTagsResponse) => void>();
+
+export function onWarmedPostTags(
+  listener: (data: PostTagsResponse) => void
+): () => void {
+  postTagsListeners.add(listener);
+  return () => {
+    postTagsListeners.delete(listener);
+  };
+}
+
+function handleWarmResponse(res: Response): Promise<void> {
+  if (!res.ok || postTagsListeners.size === 0) return Promise.resolve();
+  return res
+    .json()
+    .then((data: { postTags?: PostTagsResponse } | null) => {
+      if (data?.postTags && Array.isArray(data.postTags.tags) && data.postTags.tags.length > 0) {
+        for (const listener of postTagsListeners) {
+          listener(data.postTags);
+        }
+      }
+    })
+    .catch(() => undefined);
+}
+
+function pumpVideoWarmQueue(): void {
+  while (
+    activeVideoWarms < MAX_CONCURRENT_VIDEO_WARMS &&
+    videoWarmQueue.length > 0
+  ) {
+    // FIFO so top-of-viewport cards warm first instead of being evicted
+    const warmUrl = videoWarmQueue.shift();
+    if (!warmUrl) continue;
+    activeVideoWarms++;
+    fetch(warmUrl, { priority: 'low' } as RequestInit)
+      .then(handleWarmResponse)
+      .catch(() => undefined)
+      .finally(() => {
+        activeVideoWarms = Math.max(0, activeVideoWarms - 1);
+        pumpVideoWarmQueue();
+      });
+  }
+}
+
+export function withVideoQuality(
+  videoProxyUrl?: string | null,
+  quality = 'max'
+): string {
+  if (!videoProxyUrl) return '';
+  if (!videoProxyUrl.startsWith('/api/video?')) return videoProxyUrl;
+  const norm = (quality || 'max').trim().toLowerCase();
+  const queryStart = videoProxyUrl.indexOf('?');
+  const params = new URLSearchParams(videoProxyUrl.slice(queryStart + 1));
+  if (!norm || norm === 'max') {
+    params.delete('quality');
+  } else {
+    params.set('quality', norm);
+  }
+  return `/api/video?${params.toString()}`;
+}
+
+export function warmVideoStream(
+  videoProxyUrl?: string | null,
+  urgent = false,
+  quality = 'max'
+): void {
+  if (!videoProxyUrl || typeof window === 'undefined') return;
+  if (!videoProxyUrl.startsWith('/api/video?')) return;
+  const scopedUrl = withVideoQuality(videoProxyUrl, quality);
+  if (warmedVideoUrls.has(scopedUrl)) return;
+  if (warmedVideoUrls.size >= MAX_WARMED_VIDEOS) {
+    const first = warmedVideoUrls.values().next().value;
+    if (first) warmedVideoUrls.delete(first);
+  }
+  warmedVideoUrls.add(scopedUrl);
+  const warmUrl = scopedUrl.replace(/^\/api\/video\?/, '/api/video-warm?');
+
+  if (urgent && activeVideoWarms < MAX_CONCURRENT_VIDEO_WARMS + 1) {
+    activeVideoWarms++;
+    fetch(warmUrl, { priority: 'high' } as RequestInit)
+      .then(handleWarmResponse)
+      .catch(() => undefined)
+      .finally(() => {
+        activeVideoWarms = Math.max(0, activeVideoWarms - 1);
+        pumpVideoWarmQueue();
+      });
+    return;
+  }
+
+  if (videoWarmQueue.length >= 24) {
+    videoWarmQueue.shift();
+  }
+  videoWarmQueue.push(warmUrl);
+  pumpVideoWarmQueue();
+}
+

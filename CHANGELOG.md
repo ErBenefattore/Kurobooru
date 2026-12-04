@@ -1,0 +1,29 @@
+# Changelog
+
+All notable changes and downloadable Android APK builds of **Kurobooru** are documented here and archived under [GitHub Releases](https://github.com/ErBenefattore/Kurobooru/releases).
+
+---
+
+## v1.2.0 (versionCode 5)
+- **Nested Tag Search History:** Pressing Back (Android system back, browser back, or the search bar back button) steps through your previous tag searches (`tagA tagB` → `tagA` → all posts) instead of clearing to zero tags.
+- **Gboard-Style Haptic Feedback:** Added native Android `VibrationEffect` crisp short taps across app interactions with an On/Off toggle, `10%–100%` strength slider, and **Light / Firm / Strong** presets in **Settings → General**.
+- **Single-Video Smart Playback:** Strictly 1 inline video loads and plays at a time — hover-to-play on PC, viewport-center focus with scroll-settle debounce & hysteresis on mobile, backed by FIFO 768 KB server pre-warming for fast startup.
+- **Persistent Inline Audio & Auto-Fade Indicator:** Enabling audio on one video keeps audio enabled for the next autoplaying/hovered video; the audio icon appears only on the actively playing video and smoothly fades out after ~1.6s.
+- **Rule34Video Fixes:** Fixed blank dark video posters before hover (instant thumbnail backdrop + cached-image check) and fixed 24 KB HTML truncation so all tags on tag-heavy Rule34Video posts are parsed verbatim.
+
+## v1.1.2 (versionCode 4)
+- **Faster Full-Size & Post Loading:** Added staged viewport-aware 3-slot full-size image upgrades, enabled direct CDN loading on Android (`cdn.donmai.us`, `tbib.org`), boosted Android OkHttp per-host concurrency, and switched `>1 MB` / full-size images to direct streaming.
+- **Per-Category Content Ratings:** Added individual toggles for **General / Safe**, **Sensitive**, **Questionable**, and **Explicit** in **Settings → General** (applied both upstream and client-side).
+
+## v1.1.1 (versionCode 3)
+- **ATFBooru Browser Verification & Auth Fix:** Added Danbooru `login` + `api_key` query parameters, one-tap native Android **"Verify in browser"** WebView dialog in **Settings → Accounts**, and automatic `User-Agent` + `CookieManager` forwarding for `allthefallen.moe` API and media requests.
+- **AI Filter Accuracy:** Switched **Block AI posts** to instant client-side filtering (no re-fetch or dropped boards on toggle) and fixed false positives (`not_ai_generated`, `ai_assisted`, negated titles).
+
+## v1.1.0 (versionCode 2)
+- Added **TBIB** (`tbib.org`) and **ATFBooru** (`booru.allthefallen.moe`) with Settings login options and fast TBIB loading.
+- Added searched-tag highlighting in every post's tag dropdown and auto-hydrated Rule34Video tag counts.
+- Added video quality selector (defaulting to **Max**), mobile Lightbox swipe navigation, auto-hiding desktop arrows, sticky scrolled search bar, and removed visual clutter (center play button, hover tag overlay, buffering/starting video prompts, post counters).
+- Fixed double top safe-area inset on Android and upgraded native Kotlin video proxy with 768 KB head-chunk caching and CDN redirect caching.
+
+## v1.0.0 (versionCode 1)
+- Initial Android & Web release of Kurobooru with Danbooru, Paheal, Rule34.xxx, Gelbooru, and Rule34Video support, Material 3 Lush Green / Android dynamic color theming, favourites, and blacklists.

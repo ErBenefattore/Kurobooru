@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Kurobooru" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/kuro_surface</item>
+        <item name="android:colorBackground">@color/kuro_surface</item>
+        <item name="android:statusBarColor">@color/kuro_surface</item>
+        <item name="android:navigationBarColor">@color/kuro_surface</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="colorPrimary">@color/kuro_primary</item>
+        <item name="colorPrimaryDark">@color/kuro_surface</item>
+        <item name="colorAccent">@color/kuro_primary</item>
+    </style>
+</resources>

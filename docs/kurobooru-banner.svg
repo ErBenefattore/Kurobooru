@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="Kurobooru — Multi-Board Visual Browser">
+  <defs>
+    <linearGradient id="cardBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#132219" />
+      <stop offset="55%" stop-color="#0D1510" />
+      <stop offset="100%" stop-color="#09110C" />
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8AE6A8" />
+      <stop offset="100%" stop-color="#35A866" />
+    </linearGradient>
+    <radialGradient id="glow" cx="22%" cy="50%" r="48%">
+      <stop offset="0%" stop-color="#4DC47E" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#4DC47E" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+
+  <rect width="1200" height="320" rx="36" fill="url(#cardBg)" />
+  <rect width="1200" height="320" rx="36" fill="url(#glow)" />
+  <rect x="2" y="2" width="1196" height="316" rx="34" fill="none" stroke="#4DC47E" stroke-opacity="0.22" stroke-width="2" />
+
+  <!-- App Icon -->
+  <g transform="translate(88, 66)">
+    <rect width="188" height="188" rx="44" fill="#0B140F" stroke="#4DC47E" stroke-opacity="0.35" stroke-width="3" />
+    <circle cx="94" cy="94" r="64" fill="#1C3325" stroke="#4DC47E" stroke-opacity="0.35" stroke-width="2.5" />
+    <path d="M70 55h16v33l31-33h21l-33 36 35 41h-22l-26-31-6 6v25H70V55z" fill="url(#accent)" />
+  </g>
+
+  <!-- Title & Subtitle -->
+  <text x="320" y="142" fill="#E6F2EA" font-family="Inter, Segoe UI, system-ui, -apple-system, sans-serif" font-size="64" font-weight="800" letter-spacing="-1.5">Kurobooru</text>
+  <text x="322" y="186" fill="#9BB5A4" font-family="Inter, Segoe UI, system-ui, -apple-system, sans-serif" font-size="24" font-weight="500">Multi-Board Visual Browser for Android &amp; Desktop</text>
+
+  <!-- Feature Pills -->
+  <g transform="translate(320, 214)" font-family="Inter, Segoe UI, system-ui, -apple-system, sans-serif" font-size="15" font-weight="600">
+    <rect x="0" y="0" width="116" height="36" rx="18" fill="#1B3023" stroke="#4DC47E" stroke-opacity="0.4" />
+    <text x="58" y="23" text-anchor="middle" fill="#8AE6A8">7 Boards</text>
+
+    <rect x="130" y="0" width="152" height="36" rx="18" fill="#1B3023" stroke="#4DC47E" stroke-opacity="0.4" />
+    <text x="206" y="23" text-anchor="middle" fill="#8AE6A8">Material You</text>
+
+    <rect x="296" y="0" width="188" height="36" rx="18" fill="#1B3023" stroke="#4DC47E" stroke-opacity="0.4" />
+    <text x="390" y="23" text-anchor="middle" fill="#8AE6A8">Android Native APK</text>
+
+    <rect x="498" y="0" width="176" height="36" rx="18" fill="#1B3023" stroke="#4DC47E" stroke-opacity="0.4" />
+    <text x="586" y="23" text-anchor="middle" fill="#8AE6A8">Instant Streaming</text>
+  </g>
+</svg>

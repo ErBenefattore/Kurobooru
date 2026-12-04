@@ -1,0 +1,1145 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertCircle, ArrowUp, Heart, KeyRound, Loader2 } from 'lucide-react';
+import type {
+  AppSettings,
+  AuthStatusResponse,
+  BoardAuthMap,
+  BoardPost,
+  BoardSource,
+  PostsResponse,
+  PostTagsResponse,
+  SiteBlacklistMap,
+  SortOrder,
+  SourceFilter,
+  SourceStatus,
+  TagActionType,
+  VideoQualityPreference,
+  ViewMode,
+} from './types/post';
+import {
+  ALL_RATINGS_ENABLED,
+  applyBlacklistToQuery,
+  applyTagAction,
+  filterAiPosts,
+  filterPostsByRatings,
+  filterPostsBySiteBlacklists,
+  getEffectiveBlacklistForSource,
+  parseTagQuery,
+  removeTagFromQuery,
+  serializeRatingFilter,
+} from './utils/tagQuery';
+import {
+  LUSH_GREEN_SEED,
+  applyM3PaletteToDocument,
+  detectAndroidSystemAccentColor,
+  generateM3DarkPaletteFromHex,
+} from './utils/m3Theme';
+import { buildAuthHeaders, onWarmedPostTags } from './utils/authHeader';
+import {
+  installGlobalInteractionHaptics,
+  setHapticsConfig,
+  triggerHaptic,
+} from './utils/haptics';
+import {
+  filterFavourites,
+  loadFavourites,
+  saveFavourites,
+  toggleFavouritePost,
+  type FavouritePost,
+} from './utils/favourites';
+import { Header } from './components/Header';
+import { SearchToolbar } from './components/SearchToolbar';
+import { GalleryView } from './components/GalleryView';
+import { FeedView } from './components/FeedView';
+import { LightboxModal } from './components/LightboxModal';
+import { SettingsPage, type SettingsTab } from './components/SettingsPage';
+import {
+  TagActionMenu,
+  type ActiveTagMenuState,
+} from './components/TagActionMenu';
+
+const SETTINGS_STORAGE_KEY = 'kurobooru_settings_v3';
+
+const EMPTY_SITE_BLACKLISTS: SiteBlacklistMap = {
+  danbooru: [],
+  paheal: [],
+  rule34: [],
+  gelbooru: [],
+  tbib: [],
+  allthefallen: [],
+  rule34video: [],
+};
+
+const VALID_VIDEO_QUALITIES = new Set<VideoQualityPreference>([
+  'max',
+  '2160p',
+  '1440p',
+  '1080p',
+  '720p',
+  '480p',
+  '360p',
+]);
+
+const DEFAULT_SETTINGS: AppSettings = {
+  blockAiPosts: false,
+  ratingFilter: { ...ALL_RATINGS_ENABLED },
+  blacklistEnabled: false,
+  globalBlacklist: [],
+  siteBlacklists: { ...EMPTY_SITE_BLACKLISTS },
+  fullSizeImages: false,
+  autoplayGifs: true,
+  videoQuality: 'max',
+  hapticEnabled: true,
+  hapticStrength: 55,
+  syncAndroidColor: true,
+  themeSeed: LUSH_GREEN_SEED,
+  siteAuth: {},
+};
+
+const EMPTY_SERVER_CONFIGURED: Record<BoardSource, boolean> = {
+  danbooru: false,
+  paheal: false,
+  rule34: false,
+  gelbooru: false,
+  tbib: false,
+  allthefallen: false,
+  rule34video: false,
+};
+
+function loadInitialSettings(): AppSettings {
+  if (typeof window === 'undefined') return DEFAULT_SETTINGS;
+  try {
+    const raw =
+      window.localStorage.getItem(SETTINGS_STORAGE_KEY) ||
+      window.localStorage.getItem('kurobooru_settings_v2') ||
+      window.localStorage.getItem('kurobooru_settings_v1');
+    if (!raw) return DEFAULT_SETTINGS;
+    const parsed = JSON.parse(raw) as Partial<
+      AppSettings & { blacklistedTags?: string[] }
+    >;
+
+    const globalBlacklist = Array.isArray(parsed.globalBlacklist)
+      ? parsed.globalBlacklist.filter((t): t is string => typeof t === 'string')
+      : Array.isArray(parsed.blacklistedTags)
+        ? parsed.blacklistedTags.filter((t): t is string => typeof t === 'string')
+        : [];
+
+    const siteBlacklists: SiteBlacklistMap = { ...EMPTY_SITE_BLACKLISTS };
+    if (parsed.siteBlacklists && typeof parsed.siteBlacklists === 'object') {
+      for (const site of Object.keys(EMPTY_SITE_BLACKLISTS) as BoardSource[]) {
+        const arr = (parsed.siteBlacklists as Record<string, unknown>)[site];
+        if (Array.isArray(arr)) {
+          siteBlacklists[site] = arr.filter(
+            (t): t is string => typeof t === 'string'
+          );
+        }
+      }
+    }
+
+    const siteAuth: BoardAuthMap =
+      parsed.siteAuth && typeof parsed.siteAuth === 'object'
+        ? (parsed.siteAuth as BoardAuthMap)
+        : {};
+
+    const rawRating = (parsed as { ratingFilter?: Partial<Record<string, unknown>> }).ratingFilter;
+    const legacyHideNonExplicit = Boolean(
+      (parsed as { hideNonExplicit?: unknown }).hideNonExplicit
+    );
+    const ratingFilter =
+      rawRating && typeof rawRating === 'object'
+        ? {
+            general:
+              typeof rawRating.general === 'boolean' ? rawRating.general : true,
+            sensitive:
+              typeof rawRating.sensitive === 'boolean'
+                ? rawRating.sensitive
+                : true,
+            questionable:
+              typeof rawRating.questionable === 'boolean'
+                ? rawRating.questionable
+                : true,
+            explicit:
+              typeof rawRating.explicit === 'boolean'
+                ? rawRating.explicit
+                : true,
+          }
+        : legacyHideNonExplicit
+          ? {
+              general: false,
+              sensitive: false,
+              questionable: false,
+              explicit: true,
+            }
+          : { ...ALL_RATINGS_ENABLED };
+    if (
+      !ratingFilter.general &&
+      !ratingFilter.sensitive &&
+      !ratingFilter.questionable &&
+      !ratingFilter.explicit
+    ) {
+      ratingFilter.explicit = true;
+    }
+
+    return {
+      blockAiPosts: Boolean(parsed.blockAiPosts),
+      ratingFilter,
+      blacklistEnabled:
+        typeof parsed.blacklistEnabled === 'boolean'
+          ? parsed.blacklistEnabled
+          : globalBlacklist.length > 0,
+      globalBlacklist,
+      siteBlacklists,
+      fullSizeImages: Boolean(parsed.fullSizeImages),
+      autoplayGifs:
+        typeof parsed.autoplayGifs === 'boolean' ? parsed.autoplayGifs : true,
+      videoQuality:
+        typeof parsed.videoQuality === 'string' &&
+        VALID_VIDEO_QUALITIES.has(parsed.videoQuality as VideoQualityPreference)
+          ? (parsed.videoQuality as VideoQualityPreference)
+          : 'max',
+      hapticEnabled:
+        typeof parsed.hapticEnabled === 'boolean' ? parsed.hapticEnabled : true,
+      hapticStrength:
+        typeof parsed.hapticStrength === 'number' &&
+        Number.isFinite(parsed.hapticStrength)
+          ? Math.min(100, Math.max(10, Math.round(parsed.hapticStrength)))
+          : 55,
+      syncAndroidColor:
+        typeof parsed.syncAndroidColor === 'boolean'
+          ? parsed.syncAndroidColor
+          : true,
+      themeSeed:
+        typeof parsed.themeSeed === 'string' &&
+        /^#[0-9a-f]{6}$/i.test(parsed.themeSeed)
+          ? parsed.themeSeed.toUpperCase()
+          : LUSH_GREEN_SEED,
+      siteAuth,
+    };
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
+export default function App() {
+  const [activeSource, setActiveSource] = useState<SourceFilter>('all');
+  const [activeQuery, setActiveQuery] = useState('');
+  const [queryHistory, setQueryHistory] = useState<string[]>([]);
+  const [sortOrder, setSortOrder] = useState<SortOrder>('recent');
+  const [settings, setSettings] = useState<AppSettings>(loadInitialSettings);
+  const [detectedAndroidAccent, setDetectedAndroidAccent] = useState<
+    string | null
+  >(null);
+  const [serverConfigured, setServerConfigured] = useState<
+    Record<BoardSource, boolean>
+  >(EMPTY_SERVER_CONFIGURED);
+
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] =
+    useState<SettingsTab>('general');
+  const [viewMode, setViewMode] = useState<ViewMode>('gallery');
+
+  const [favourites, setFavourites] = useState<FavouritePost[]>(loadFavourites);
+  const [showFavouritesView, setShowFavouritesView] = useState(false);
+
+  const [posts, setPosts] = useState<BoardPost[]>([]);
+  const [page, setPage] = useState(1);
+  const [hasMore, setHasMore] = useState(true);
+  const [isLoading, setIsLoading] = useState(true);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [sourceStatuses, setSourceStatuses] = useState<SourceStatus[]>([]);
+
+  const [expandedTagPosts, setExpandedTagPosts] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [loadingTagPosts, setLoadingTagPosts] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [tagMenu, setTagMenu] = useState<ActiveTagMenuState | null>(null);
+  const [showScrollTop, setShowScrollTop] = useState(false);
+  const [isScrolledPastSearch, setIsScrolledPastSearch] = useState(false);
+  const [stickySearchOpen, setStickySearchOpen] = useState(false);
+  const [searchFocusCounter, setSearchFocusCounter] = useState(0);
+
+  const requestIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const siteAuthRef = useRef<BoardAuthMap>(settings.siteAuth);
+  const activeQueryRef = useRef(activeQuery);
+  const queryHistoryRef = useRef(queryHistory);
+  activeQueryRef.current = activeQuery;
+  queryHistoryRef.current = queryHistory;
+
+  useEffect(() => {
+    setHapticsConfig(settings.hapticEnabled, settings.hapticStrength);
+  }, [settings.hapticEnabled, settings.hapticStrength]);
+
+  useEffect(() => {
+    return installGlobalInteractionHaptics();
+  }, []);
+
+  // Initialize browser history state & support browser Back/Forward across nested tag searches
+  useEffect(() => {
+    try {
+      if (!window.history.state || typeof window.history.state.kurobooruQuery !== 'string') {
+        window.history.replaceState(
+          { ...(window.history.state || {}), kurobooruQuery: activeQueryRef.current },
+          ''
+        );
+      }
+    } catch {
+      // Ignore history API restrictions
+    }
+
+    const onPopState = (event: PopStateEvent) => {
+      const stateQuery =
+        event.state && typeof event.state.kurobooruQuery === 'string'
+          ? event.state.kurobooruQuery
+          : '';
+      if (stateQuery === activeQueryRef.current) return;
+      setQueryHistory((prev) => {
+        if (prev.length > 0 && prev[prev.length - 1] === stateQuery) {
+          return prev.slice(0, -1);
+        }
+        return prev;
+      });
+      setActiveQuery(stateQuery);
+      setTagMenu(null);
+      setLightboxIndex(null);
+      setStickySearchOpen(false);
+    };
+
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    siteAuthRef.current = settings.siteAuth;
+  }, [settings.siteAuth]);
+
+  useEffect(() => {
+    const detected = detectAndroidSystemAccentColor();
+    setDetectedAndroidAccent(detected);
+
+    fetch('/api/auth-status')
+      .then((r) => (r.ok ? (r.json() as Promise<AuthStatusResponse>) : null))
+      .then((data) => {
+        if (data?.serverConfigured) {
+          setServerConfigured(data.serverConfigured);
+        }
+      })
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    const activeSeed =
+      settings.syncAndroidColor && detectedAndroidAccent
+        ? detectedAndroidAccent
+        : settings.themeSeed || LUSH_GREEN_SEED;
+    const palette = generateM3DarkPaletteFromHex(activeSeed);
+    applyM3PaletteToDocument(palette);
+  }, [settings.syncAndroidColor, settings.themeSeed, detectedAndroidAccent]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        SETTINGS_STORAGE_KEY,
+        JSON.stringify(settings)
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [settings]);
+
+  useEffect(() => {
+    saveFavourites(favourites);
+  }, [favourites]);
+
+  const favouriteIds = useMemo(
+    () => new Set(favourites.map((f) => f.uid)),
+    [favourites]
+  );
+
+  const handleToggleFavourite = useCallback((post: BoardPost) => {
+    setFavourites((prev) => toggleFavouritePost(prev, post));
+  }, []);
+
+  const effectiveBlacklist = useMemo(
+    () =>
+      getEffectiveBlacklistForSource(
+        activeSource,
+        settings.globalBlacklist,
+        settings.siteBlacklists
+      ),
+    [activeSource, settings.globalBlacklist, settings.siteBlacklists]
+  );
+
+  const effectiveQuery = useMemo(
+    () =>
+      applyBlacklistToQuery(
+        activeQuery,
+        effectiveBlacklist,
+        settings.blacklistEnabled
+      ),
+    [activeQuery, effectiveBlacklist, settings.blacklistEnabled]
+  );
+
+  const highlightedTags = useMemo(() => {
+    const set = new Set<string>();
+    for (const token of parseTagQuery(activeQuery)) {
+      if (token.excluded) continue;
+      const lower = token.tag.trim().toLowerCase();
+      if (!lower) continue;
+      set.add(lower);
+      set.add(lower.replace(/_/g, ' '));
+      set.add(lower.replace(/\s+/g, '_'));
+    }
+    return set;
+  }, [activeQuery]);
+
+  const authRevision = useMemo(
+    () => JSON.stringify(settings.siteAuth),
+    [settings.siteAuth]
+  );
+
+  const ratingsParam = useMemo(
+    () => serializeRatingFilter(settings.ratingFilter),
+    [settings.ratingFilter]
+  );
+
+  const loadPosts = useCallback(
+    async (
+      source: SourceFilter,
+      query: string,
+      pageNum: number,
+      sort: SortOrder,
+      ratings: string,
+      append: boolean
+    ) => {
+      const reqId = ++requestIdRef.current;
+      if (abortRef.current) {
+        abortRef.current.abort();
+      }
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      if (append) {
+        setIsLoadingMore(true);
+      } else {
+        setIsLoading(true);
+        setError(null);
+      }
+
+      try {
+        const params = new URLSearchParams({
+          source,
+          tags: query,
+          page: String(pageNum),
+          sort,
+          blockAi: '0',
+          ratings,
+        });
+
+        const res = await fetch(`/api/posts?${params.toString()}`, {
+          signal: controller.signal,
+          headers: buildAuthHeaders(siteAuthRef.current),
+        });
+        if (!res.ok) {
+          throw new Error(`Server returned HTTP ${res.status}`);
+        }
+        const data = (await res.json()) as PostsResponse;
+        if (reqId !== requestIdRef.current) return;
+
+        setSourceStatuses(data.sourceStatuses || []);
+        setHasMore(Boolean(data.hasMore));
+        setPage(pageNum);
+
+        if (append) {
+          setPosts((prev) => {
+            const existing = new Set(prev.map((p) => p.uid));
+            const fresh = data.posts.filter((p) => !existing.has(p.uid));
+            return fresh.length > 0 ? [...prev, ...fresh] : prev;
+          });
+        } else {
+          setPosts(data.posts);
+          setExpandedTagPosts(new Set());
+        }
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') return;
+        if (reqId !== requestIdRef.current) return;
+        const message =
+          err instanceof Error ? err.message : 'Unable to load posts';
+        setError(message);
+      } finally {
+        if (reqId === requestIdRef.current) {
+          setIsLoading(false);
+          setIsLoadingMore(false);
+        }
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    loadPosts(
+      activeSource,
+      effectiveQuery,
+      1,
+      sortOrder,
+      ratingsParam,
+      false
+    );
+  }, [
+    activeSource,
+    effectiveQuery,
+    sortOrder,
+    ratingsParam,
+    authRevision,
+    loadPosts,
+  ]);
+
+  const visiblePosts = useMemo(() => {
+    const siteFiltered = filterPostsBySiteBlacklists(
+      posts,
+      settings.siteBlacklists,
+      settings.blacklistEnabled
+    );
+    const aiFiltered = filterAiPosts(siteFiltered, settings.blockAiPosts);
+    return filterPostsByRatings(aiFiltered, settings.ratingFilter);
+  }, [
+    posts,
+    settings.siteBlacklists,
+    settings.blacklistEnabled,
+    settings.blockAiPosts,
+    settings.ratingFilter,
+  ]);
+
+  const displayedPosts = useMemo(
+    () =>
+      showFavouritesView
+        ? filterFavourites(favourites, activeSource, activeQuery)
+        : visiblePosts,
+    [showFavouritesView, favourites, activeSource, activeQuery, visiblePosts]
+  );
+
+  const handleLoadMore = useCallback(() => {
+    if (showFavouritesView || isLoading || isLoadingMore || !hasMore) return;
+    loadPosts(
+      activeSource,
+      effectiveQuery,
+      page + 1,
+      sortOrder,
+      ratingsParam,
+      true
+    );
+  }, [
+    showFavouritesView,
+    isLoading,
+    isLoadingMore,
+    hasMore,
+    activeSource,
+    effectiveQuery,
+    page,
+    sortOrder,
+    ratingsParam,
+    loadPosts,
+  ]);
+
+  useEffect(() => {
+    const node = sentinelRef.current;
+    if (!node || settingsOpen || showFavouritesView) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          handleLoadMore();
+        }
+      },
+      { rootMargin: '1100px 0px' }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [handleLoadMore, settingsOpen, showFavouritesView]);
+
+  useEffect(() => {
+    const onScroll = () => {
+      const y = window.scrollY;
+      setShowScrollTop(y > 700);
+      const past = y > 150;
+      setIsScrolledPastSearch(past);
+      if (!past) {
+        setStickySearchOpen(false);
+      }
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
+
+  // Automatically hydrate R34Video tag counts & categories as videos warm near the viewport
+  useEffect(() => {
+    return onWarmedPostTags((data) => {
+      const applyHydrated = <T extends BoardPost>(list: T[]): T[] => {
+        let changed = false;
+        const next = list.map((p) => {
+          if (p.uid !== data.uid) return p;
+          if (p.tagsLoaded && p.tags.length > 0) return p;
+          changed = true;
+          return {
+            ...p,
+            tags: data.tags.length > 0 ? data.tags : p.tags,
+            categorizedTags: data.categorizedTags,
+            author: data.author || p.author,
+            tagsLoaded: true,
+          };
+        });
+        return changed ? next : list;
+      };
+      setPosts(applyHydrated);
+      setFavourites(applyHydrated);
+    });
+  }, []);
+
+  // Quick '/' shortcut to open & focus search from any scroll position
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== '/' || settingsOpen || lightboxIndex !== null) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      if (window.scrollY > 150) {
+        setStickySearchOpen(true);
+      }
+      setSearchFocusCounter((c) => c + 1);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [settingsOpen, lightboxIndex]);
+
+  const navigateQuery = useCallback((nextRaw: string) => {
+    const next = nextRaw.trim();
+    const current = activeQueryRef.current.trim();
+    if (next === current) return;
+    setQueryHistory((prev) => [...prev.slice(-39), current]);
+    setActiveQuery(next);
+    try {
+      window.history.pushState({ kurobooruQuery: next }, '');
+    } catch {
+      // Ignore history API restrictions
+    }
+  }, []);
+
+  const handleStepBackQuery = useCallback(() => {
+    const history = queryHistoryRef.current;
+    if (history.length === 0) return false;
+    const previous = history[history.length - 1];
+    setQueryHistory((prev) => prev.slice(0, -1));
+    setActiveQuery(previous);
+    setTagMenu(null);
+    setLightboxIndex(null);
+    setStickySearchOpen(false);
+    try {
+      window.history.replaceState({ kurobooruQuery: previous }, '');
+    } catch {
+      // Ignore history API restrictions
+    }
+    return true;
+  }, []);
+
+  // Unified Android hardware/gesture Back handler: overlays -> settings -> favourites -> nested tag search history
+  useEffect(() => {
+    window.__kurobooruHandleBack = () => {
+      if (lightboxIndex !== null) {
+        setLightboxIndex(null);
+        return true;
+      }
+      if (tagMenu !== null) {
+        setTagMenu(null);
+        return true;
+      }
+      if (stickySearchOpen) {
+        setStickySearchOpen(false);
+        return true;
+      }
+      if (settingsOpen) {
+        setSettingsOpen(false);
+        return true;
+      }
+      if (showFavouritesView) {
+        setShowFavouritesView(false);
+        return true;
+      }
+      if (queryHistoryRef.current.length > 0) {
+        triggerHaptic('tap');
+        return handleStepBackQuery();
+      }
+      return false;
+    };
+  }, [
+    lightboxIndex,
+    tagMenu,
+    stickySearchOpen,
+    settingsOpen,
+    showFavouritesView,
+    handleStepBackQuery,
+  ]);
+
+  const handleSubmitSearch = (query: string) => {
+    triggerHaptic('confirm');
+    navigateQuery(query);
+    setTagMenu(null);
+    setStickySearchOpen(false);
+  };
+
+  const handleRemoveTag = (tag: string) => {
+    const next = removeTagFromQuery(activeQuery, tag);
+    navigateQuery(next);
+  };
+
+  const handleClearSearch = () => {
+    navigateQuery('');
+    setTagMenu(null);
+  };
+
+  const hydratePostTags = useCallback(async (post: BoardPost) => {
+    if (post.tagsLoaded) return;
+
+    setLoadingTagPosts((prev) => {
+      if (prev.has(post.uid)) return prev;
+      const next = new Set(prev);
+      next.add(post.uid);
+      return next;
+    });
+
+    try {
+      const params = new URLSearchParams({
+        source: post.source,
+        id: post.id,
+        postUrl: post.postUrl,
+        tags: post.tags.slice(0, 180).join(' '),
+      });
+      const res = await fetch(`/api/post-tags?${params.toString()}`, {
+        headers: buildAuthHeaders(siteAuthRef.current),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as PostTagsResponse;
+      const applyHydrated = <T extends BoardPost>(list: T[]): T[] =>
+        list.map((p) =>
+          p.uid === post.uid
+            ? {
+                ...p,
+                tags: data.tags.length > 0 ? data.tags : p.tags,
+                categorizedTags: data.categorizedTags,
+                author: data.author || p.author,
+                tagsLoaded: true,
+              }
+            : p
+        );
+      setPosts(applyHydrated);
+      setFavourites(applyHydrated);
+    } catch {
+      // Leave existing tags intact
+    } finally {
+      setLoadingTagPosts((prev) => {
+        if (!prev.has(post.uid)) return prev;
+        const next = new Set(prev);
+        next.delete(post.uid);
+        return next;
+      });
+    }
+  }, []);
+
+  const handleTogglePostTags = useCallback(
+    (post: BoardPost) => {
+      const willExpand = !expandedTagPosts.has(post.uid);
+      setExpandedTagPosts((prev) => {
+        const next = new Set(prev);
+        if (next.has(post.uid)) {
+          next.delete(post.uid);
+        } else {
+          next.add(post.uid);
+        }
+        return next;
+      });
+      if (willExpand && !post.tagsLoaded) {
+        void hydratePostTags(post);
+      }
+    },
+    [expandedTagPosts, hydratePostTags]
+  );
+
+  const handleTagClick = useCallback((tag: string, rect: DOMRect) => {
+    setTagMenu({
+      tag,
+      anchorRect: {
+        top: rect.top,
+        left: rect.left,
+        bottom: rect.bottom,
+        right: rect.right,
+        width: rect.width,
+        height: rect.height,
+      },
+    });
+  }, []);
+
+  const handleTagMenuAction = useCallback(
+    (tag: string, action: TagActionType) => {
+      const nextQuery = applyTagAction(activeQuery, tag, action);
+      triggerHaptic('confirm');
+      navigateQuery(nextQuery);
+      setTagMenu(null);
+      setLightboxIndex(null);
+    },
+    [activeQuery, navigateQuery]
+  );
+
+  const handleRefresh = () => {
+    loadPosts(
+      activeSource,
+      effectiveQuery,
+      1,
+      sortOrder,
+      ratingsParam,
+      false
+    );
+  };
+
+  const openSettings = (tab: SettingsTab = 'general') => {
+    setSettingsInitialTab(tab);
+    setSettingsOpen(true);
+    setTagMenu(null);
+    setLightboxIndex(null);
+    window.scrollTo({ top: 0 });
+  };
+
+  if (settingsOpen) {
+    return (
+      <SettingsPage
+        settings={settings}
+        initialTab={settingsInitialTab}
+        detectedAndroidAccent={detectedAndroidAccent}
+        serverConfigured={serverConfigured}
+        onChange={setSettings}
+        onBack={() => setSettingsOpen(false)}
+      />
+    );
+  }
+
+  const isOverlayOpen = lightboxIndex !== null;
+  const activeSourceFailure =
+    activeSource !== 'all'
+      ? sourceStatuses.find((s) => s.source === activeSource && !s.ok)
+      : sourceStatuses.length > 0 && sourceStatuses.every((s) => !s.ok)
+        ? sourceStatuses[0]
+        : null;
+
+  return (
+    <div className="min-h-screen overflow-x-clip bg-md-surface text-md-on-surface">
+      <div
+        className={`transition-[filter] duration-200 ${
+          isOverlayOpen
+            ? 'pointer-events-none select-none blur-[10px] brightness-50'
+            : ''
+        }`}
+      >
+        <Header
+          activeSource={activeSource}
+          onSelectSource={(src) => {
+            setActiveSource(src);
+            setTagMenu(null);
+            setLightboxIndex(null);
+            setStickySearchOpen(false);
+          }}
+          onRefresh={handleRefresh}
+          onOpenSettings={() => openSettings('general')}
+          showFavourites={showFavouritesView}
+          favouritesCount={favourites.length}
+          onToggleFavourites={() => {
+            setShowFavouritesView((prev) => !prev);
+            setLightboxIndex(null);
+            setTagMenu(null);
+            setStickySearchOpen(false);
+          }}
+          isLoading={isLoading}
+          showSearchTrigger={isScrolledPastSearch}
+          searchDrawerOpen={stickySearchOpen}
+          hasActiveQuery={Boolean(activeQuery.trim())}
+          onToggleSearchDrawer={() => {
+            setStickySearchOpen((open) => {
+              const next = !open;
+              if (next) setSearchFocusCounter((c) => c + 1);
+              return next;
+            });
+          }}
+        />
+
+        <SearchToolbar
+          activeQuery={activeQuery}
+          canStepBack={queryHistory.length > 0}
+          previousQuery={
+            queryHistory.length > 0
+              ? queryHistory[queryHistory.length - 1]
+              : null
+          }
+          onStepBack={handleStepBackQuery}
+          onSubmitSearch={handleSubmitSearch}
+          onRemoveTag={handleRemoveTag}
+          onClearSearch={handleClearSearch}
+          viewMode={viewMode}
+          onChangeViewMode={(mode) => {
+            setViewMode(mode);
+            setTagMenu(null);
+          }}
+          sortOrder={sortOrder}
+          onChangeSortOrder={(nextSort) => {
+            setSortOrder(nextSort);
+            setTagMenu(null);
+          }}
+          activeSource={activeSource}
+          sourceStatuses={sourceStatuses}
+          siteAuth={settings.siteAuth}
+          showFavourites={showFavouritesView}
+          stickyOverlay={isScrolledPastSearch && stickySearchOpen}
+          autoFocusTrigger={searchFocusCounter}
+          onCloseStickyOverlay={() => setStickySearchOpen(false)}
+          onOpenAccountsSettings={() => openSettings('accounts')}
+        />
+
+        <main className="min-h-[65vh] pb-20">
+          {!showFavouritesView && isLoading && displayedPosts.length === 0 && (
+            <div
+              aria-label="Loading posts"
+              className="mx-auto grid max-w-[1440px] grid-cols-1 gap-3.5 px-3 py-4 md:grid-cols-2 md:gap-4 md:px-6 md:py-6 lg:grid-cols-4 xl:grid-cols-5"
+            >
+              {Array.from({ length: 15 }).map((_, i) => (
+                <div
+                  key={i}
+                  className="m3-skeleton rounded-[18px] border border-md-outline-variant/30 sm:rounded-[20px]"
+                  style={{ height: `${200 + (i % 3) * 60}px` }}
+                />
+              ))}
+            </div>
+          )}
+
+          {!showFavouritesView &&
+            !isLoading &&
+            (error || activeSourceFailure) &&
+            displayedPosts.length === 0 && (
+              <div className="mx-auto flex max-w-md flex-col items-center justify-center px-6 py-20 text-center">
+                <AlertCircle
+                  className="h-8 w-8 text-md-error"
+                  aria-hidden="true"
+                />
+                <h1 className="font-display mt-3 text-lg font-semibold text-md-on-surface">
+                  Could not load posts
+                </h1>
+                <p className="mt-1.5 text-sm text-md-on-surface-variant">
+                  {error || activeSourceFailure?.error}
+                </p>
+                <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+                  {activeSourceFailure?.authRequired && (
+                    <button
+                      type="button"
+                      onClick={() => openSettings('accounts')}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-md-primary px-5 py-2.5 text-sm font-semibold text-md-on-primary hover:bg-md-primary-hover"
+                    >
+                      <KeyRound className="h-4 w-4" aria-hidden="true" />
+                      <span>Open Accounts Settings</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleRefresh}
+                    className={`rounded-full px-6 py-2.5 text-sm font-semibold ${
+                      activeSourceFailure?.authRequired
+                        ? 'border border-md-outline-variant bg-md-surface-container text-md-on-surface hover:bg-md-surface-high'
+                        : 'bg-md-primary text-md-on-primary hover:bg-md-primary-hover'
+                    }`}
+                  >
+                    Try again
+                  </button>
+                </div>
+              </div>
+            )}
+
+          {showFavouritesView && displayedPosts.length === 0 && (
+            <div
+              data-testid="favourites-empty-state"
+              className="mx-auto flex max-w-md flex-col items-center justify-center px-6 py-20 text-center"
+            >
+              <span className="inline-flex h-12 w-12 items-center justify-center rounded-full bg-rose-500/15 text-rose-300">
+                <Heart className="h-6 w-6" aria-hidden="true" />
+              </span>
+              <h1 className="font-display mt-3 text-lg font-semibold text-md-on-surface">
+                {favourites.length === 0
+                  ? 'No favourites saved yet'
+                  : 'No matching favourites'}
+              </h1>
+              <p className="mt-1.5 text-sm text-md-on-surface-variant">
+                {favourites.length === 0
+                  ? 'Tap the heart icon on any card or inside the fullscreen viewer to save posts here.'
+                  : 'Try clearing your search filter or switching to All Sites.'}
+              </p>
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+                {activeQuery && (
+                  <button
+                    type="button"
+                    onClick={handleClearSearch}
+                    className="rounded-full border border-md-outline-variant bg-md-surface-container px-5 py-2 text-sm font-medium text-md-on-surface hover:bg-md-surface-high"
+                  >
+                    Clear filter
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowFavouritesView(false)}
+                  className="rounded-full bg-md-primary px-5 py-2 text-sm font-semibold text-md-on-primary hover:bg-md-primary-hover"
+                >
+                  Browse posts
+                </button>
+              </div>
+            </div>
+          )}
+
+          {!showFavouritesView &&
+            !isLoading &&
+            !error &&
+            !activeSourceFailure &&
+            displayedPosts.length === 0 && (
+              <div className="mx-auto flex max-w-md flex-col items-center justify-center px-6 py-20 text-center">
+                <h1 className="font-display text-lg font-semibold text-md-on-surface">
+                  No matching posts
+                </h1>
+                <p className="mt-1.5 text-sm text-md-on-surface-variant">
+                  Try adjusting your tags, removing an exclusion, or switching
+                  boards.
+                </p>
+                {activeQuery && (
+                  <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={handleClearSearch}
+                      className="rounded-full border border-md-outline-variant bg-md-surface-container px-5 py-2 text-sm font-medium text-md-on-surface hover:bg-md-surface-high"
+                    >
+                      Clear search
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+          {displayedPosts.length > 0 && (
+            <>
+              {viewMode === 'gallery' ? (
+                <GalleryView
+                  posts={displayedPosts}
+                  expandedTagPosts={expandedTagPosts}
+                  loadingTagPosts={loadingTagPosts}
+                  favouriteIds={favouriteIds}
+                  onToggleFavourite={handleToggleFavourite}
+                  onTogglePostTags={handleTogglePostTags}
+                  onTagClick={handleTagClick}
+                  onOpenLightbox={(idx) => setLightboxIndex(idx)}
+                  pausedByOverlay={isOverlayOpen}
+                  fullSizeImages={settings.fullSizeImages}
+                  autoplayGifs={settings.autoplayGifs}
+                  videoQuality={settings.videoQuality}
+                  highlightedTags={highlightedTags}
+                />
+              ) : (
+                <FeedView
+                  posts={displayedPosts}
+                  expandedTagPosts={expandedTagPosts}
+                  loadingTagPosts={loadingTagPosts}
+                  favouriteIds={favouriteIds}
+                  onToggleFavourite={handleToggleFavourite}
+                  onTogglePostTags={handleTogglePostTags}
+                  onTagClick={handleTagClick}
+                  onOpenLightbox={(idx) => setLightboxIndex(idx)}
+                  pausedByOverlay={isOverlayOpen}
+                  fullSizeImages={settings.fullSizeImages}
+                  autoplayGifs={settings.autoplayGifs}
+                  videoQuality={settings.videoQuality}
+                  highlightedTags={highlightedTags}
+                />
+              )}
+
+              {!showFavouritesView && (
+                <div
+                  ref={sentinelRef}
+                  className="mx-auto flex max-w-[740px] flex-col items-center justify-center gap-3 px-4 py-8"
+                >
+                  {isLoadingMore && (
+                    <div className="flex items-center gap-2 text-xs text-md-on-surface-variant">
+                      <Loader2
+                        className="h-4 w-4 animate-spin text-md-primary"
+                        aria-hidden="true"
+                      />
+                      <span>Loading next page…</span>
+                    </div>
+                  )}
+
+                  {!isLoadingMore && hasMore && (
+                    <button
+                      type="button"
+                      onClick={handleLoadMore}
+                      className="rounded-full bg-md-surface-high px-6 py-2.5 text-xs font-medium text-md-on-surface hover:bg-md-surface-highest focus-visible:outline-2 focus-visible:outline-md-primary transition-colors"
+                    >
+                      Load more posts
+                    </button>
+                  )}
+
+                  {!hasMore && (
+                    <p className="text-xs text-md-outline">
+                      End of available results
+                    </p>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </main>
+      </div>
+
+      {showScrollTop && !isOverlayOpen && (
+        <button
+          type="button"
+          onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+          aria-label="Scroll back to top"
+          className="fixed right-4 bottom-[max(1.25rem,env(safe-area-inset-bottom))] z-20 flex h-12 w-12 items-center justify-center rounded-[16px] bg-md-primary-container text-md-on-primary-container shadow-[0_8px_24px_rgba(0,0,0,0.5)] hover:bg-md-primary-container-hover focus-visible:outline-2 focus-visible:outline-md-primary transition-colors sm:right-5 sm:h-14 sm:w-14"
+        >
+          <ArrowUp className="h-5 w-5" aria-hidden="true" />
+        </button>
+      )}
+
+      <LightboxModal
+        posts={displayedPosts}
+        activeIndex={lightboxIndex}
+        favouriteIds={favouriteIds}
+        defaultVideoQuality={settings.videoQuality}
+        onToggleFavourite={handleToggleFavourite}
+        onClose={() => {
+          setLightboxIndex(null);
+          setTagMenu(null);
+        }}
+        onNavigate={(nextIdx) => {
+          setLightboxIndex(nextIdx);
+          setTagMenu(null);
+        }}
+      />
+
+      <TagActionMenu
+        menu={tagMenu}
+        onSelectAction={handleTagMenuAction}
+        onClose={() => setTagMenu(null)}
+      />
+    </div>
+  );
+}
