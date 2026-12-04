@@ -4,6 +4,9 @@ All notable changes and downloadable Android APK builds of **Kurobooru** are doc
 
 ---
 
+## v1.2.9 (versionCode 14)
+- **Auto-Zoom Past Baked-In Black Bars:** Added lightweight frame sampling in `VideoPlayer` to detect symmetric baked-in pillarbox/letterbox bars (common on 16:9-encoded portrait videos) and automatically scale the video to fill the screen without cropping any real content.
+
 ## v1.2.8 (versionCode 13)
 - **Edge-to-Edge Mobile Fullscreen Video:** Made fullscreen video on mobile portrait use the full screen width and height (`h-full w-full`) with `object-contain` and screen-edge-anchored controls, giving square, vertical, and 4:3 videos maximum uncropped size.
 

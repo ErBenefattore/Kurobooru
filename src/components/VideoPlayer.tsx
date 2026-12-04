@@ -679,6 +679,108 @@ function formatTime(seconds: number): string {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
+interface ContentBounds {
+  contentW: number;
+  contentH: number;
+}
+
+/**
+ * Samples a video frame on a tiny 160x90 canvas to detect symmetric baked-in
+ * black pillarbox or letterbox bars. Returns null if the frame is all-black
+ * (e.g. fade-in), tainted by CORS, or has no significant symmetric bars.
+ */
+function detectBlackBarContentBounds(
+  video: HTMLVideoElement
+): { status: 'tainted' | 'dark' | 'ok'; bounds: ContentBounds | null } {
+  if (video.videoWidth < 16 || video.videoHeight < 16 || video.readyState < 2) {
+    return { status: 'dark', bounds: null };
+  }
+  const w = 160;
+  const h = 90;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return { status: 'tainted', bounds: null };
+
+  let data: Uint8ClampedArray;
+  try {
+    ctx.drawImage(video, 0, 0, w, h);
+    data = ctx.getImageData(0, 0, w, h).data;
+  } catch {
+    return { status: 'tainted', bounds: null };
+  }
+
+  const isColBlack = (x: number) => {
+    let blackCount = 0;
+    for (let y = 0; y < h; y++) {
+      const idx = (y * w + x) * 4;
+      const maxC = Math.max(data[idx], data[idx + 1], data[idx + 2]);
+      if (maxC <= 18) blackCount++;
+    }
+    return blackCount >= h * 0.96;
+  };
+
+  const isRowBlack = (y: number) => {
+    let blackCount = 0;
+    for (let x = 0; x < w; x++) {
+      const idx = (y * w + x) * 4;
+      const maxC = Math.max(data[idx], data[idx + 1], data[idx + 2]);
+      if (maxC <= 18) blackCount++;
+    }
+    return blackCount >= w * 0.96;
+  };
+
+  let left = 0;
+  while (left < w && isColBlack(left)) left++;
+  let right = w - 1;
+  while (right > left && isColBlack(right)) right--;
+  let top = 0;
+  while (top < h && isRowBlack(top)) top++;
+  let bottom = h - 1;
+  while (bottom > top && isRowBlack(bottom)) bottom--;
+
+  if (right <= left + 4 || bottom <= top + 4) {
+    return { status: 'dark', bounds: null };
+  }
+
+  let brightPixels = 0;
+  const boxPixels = (right - left + 1) * (bottom - top + 1);
+  for (let y = top; y <= bottom; y++) {
+    for (let x = left; x <= right; x++) {
+      const idx = (y * w + x) * 4;
+      if (Math.max(data[idx], data[idx + 1], data[idx + 2]) > 28) {
+        brightPixels++;
+      }
+    }
+  }
+  if (brightPixels < boxPixels * 0.15) {
+    return { status: 'dark', bounds: null };
+  }
+
+  const leftFrac = left / w;
+  const rightFrac = (w - 1 - right) / w;
+  const topFrac = top / h;
+  const bottomFrac = (h - 1 - bottom) / h;
+
+  const hasPillarbox =
+    leftFrac >= 0.06 &&
+    rightFrac >= 0.06 &&
+    Math.abs(leftFrac - rightFrac) <= 0.08;
+  const hasLetterbox =
+    topFrac >= 0.06 &&
+    bottomFrac >= 0.06 &&
+    Math.abs(topFrac - bottomFrac) <= 0.08;
+
+  const contentW = hasPillarbox ? (right - left + 1) / w : 1;
+  const contentH = hasLetterbox ? (bottom - top + 1) / h : 1;
+
+  if (contentW >= 0.88 && contentH >= 0.88) {
+    return { status: 'ok', bounds: null };
+  }
+  return { status: 'ok', bounds: { contentW, contentH } };
+}
+
 export function VideoPlayer({
   src,
   poster,
@@ -710,6 +812,10 @@ export function VideoPlayer({
   const rotateHoveredRef = useRef(false);
 
   const [selectedQuality, setSelectedQuality] = useState<string>(defaultQuality);
+  const [contentBounds, setContentBounds] = useState<ContentBounds | null>(null);
+  const [autoScale, setAutoScale] = useState<number>(1);
+  const barDetectDoneRef = useRef(false);
+  const barDetectTimersRef = useRef<number[]>([]);
   const [availableQualities, setAvailableQualities] = useState<
     VideoQualityOption[]
   >([]);
@@ -1090,6 +1196,78 @@ export function VideoPlayer({
       : availableQualities.find((q) => q.id === selectedQuality)?.label.replace(/\s*4K$/i, '') ||
         selectedQuality;
 
+  useEffect(() => {
+    setContentBounds(null);
+    setAutoScale(1);
+    barDetectDoneRef.current = false;
+    for (const t of barDetectTimersRef.current) window.clearTimeout(t);
+    barDetectTimersRef.current = [];
+  }, [src]);
+
+  useEffect(() => {
+    const computeScale = () => {
+      const container = containerRef.current;
+      const video = videoRef.current;
+      if (!container || !video || !contentBounds || !video.videoWidth || !video.videoHeight) {
+        setAutoScale(1);
+        return;
+      }
+      const rect = container.getBoundingClientRect();
+      const W = isLandscape ? rect.height : rect.width;
+      const H = isLandscape ? rect.width : rect.height;
+      if (W <= 0 || H <= 0) {
+        setAutoScale(1);
+        return;
+      }
+      const videoRatio = video.videoWidth / video.videoHeight;
+      let w0: number;
+      let h0: number;
+      if (W / H > videoRatio) {
+        h0 = H;
+        w0 = H * videoRatio;
+      } else {
+        w0 = W;
+        h0 = W / videoRatio;
+      }
+      const cw = w0 * contentBounds.contentW;
+      const ch = h0 * contentBounds.contentH;
+      if (cw <= 0 || ch <= 0) {
+        setAutoScale(1);
+        return;
+      }
+      const next = Math.min(3.5, Math.max(1, Math.min(W / cw, H / ch)));
+      setAutoScale(next);
+    };
+
+    computeScale();
+    const container = containerRef.current;
+    if (!container || typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', computeScale);
+      return () => window.removeEventListener('resize', computeScale);
+    }
+    const ro = new ResizeObserver(computeScale);
+    ro.observe(container);
+    return () => ro.disconnect();
+  }, [contentBounds, isLandscape]);
+
+  const tryDetectBlackBars = () => {
+    if (barDetectDoneRef.current) return;
+    const video = videoRef.current;
+    if (!video) return;
+    const res = detectBlackBarContentBounds(video);
+    if (res.status === 'tainted' || res.status === 'ok') {
+      barDetectDoneRef.current = true;
+      setContentBounds(res.bounds);
+      for (const t of barDetectTimersRef.current) window.clearTimeout(t);
+      barDetectTimersRef.current = [];
+    } else if (barDetectTimersRef.current.length === 0) {
+      barDetectTimersRef.current = [
+        window.setTimeout(tryDetectBlackBars, 900),
+        window.setTimeout(tryDetectBlackBars, 2200),
+      ];
+    }
+  };
+
   return (
     <div
       ref={containerRef}
@@ -1172,12 +1350,14 @@ export function VideoPlayer({
               }}
               onLoadedData={() => {
                 setHasReadyFrame(true);
+                tryDetectBlackBars();
               }}
               onCanPlay={() => {
                 setHasReadyFrame(true);
               }}
               onPlaying={() => {
                 setHasReadyFrame(true);
+                tryDetectBlackBars();
               }}
               onLoadedMetadata={(e) => {
                 const v = e.currentTarget;
@@ -1209,7 +1389,12 @@ export function VideoPlayer({
               onError={() => {
                 setHasError(true);
               }}
-              className={`mx-auto block h-full w-full cursor-pointer object-contain transition-opacity duration-300 ${
+              style={
+                autoScale > 1.02
+                  ? { transform: `scale(${autoScale.toFixed(3)})` }
+                  : undefined
+              }
+              className={`mx-auto block h-full w-full cursor-pointer object-contain transition-[opacity,transform] duration-300 ${
                 hasReadyFrame ? 'opacity-100' : 'opacity-0'
               }`}
             />
