@@ -256,6 +256,21 @@ function findPostCardElement(uid: string): HTMLElement | null {
   return null;
 }
 
+function scrollPostIntoView(uid: string): void {
+  const el = findPostCardElement(uid);
+  if (!el) return;
+  const prevOverflow = document.body.style.overflow;
+  if (prevOverflow === 'hidden') {
+    document.body.style.overflow = '';
+  }
+  const rect = el.getBoundingClientRect();
+  const targetY = Math.max(0, window.scrollY + rect.top - 72);
+  window.scrollTo({ top: targetY, behavior: 'auto' });
+  if (prevOverflow === 'hidden') {
+    document.body.style.overflow = prevOverflow;
+  }
+}
+
 function captureViewportPostAnchor(): {
   anchorPostUid: string | null;
   anchorOffsetTop: number;
@@ -913,8 +928,8 @@ export default function App() {
     }
   }, [activeQuery, posts, isLoading]);
 
-  // Sync feed/gallery scroll position when exiting fullscreen after navigating to a different post
-  useEffect(() => {
+  // Sync feed/gallery scroll position live while navigating in fullscreen so exiting is seamless
+  useLayoutEffect(() => {
     if (lightboxIndex !== null) {
       const list = viewSnapshotRef.current.displayedPosts;
       const track = lightboxTrackRef.current;
@@ -922,7 +937,11 @@ export default function App() {
         track.openedIndex = lightboxIndex;
       }
       track.currentIndex = lightboxIndex;
-      track.currentUid = list[lightboxIndex]?.uid ?? null;
+      const uid = list[lightboxIndex]?.uid ?? null;
+      track.currentUid = uid;
+      if (uid && track.openedIndex !== null && lightboxIndex !== track.openedIndex) {
+        scrollPostIntoView(uid);
+      }
       return;
     }
 
@@ -939,18 +958,16 @@ export default function App() {
       tracked.currentIndex !== null &&
       tracked.currentIndex !== tracked.openedIndex
     ) {
-      const uid = tracked.currentUid;
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
-          const el = findPostCardElement(uid);
-          if (!el) return;
-          const rect = el.getBoundingClientRect();
+      const el = findPostCardElement(tracked.currentUid);
+      if (el) {
+        const rect = el.getBoundingClientRect();
+        if (Math.abs(rect.top - 72) > 24) {
           window.scrollTo({
             top: Math.max(0, window.scrollY + rect.top - 72),
             behavior: 'auto',
           });
-        });
-      });
+        }
+      }
     }
   }, [lightboxIndex]);
 
