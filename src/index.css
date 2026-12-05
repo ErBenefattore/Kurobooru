@@ -111,6 +111,12 @@
   }
 }
 
+.kuro-card-cv {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 340px;
+  contain: layout style;
+}
+
 .m3-skeleton {
   background: linear-gradient(
     90deg,

@@ -11,8 +11,8 @@ android {
         applicationId = "com.kurobooru.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 17
-        versionName = "1.2.12"
+        versionCode = 18
+        versionName = "1.3.0"
     }
 
     buildTypes {

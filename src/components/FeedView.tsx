@@ -1,7 +1,11 @@
+import { memo } from 'react';
 import {
   ChevronDown,
+  Download,
   ExternalLink,
+  GitBranch,
   Heart,
+  Layers,
   Maximize2,
   Tag,
 } from 'lucide-react';
@@ -15,6 +19,7 @@ import {
   warmVideoStream,
   withVideoQuality,
 } from '../utils/authHeader';
+import { downloadPostMedia } from '../utils/userData';
 import { CategorizedTagList } from './CategorizedTagList';
 import { ResilientImage } from './ResilientImage';
 import { InlineScrollVideo } from './VideoPlayer';
@@ -33,6 +38,7 @@ interface FeedViewProps {
   autoplayGifs?: boolean;
   videoQuality?: VideoQualityPreference;
   highlightedTags?: ReadonlySet<string>;
+  onQuickSearch?: (query: string) => void;
 }
 
 const SOURCE_LABEL: Record<BoardSource, string> = {
@@ -45,7 +51,7 @@ const SOURCE_LABEL: Record<BoardSource, string> = {
   rule34video: 'rule34video.com',
 };
 
-export function FeedView({
+export const FeedView = memo(function FeedView({
   posts,
   expandedTagPosts,
   loadingTagPosts,
@@ -59,6 +65,7 @@ export function FeedView({
   autoplayGifs = true,
   videoQuality = 'max',
   highlightedTags,
+  onQuickSearch,
 }: FeedViewProps) {
   return (
     <div
@@ -100,7 +107,7 @@ export function FeedView({
           <article
             key={post.uid}
             data-post-uid={post.uid}
-            className="overflow-hidden rounded-[20px] border border-md-outline-variant/45 bg-md-surface-low shadow-sm sm:rounded-[24px]"
+            className="kuro-card-cv overflow-hidden rounded-[20px] border border-md-outline-variant/45 bg-md-surface-low shadow-sm sm:rounded-[24px]"
           >
             {/* Card Header */}
             <header className="flex items-center justify-between gap-2 px-3.5 py-3 sm:gap-3 sm:px-5 sm:py-3.5">
@@ -118,9 +125,25 @@ export function FeedView({
                       <span aria-hidden="true" className="text-md-outline">
                         ·
                       </span>
-                      <span className="max-w-[140px] truncate sm:max-w-none">
-                        {post.author}
-                      </span>
+                      {onQuickSearch ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onQuickSearch(
+                              post.categorizedTags?.artists?.[0] ||
+                                post.author!.trim().replace(/\s+/g, '_')
+                            )
+                          }
+                          title={`More by ${post.author}`}
+                          className="max-w-[140px] truncate text-left hover:text-md-primary hover:underline sm:max-w-none"
+                        >
+                          {post.author}
+                        </button>
+                      ) : (
+                        <span className="max-w-[140px] truncate sm:max-w-none">
+                          {post.author}
+                        </span>
+                      )}
                     </>
                   )}
                   {post.width && post.height && (
@@ -163,6 +186,14 @@ export function FeedView({
                     className={`h-4 w-4 ${isFav ? 'fill-current' : ''}`}
                     aria-hidden="true"
                   />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void downloadPostMedia(post)}
+                  aria-label={`Download ${post.title}`}
+                  className="flex h-9 w-9 items-center justify-center rounded-full text-md-on-surface-variant hover:bg-md-surface-high hover:text-md-primary focus-visible:outline-2 focus-visible:outline-md-primary transition-colors"
+                >
+                  <Download className="h-4 w-4" aria-hidden="true" />
                 </button>
                 <button
                   type="button"
@@ -260,6 +291,28 @@ export function FeedView({
               </button>
 
               <div className="flex items-center gap-2 text-xs text-md-on-surface-variant">
+                {post.poolIds && post.poolIds.length > 0 && onQuickSearch && (
+                  <button
+                    type="button"
+                    onClick={() => onQuickSearch(`pool:${post.poolIds![0]}`)}
+                    className="inline-flex items-center gap-1 rounded-full bg-md-surface-high px-2.5 py-0.5 text-[11px] font-medium text-md-primary hover:bg-md-surface-highest"
+                  >
+                    <Layers className="h-3 w-3" aria-hidden="true" />
+                    <span>Pool #{post.poolIds[0]}</span>
+                  </button>
+                )}
+                {(post.parentId || post.hasChildren) && onQuickSearch && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onQuickSearch(`parent:${post.parentId || post.id}`)
+                    }
+                    className="inline-flex items-center gap-1 rounded-full bg-md-surface-high px-2.5 py-0.5 text-[11px] font-medium text-md-on-surface-variant hover:bg-md-surface-highest"
+                  >
+                    <GitBranch className="h-3 w-3" aria-hidden="true" />
+                    <span>Related</span>
+                  </button>
+                )}
                 {post.rating && <span>{post.rating}</span>}
                 {post.score !== null && (
                   <>
@@ -295,4 +348,4 @@ export function FeedView({
       })}
     </div>
   );
-}
+});

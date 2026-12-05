@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
-import { ChevronDown, Heart, Tag } from 'lucide-react';
+import { memo, useEffect, useMemo, useState } from 'react';
+import { ChevronDown, GitBranch, Heart, Layers, Tag } from 'lucide-react';
 import type {
   BoardPost,
   BoardSource,
+  MobileGridColumns,
   VideoQualityPreference,
 } from '../types/post';
 import {
@@ -28,6 +29,8 @@ interface GalleryViewProps {
   autoplayGifs?: boolean;
   videoQuality?: VideoQualityPreference;
   highlightedTags?: ReadonlySet<string>;
+  mobileColumns?: MobileGridColumns;
+  onQuickSearch?: (query: string) => void;
 }
 
 const SOURCE_LABEL: Record<BoardSource, string> = {
@@ -40,15 +43,15 @@ const SOURCE_LABEL: Record<BoardSource, string> = {
   rule34video: 'R34Video',
 };
 
-function getColumnCount(width: number): number {
+function getColumnCount(width: number, mobileColumns: MobileGridColumns = 1): number {
   if (width >= 1360) return 5;
   if (width >= 1060) return 4;
   if (width >= 900) return 3;
   if (width >= 768) return 2;
-  return 1;
+  return mobileColumns;
 }
 
-export function GalleryView({
+export const GalleryView = memo(function GalleryView({
   posts,
   expandedTagPosts,
   loadingTagPosts,
@@ -62,18 +65,21 @@ export function GalleryView({
   autoplayGifs = true,
   videoQuality = 'max',
   highlightedTags,
+  mobileColumns = 1,
+  onQuickSearch,
 }: GalleryViewProps) {
   const [columnCount, setColumnCount] = useState<number>(() =>
-    typeof window !== 'undefined' ? getColumnCount(window.innerWidth) : 4
+    typeof window !== 'undefined' ? getColumnCount(window.innerWidth, mobileColumns) : 4
   );
 
   useEffect(() => {
     const handleResize = () => {
-      setColumnCount(getColumnCount(window.innerWidth));
+      setColumnCount(getColumnCount(window.innerWidth, mobileColumns));
     };
+    handleResize();
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
-  }, []);
+  }, [mobileColumns]);
 
   const columns = useMemo(() => {
     const cols: Array<Array<{ post: BoardPost; index: number }>> = Array.from(
@@ -132,7 +138,7 @@ export function GalleryView({
               <article
                 key={post.uid}
                 data-post-uid={post.uid}
-                className="group relative overflow-hidden rounded-[18px] border border-md-outline-variant/45 bg-md-surface-low shadow-sm transition-all duration-200 hover:border-md-primary/50 hover:shadow-lg hover:shadow-black/40 sm:rounded-[20px]"
+                className="kuro-card-cv group relative overflow-hidden rounded-[18px] border border-md-outline-variant/45 bg-md-surface-low shadow-sm transition-all duration-200 hover:border-md-primary/50 hover:shadow-lg hover:shadow-black/40 sm:rounded-[20px]"
               >
                 {post.mediaType === 'video' && post.videoUrl ? (
                   <InlineScrollVideo
@@ -187,8 +193,47 @@ export function GalleryView({
                         <span aria-hidden="true" className="text-md-outline">
                           ·
                         </span>
-                        <span className="truncate">{post.author}</span>
+                        {onQuickSearch ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onQuickSearch(
+                                post.categorizedTags?.artists?.[0] ||
+                                  post.author!.trim().replace(/\s+/g, '_')
+                              )
+                            }
+                            title={`More by ${post.author}`}
+                            className="truncate text-left hover:text-md-primary hover:underline"
+                          >
+                            {post.author}
+                          </button>
+                        ) : (
+                          <span className="truncate">{post.author}</span>
+                        )}
                       </>
+                    )}
+                    {post.poolIds && post.poolIds.length > 0 && onQuickSearch && (
+                      <button
+                        type="button"
+                        onClick={() => onQuickSearch(`pool:${post.poolIds![0]}`)}
+                        title={`Pool #${post.poolIds[0]}`}
+                        className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-md-surface-high px-1.5 py-0.5 text-[10px] text-md-primary hover:bg-md-surface-highest"
+                      >
+                        <Layers className="h-2.5 w-2.5" aria-hidden="true" />
+                        <span>Pool</span>
+                      </button>
+                    )}
+                    {(post.parentId || post.hasChildren) && onQuickSearch && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onQuickSearch(`parent:${post.parentId || post.id}`)
+                        }
+                        title="View related posts"
+                        className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-md-surface-high px-1.5 py-0.5 text-[10px] text-md-on-surface-variant hover:bg-md-surface-highest"
+                      >
+                        <GitBranch className="h-2.5 w-2.5" aria-hidden="true" />
+                      </button>
                     )}
                   </div>
 
@@ -272,4 +317,4 @@ export function GalleryView({
       ))}
     </div>
   );
-}
+});

@@ -1,8 +1,11 @@
 package com.kurobooru.app
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.Dialog
 import android.app.DownloadManager
+import android.app.KeyguardManager
+import android.content.ContentValues
 import android.content.Intent
 import android.graphics.Color
 import android.media.AudioAttributes
@@ -14,10 +17,12 @@ import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.provider.MediaStore
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
 import android.webkit.JavascriptInterface
@@ -34,6 +39,8 @@ import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONObject
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -51,10 +58,26 @@ class MainActivity : AppCompatActivity() {
     private var customFullscreenView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var backCallback: OnBackPressedCallback? = null
+    private lateinit var deviceAuthLauncher: ActivityResultLauncher<Intent>
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        val prefs = getSharedPreferences("kurobooru_prefs", MODE_PRIVATE)
+        if (prefs.getBoolean("privacy_mode", false)) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+
+        deviceAuthLauncher = registerForActivityResult(
+            ActivityResultContracts.StartActivityForResult()
+        ) { result ->
+            val ok = result.resultCode == Activity.RESULT_OK
+            webView.evaluateJavascript(
+                "window.__kurobooruOnDeviceUnlocked && window.__kurobooruOnDeviceUnlocked($ok);",
+                null
+            )
+        }
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         @Suppress("DEPRECATION")
@@ -374,6 +397,148 @@ class MainActivity : AppCompatActivity() {
                     )
                 } catch (_: Exception) {
                 }
+            }
+        }
+
+        @JavascriptInterface
+        fun setPrivacyMode(enabled: Boolean) {
+            getSharedPreferences("kurobooru_prefs", MODE_PRIVATE)
+                .edit()
+                .putBoolean("privacy_mode", enabled)
+                .apply()
+            runOnUiThread {
+                if (enabled) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun saveMedia(rawUrl: String, filename: String, mimeType: String) {
+            val resolved = if (rawUrl.startsWith("/")) {
+                "http://127.0.0.1:$serverPort$rawUrl"
+            } else {
+                rawUrl
+            }
+            val safeName = filename.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "kurobooru_media" }
+            Thread {
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val isVideo = mimeType.startsWith("video/")
+                        val collection = if (isVideo) {
+                            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                        } else {
+                            MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                        }
+                        val relPath = if (isVideo) {
+                            "${Environment.DIRECTORY_MOVIES}/Kurobooru"
+                        } else {
+                            "${Environment.DIRECTORY_PICTURES}/Kurobooru"
+                        }
+                        val values = ContentValues().apply {
+                            put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                            put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+                            put(MediaStore.MediaColumns.IS_PENDING, 1)
+                        }
+                        val resolver = applicationContext.contentResolver
+                        val uri = resolver.insert(collection, values)
+                        if (uri != null) {
+                            val conn = java.net.URL(resolved).openConnection() as java.net.HttpURLConnection
+                            conn.connectTimeout = 15_000
+                            conn.readTimeout = 45_000
+                            conn.connect()
+                            conn.inputStream.use { input ->
+                                resolver.openOutputStream(uri)?.use { output ->
+                                    input.copyTo(output)
+                                }
+                            }
+                            conn.disconnect()
+                            values.clear()
+                            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                            resolver.update(uri, values, null, null)
+                            runOnUiThread {
+                                Toast.makeText(this@MainActivity, "Saved to $relPath", Toast.LENGTH_SHORT).show()
+                            }
+                            return@Thread
+                        }
+                    }
+                    runOnUiThread {
+                        val req = DownloadManager.Request(Uri.parse(resolved))
+                        req.setMimeType(mimeType)
+                        req.setTitle(safeName)
+                        req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                        req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeName)
+                        val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
+                        dm.enqueue(req)
+                        Toast.makeText(this@MainActivity, "Downloading $safeName", Toast.LENGTH_SHORT).show()
+                    }
+                } catch (_: Exception) {
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, "Unable to save media", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }.start()
+        }
+
+        @JavascriptInterface
+        fun shareLink(title: String, url: String) {
+            runOnUiThread {
+                try {
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, title)
+                        putExtra(Intent.EXTRA_TEXT, url)
+                    }
+                    startActivity(Intent.createChooser(intent, "Share post"))
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun getCacheSizeBytes(): Long {
+            fun dirSize(dir: java.io.File?): Long {
+                if (dir == null || !dir.exists()) return 0L
+                if (dir.isFile) return dir.length()
+                var total = 0L
+                dir.listFiles()?.forEach { total += dirSize(it) }
+                return total
+            }
+            return dirSize(cacheDir) + dirSize(codeCacheDir)
+        }
+
+        @JavascriptInterface
+        fun clearAppCache(): Boolean {
+            return try {
+                proxyServer?.clearCaches()
+                cacheDir.listFiles()?.forEach { it.deleteRecursively() }
+                runOnUiThread {
+                    webView.clearCache(true)
+                }
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun authenticateDevice(): Boolean {
+            return try {
+                val km = getSystemService(KEYGUARD_SERVICE) as? KeyguardManager ?: return false
+                @Suppress("DEPRECATION")
+                val intent = km.createConfirmDeviceCredentialIntent(
+                    "Unlock Kurobooru",
+                    "Verify your identity"
+                ) ?: return false
+                runOnUiThread {
+                    deviceAuthLauncher.launch(intent)
+                }
+                true
+            } catch (_: Exception) {
+                false
             }
         }
     }

@@ -7,10 +7,18 @@ import {
   type TouchEvent,
 } from 'react';
 import {
+  Check,
   ChevronLeft,
   ChevronRight,
+  Download,
   ExternalLink,
+  FolderHeart,
+  GitBranch,
   Heart,
+  Layers,
+  Share2,
+  Tag,
+  User,
   X,
   ZoomIn,
   ZoomOut,
@@ -18,10 +26,13 @@ import {
 import type {
   BoardPost,
   BoardSource,
+  FavouriteCollection,
   VideoQualityPreference,
 } from '../types/post';
 import { prefetchImageUrl, warmVideoStream } from '../utils/authHeader';
 import { triggerHaptic } from '../utils/haptics';
+import { downloadPostMedia, sharePostMedia } from '../utils/userData';
+import { CategorizedTagList } from './CategorizedTagList';
 import { ResilientImage } from './ResilientImage';
 import { VideoPlayer } from './VideoPlayer';
 
@@ -30,9 +41,21 @@ interface LightboxModalProps {
   activeIndex: number | null;
   favouriteIds: Set<string>;
   defaultVideoQuality?: VideoQualityPreference;
+  hasMore?: boolean;
+  isLoadingMore?: boolean;
+  onLoadMore?: () => void;
   onToggleFavourite: (post: BoardPost) => void;
   onClose: () => void;
   onNavigate: (nextIndex: number) => void;
+  onTagClick?: (tag: string, rect: DOMRect) => void;
+  onHydratePostTags?: (post: BoardPost) => void;
+  onSearchQuery?: (query: string) => void;
+  collections?: FavouriteCollection[];
+  postCollectionIds?: string[];
+  onTogglePostCollection?: (uid: string, collectionId: string) => void;
+  tagsDrawerOpen?: boolean;
+  onTagsDrawerOpenChange?: (open: boolean) => void;
+  highlightedTags?: ReadonlySet<string>;
 }
 
 const SOURCE_LABEL: Record<BoardSource, string> = {
@@ -58,11 +81,51 @@ export function LightboxModal({
   activeIndex,
   favouriteIds,
   defaultVideoQuality = 'max',
+  hasMore = false,
+  isLoadingMore = false,
+  onLoadMore,
   onToggleFavourite,
   onClose,
   onNavigate,
+  onTagClick,
+  onHydratePostTags,
+  onSearchQuery,
+  collections = [],
+  postCollectionIds = [],
+  onTogglePostCollection,
+  tagsDrawerOpen,
+  onTagsDrawerOpenChange,
+  highlightedTags,
 }: LightboxModalProps) {
-  const [zoomed, setZoomed] = useState(false);
+  const [zoomScale, setZoomScale] = useState(1);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [dismissDragY, setDismissDragY] = useState(0);
+  const [localTagsOpen, setLocalTagsOpen] = useState(false);
+  const [downloadFeedback, setDownloadFeedback] = useState<string | null>(null);
+  const zoomed = zoomScale > 1.02;
+  const tagsOpen = tagsDrawerOpen ?? localTagsOpen;
+  const setTagsOpen = useCallback(
+    (next: boolean) => {
+      if (onTagsDrawerOpenChange) {
+        onTagsDrawerOpenChange(next);
+      } else {
+        setLocalTagsOpen(next);
+      }
+    },
+    [onTagsDrawerOpenChange]
+  );
+
+  const pinchRef = useRef<{
+    startDist: number;
+    startScale: number;
+  } | null>(null);
+  const panStartRef = useRef<{
+    x: number;
+    y: number;
+    panX: number;
+    panY: number;
+  } | null>(null);
+  const lastTapRef = useRef<number>(0);
   const [isMobile, setIsMobile] = useState<boolean>(detectMobileViewport);
   const [isMobileLandscape, setIsMobileLandscape] = useState(false);
   const [desktopArrowsVisible, setDesktopArrowsVisible] = useState(false);
@@ -108,12 +171,38 @@ export function LightboxModal({
   }, []);
 
   useEffect(() => {
-    setZoomed(false);
+    setZoomScale(1);
+    setPan({ x: 0, y: 0 });
+    setDismissDragY(0);
+    setDesktopArrowsVisible(false);
+    setDownloadFeedback(null);
     arrowHoveredRef.current = false;
     if (!post || post.mediaType !== 'video') {
       setIsMobileLandscape(false);
     }
   }, [activeIndex, post]);
+
+  // Infinite pagination inside fullscreen when approaching the end of loaded posts
+  useEffect(() => {
+    if (
+      activeIndex !== null &&
+      hasMore &&
+      !isLoadingMore &&
+      onLoadMore &&
+      activeIndex >= posts.length - 4
+    ) {
+      onLoadMore();
+    }
+  }, [activeIndex, posts.length, hasMore, isLoadingMore, onLoadMore]);
+
+  // Hydrate tags when opening the in-fullscreen tag drawer
+  useEffect(() => {
+    if (!tagsOpen || activeIndex === null) return;
+    const current = posts[activeIndex];
+    if (current && current.tagsLoaded === false && onHydratePostTags) {
+      onHydratePostTags(current);
+    }
+  }, [tagsOpen, activeIndex, posts, onHydratePostTags]);
 
   // Prefetch adjacent full-resolution images & warm current/adjacent video streams
   useEffect(() => {
@@ -201,7 +290,8 @@ export function LightboxModal({
     e.stopPropagation();
     if (Date.now() - lastSwipeAtRef.current < 350) return;
     if (zoomed) {
-      setZoomed(false);
+      setZoomScale(1);
+      setPan({ x: 0, y: 0 });
       return;
     }
     const rect = e.currentTarget.getBoundingClientRect();
@@ -238,11 +328,36 @@ export function LightboxModal({
   };
 
   const handleTouchStart = (e: TouchEvent<HTMLDivElement>) => {
-    if (zoomed || e.touches.length !== 1 || shouldIgnoreSwipeTarget(e.target)) {
+    if (tagsOpen || shouldIgnoreSwipeTarget(e.target)) {
+      touchStartRef.current = null;
+      pinchRef.current = null;
+      panStartRef.current = null;
+      return;
+    }
+    if (e.touches.length === 2 && !isVideo) {
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      pinchRef.current = { startDist: dist, startScale: zoomScale };
+      touchStartRef.current = null;
+      panStartRef.current = null;
+      return;
+    }
+    if (e.touches.length !== 1) {
       touchStartRef.current = null;
       return;
     }
     const touch = e.touches[0];
+    if (zoomed && !isVideo) {
+      panStartRef.current = {
+        x: touch.clientX,
+        y: touch.clientY,
+        panX: pan.x,
+        panY: pan.y,
+      };
+      touchStartRef.current = null;
+      return;
+    }
     touchStartRef.current = {
       x: touch.clientX,
       y: touch.clientY,
@@ -250,17 +365,83 @@ export function LightboxModal({
     };
   };
 
+  const handleTouchMove = (e: TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 2 && pinchRef.current && !isVideo) {
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      if (pinchRef.current.startDist > 0) {
+        const nextScale = Math.min(
+          4,
+          Math.max(1, pinchRef.current.startScale * (dist / pinchRef.current.startDist))
+        );
+        setZoomScale(nextScale);
+        if (nextScale <= 1.02) {
+          setPan({ x: 0, y: 0 });
+        }
+      }
+      return;
+    }
+    if (e.touches.length === 1 && panStartRef.current && zoomed && !isVideo) {
+      const t = e.touches[0];
+      setPan({
+        x: panStartRef.current.panX + (t.clientX - panStartRef.current.x),
+        y: panStartRef.current.panY + (t.clientY - panStartRef.current.y),
+      });
+      return;
+    }
+    if (e.touches.length === 1 && touchStartRef.current && !zoomed && !rotatedLandscape && !tagsOpen) {
+      const t = e.touches[0];
+      const dy = t.clientY - touchStartRef.current.y;
+      const dx = t.clientX - touchStartRef.current.x;
+      if (dy > 14 && Math.abs(dy) > Math.abs(dx) * 1.25) {
+        setDismissDragY(Math.min(260, dy));
+      } else if (dy <= 0 && dismissDragY !== 0) {
+        setDismissDragY(0);
+      }
+    }
+  };
+
   const handleTouchEnd = (e: TouchEvent<HTMLDivElement>) => {
+    if (pinchRef.current) {
+      pinchRef.current = null;
+      if (zoomScale <= 1.05) {
+        setZoomScale(1);
+        setPan({ x: 0, y: 0 });
+      }
+      return;
+    }
+    if (panStartRef.current) {
+      panStartRef.current = null;
+      return;
+    }
+
     const start = touchStartRef.current;
     touchStartRef.current = null;
-    if (!start || zoomed || e.changedTouches.length !== 1) return;
+    if (!start || zoomed || e.changedTouches.length !== 1) {
+      setDismissDragY(0);
+      return;
+    }
 
     const touch = e.changedTouches[0];
     const rawDx = touch.clientX - start.x;
     const rawDy = touch.clientY - start.y;
     const elapsed = Date.now() - start.time;
 
-    // When mobile video shell is CSS-rotated 90deg clockwise, visual horizontal swipe maps to screen Y
+    if (!rotatedLandscape && !tagsOpen && rawDy > 110 && Math.abs(rawDy) > Math.abs(rawDx) * 1.2) {
+      setDismissDragY(0);
+      triggerHaptic('tap');
+      onClose();
+      return;
+    }
+    setDismissDragY(0);
+
+    if (!rotatedLandscape && !tagsOpen && elapsed < 700 && rawDy < -72 && Math.abs(rawDy) > Math.abs(rawDx) * 1.2) {
+      triggerHaptic('tap');
+      setTagsOpen(true);
+      return;
+    }
+
     const dx = rotatedLandscape ? rawDy : rawDx;
     const dy = rotatedLandscape ? rawDx : rawDy;
 
@@ -282,6 +463,9 @@ export function LightboxModal({
 
   const handleTouchCancel = () => {
     touchStartRef.current = null;
+    pinchRef.current = null;
+    panStartRef.current = null;
+    setDismissDragY(0);
   };
 
   return (
@@ -311,6 +495,11 @@ export function LightboxModal({
         arrowHoveredRef.current = false;
         setDesktopArrowsVisible(false);
       }}
+      style={
+        dismissDragY > 0
+          ? { backgroundColor: `rgba(3, 6, 4, ${Math.max(0.25, 0.9 - dismissDragY / 320)})` }
+          : undefined
+      }
       className="m3-overlay-in fixed inset-0 z-40 flex items-center justify-center bg-[#030604]/90 backdrop-blur-md"
     >
       {/* Entire Fullscreen Viewport + Controls Shell (rotates 90deg together on mobile landscape) */}
@@ -318,6 +507,7 @@ export function LightboxModal({
         data-testid="lightbox-screen-shell"
         onClick={onClose}
         onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
         onTouchCancel={handleTouchCancel}
         style={
@@ -327,7 +517,12 @@ export function LightboxModal({
                 height: '100dvw',
                 transform: 'rotate(90deg)',
               }
-            : undefined
+            : dismissDragY > 0
+              ? {
+                  transform: `translate3d(0, ${dismissDragY}px, 0) scale(${Math.max(0.86, 1 - dismissDragY / 1200)})`,
+                  transition: 'none',
+                }
+              : undefined
         }
         className={`relative flex items-center justify-center transition-transform duration-300 ${
           rotatedLandscape
@@ -370,11 +565,34 @@ export function LightboxModal({
           ) : (
             <div
               data-testid="foreground-image-stage"
-              onClick={handleImageTap}
+              onClick={(e) => {
+                const now = Date.now();
+                if (now - lastTapRef.current < 280) {
+                  e.stopPropagation();
+                  lastTapRef.current = 0;
+                  if (zoomed) {
+                    setZoomScale(1);
+                    setPan({ x: 0, y: 0 });
+                  } else {
+                    setZoomScale(2.5);
+                  }
+                  return;
+                }
+                lastTapRef.current = now;
+                handleImageTap(e);
+              }}
               title={
                 zoomed
                   ? 'Tap to fit image'
                   : 'Tap left side for previous, right side for next, or tap outside to close'
+              }
+              style={
+                zoomed
+                  ? {
+                      transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoomScale})`,
+                      willChange: 'transform',
+                    }
+                  : undefined
               }
               className={`relative overflow-hidden rounded-[20px] shadow-[0_28px_90px_rgba(0,0,0,0.88)] ring-1 ring-white/10 select-none ${
                 zoomed ? 'cursor-zoom-out' : 'cursor-pointer'
@@ -389,11 +607,7 @@ export function LightboxModal({
                 priority
                 loadingMinHeightClass=""
                 containerClassName="bg-transparent"
-                className={
-                  zoomed
-                    ? 'block h-auto w-auto max-w-none'
-                    : 'block max-h-[88vh] max-w-[95vw] object-contain'
-                }
+                className="block max-h-[88vh] max-w-[95vw] object-contain"
               />
 
               {!zoomed && (
@@ -530,7 +744,14 @@ export function LightboxModal({
           {!isVideo && (
             <button
               type="button"
-              onClick={() => setZoomed((z) => !z)}
+              onClick={() => {
+                if (zoomed) {
+                  setZoomScale(1);
+                  setPan({ x: 0, y: 0 });
+                } else {
+                  setZoomScale(2.5);
+                }
+              }}
               aria-label={zoomed ? 'Fit image to screen' : 'Zoom image'}
               className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium text-md-on-surface hover:bg-md-surface-high focus-visible:outline-2 focus-visible:outline-md-primary transition-colors"
             >
@@ -542,6 +763,51 @@ export function LightboxModal({
               <span className="hidden sm:inline">{zoomed ? 'Fit' : 'Zoom'}</span>
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() => setTagsOpen(!tagsOpen)}
+            aria-expanded={tagsOpen}
+            aria-label="Toggle tags and info"
+            className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-md-primary ${
+              tagsOpen
+                ? 'bg-md-primary-container text-md-on-primary-container'
+                : 'text-md-on-surface hover:bg-md-surface-high'
+            }`}
+          >
+            <Tag className="h-3.5 w-3.5" aria-hidden="true" />
+            <span className="hidden sm:inline">Tags</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              void downloadPostMedia(post).then((msg) => {
+                setDownloadFeedback(msg);
+                window.setTimeout(() => setDownloadFeedback(null), 2000);
+              });
+            }}
+            aria-label="Save media to device"
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium text-md-on-surface hover:bg-md-surface-high hover:text-md-primary focus-visible:outline-2 focus-visible:outline-md-primary transition-colors"
+          >
+            {downloadFeedback ? (
+              <Check className="h-3.5 w-3.5 text-md-primary" aria-hidden="true" />
+            ) : (
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            <span className="hidden sm:inline">
+              {downloadFeedback ? 'Saved' : 'Save'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void sharePostMedia(post)}
+            aria-label="Share post"
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-md-on-surface hover:bg-md-surface-high hover:text-md-primary focus-visible:outline-2 focus-visible:outline-md-primary transition-colors"
+          >
+            <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
 
           <a
             href={post.postUrl}
@@ -563,6 +829,118 @@ export function LightboxModal({
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
+        {/* In-Fullscreen Tag & Related Drawer */}
+        {tagsOpen && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-x-0 bottom-0 z-[55] max-h-[70vh] overflow-y-auto rounded-t-[24px] border-t border-md-outline-variant/50 bg-md-surface-container/95 p-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] shadow-[0_-18px_50px_rgba(0,0,0,0.85)] backdrop-blur-xl sm:mx-auto sm:max-w-[740px]"
+          >
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <h3 className="font-display truncate text-sm font-semibold text-md-on-surface">
+                {post.title}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setTagsOpen(false)}
+                aria-label="Close tags drawer"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-md-surface-high text-md-on-surface hover:bg-md-surface-highest"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="mb-3 flex flex-wrap items-center gap-1.5">
+              {(post.author || post.categorizedTags?.artists?.[0]) && onSearchQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const artistTag =
+                      post.categorizedTags?.artists?.[0] ||
+                      post.author!.trim().replace(/\s+/g, '_');
+                    setTagsOpen(false);
+                    onClose();
+                    onSearchQuery(artistTag);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-sky-500/15 px-3 py-1 text-xs font-medium text-sky-300 hover:bg-sky-500/25"
+                >
+                  <User className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>More by {post.author || post.categorizedTags?.artists?.[0]}</span>
+                </button>
+              )}
+              {post.poolIds?.map((poolId) => (
+                <button
+                  key={poolId}
+                  type="button"
+                  onClick={() => {
+                    if (!onSearchQuery) return;
+                    setTagsOpen(false);
+                    onClose();
+                    onSearchQuery(`pool:${poolId}`);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-md-surface-high px-3 py-1 text-xs font-medium text-md-on-surface hover:bg-md-surface-highest"
+                >
+                  <Layers className="h-3.5 w-3.5 text-md-primary" aria-hidden="true" />
+                  <span>Pool #{poolId}</span>
+                </button>
+              ))}
+              {(post.parentId || post.hasChildren) && onSearchQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTagsOpen(false);
+                    onClose();
+                    onSearchQuery(`parent:${post.parentId || post.id}`);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-md-surface-high px-3 py-1 text-xs font-medium text-md-on-surface hover:bg-md-surface-highest"
+                >
+                  <GitBranch className="h-3.5 w-3.5 text-md-primary" aria-hidden="true" />
+                  <span>{post.parentId ? `Parent #${post.parentId}` : 'Related posts'}</span>
+                </button>
+              )}
+            </div>
+
+            {favouriteIds.has(post.uid) && collections.length > 0 && onTogglePostCollection && (
+              <div className="mb-3 flex flex-wrap items-center gap-1.5">
+                <span className="inline-flex items-center gap-1 text-[11px] text-md-on-surface-variant">
+                  <FolderHeart className="h-3.5 w-3.5 text-rose-300" aria-hidden="true" />
+                  Collections:
+                </span>
+                {collections.map((col) => {
+                  const active = postCollectionIds.includes(col.id);
+                  return (
+                    <button
+                      key={col.id}
+                      type="button"
+                      onClick={() => onTogglePostCollection(post.uid, col.id)}
+                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                        active
+                          ? 'bg-md-primary-container text-md-on-primary-container'
+                          : 'bg-md-surface-high text-md-on-surface-variant hover:bg-md-surface-highest'
+                      }`}
+                    >
+                      {col.name}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            <CategorizedTagList
+              post={post}
+              isLoading={post.tagsLoaded === false}
+              highlightedTags={highlightedTags}
+              onTagClick={(tag, rect) => {
+                if (onTagClick) {
+                  onTagClick(tag, rect);
+                } else if (onSearchQuery) {
+                  setTagsOpen(false);
+                  onClose();
+                  onSearchQuery(tag);
+                }
+              }}
+            />
+          </div>
+        )}
       </div>
     </div>
   );

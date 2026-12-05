@@ -4,6 +4,12 @@ All notable changes and downloadable Android APK builds of **Kurobooru** are doc
 
 ---
 
+## v1.3.0 (versionCode 18)
+- **Fullscreen Upgrades:** Added multi-touch pinch-to-zoom & pan, double-tap zoom, swipe-down to dismiss, swipe-up for the in-fullscreen tag & related drawer (with artist, pool, parent/child, and collection actions), infinite pagination inside fullscreen, native Save to Device & Share sheet, and press-and-hold `2×` video playback.
+- **Search, Filters & Favourites Collections:** Added Saved Searches, Recent Search history, quick Media (`All / Images / Videos / GIFs`) & Min Score (`25+ / 50+ / 100+`) filters, clickable "More by artist" & Pool/Related links, and custom Favourites Collections.
+- **Android Privacy, Security, Storage & Updates:** Added Privacy Mode (`FLAG_SECURE`), App Lock (PIN + Android device biometrics), Cache Manager (size readout + one-tap clear), full JSON Backup & Restore, Mobile Gallery Column density (`1 / 2 / 3`), and automatic GitHub Releases update checker.
+- **Broken Image Fix & Performance Pass:** Fixed broken-image icon/alt-text flashes in `ResilientImage`, added `React.memo` + `content-visibility: auto` on cards, `requestAnimationFrame`-throttled scroll handling, deferred update checks, and an instant 2-minute client-side page-1 cache for board switches & repeat searches.
+
 ## v1.2.12 (versionCode 17)
 - **Seamless Fullscreen Scroll Sync:** Preloaded and synced the underlying feed/gallery scroll position live as you swipe/navigate inside fullscreen, eliminating any post-exit scroll jump.
 

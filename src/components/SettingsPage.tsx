@@ -10,16 +10,22 @@ import {
   Ban,
   Check,
   ChevronDown,
+  Download,
   Eye,
   EyeOff,
+  HardDrive,
   KeyRound,
   Loader2,
+  Lock,
   Palette,
   Plus,
+  RefreshCw,
   Search,
+  Shield,
   SlidersHorizontal,
   Smartphone,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import type {
@@ -27,6 +33,7 @@ import type {
   AuthStatusResponse,
   BoardAuthMap,
   BoardSource,
+  MobileGridColumns,
   SiteCredentials,
   SourceFilter,
   TagCategory,
@@ -34,6 +41,7 @@ import type {
   TagSuggestionsResponse,
   VideoQualityPreference,
 } from '../types/post';
+import { APP_VERSION, type GithubReleaseUpdate } from '../utils/userData';
 import { formatTagCount, normalizeTag } from '../utils/tagQuery';
 import { LUSH_GREEN_SEED } from '../utils/m3Theme';
 import { hasAnyCredentials } from '../utils/authHeader';
@@ -50,6 +58,11 @@ interface SettingsPageProps {
   serverConfigured: Record<BoardSource, boolean>;
   onChange: (next: AppSettings) => void;
   onBack: () => void;
+  onExportBackup?: () => void;
+  onImportBackup?: (rawJson: string) => boolean;
+  updateInfo?: GithubReleaseUpdate | null;
+  isCheckingUpdates?: boolean;
+  onCheckUpdates?: () => void;
 }
 
 const THEME_PRESETS: Array<{ label: string; hex: string }> = [
@@ -217,9 +230,23 @@ export function SettingsPage({
   serverConfigured,
   onChange,
   onBack,
+  onExportBackup,
+  onImportBackup,
+  updateInfo = null,
+  isCheckingUpdates = false,
+  onCheckUpdates,
 }: SettingsPageProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [blacklistScope, setBlacklistScope] = useState<SourceFilter>('all');
+  const [cacheBytes, setCacheBytes] = useState<number | null>(() =>
+    typeof window !== 'undefined' && window.KurobooruNative?.getCacheSizeBytes
+      ? window.KurobooruNative.getCacheSizeBytes()
+      : null
+  );
+  const [cacheClearedToast, setCacheClearedToast] = useState(false);
+  const [backupFeedback, setBackupFeedback] = useState<string | null>(null);
+  const [pinDraft, setPinDraft] = useState(settings.appLockPin || '');
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   // Blacklist live autocomplete state (uses the exact same /api/tags endpoint as main search)
   const [blInput, setBlInput] = useState('');
@@ -1033,6 +1060,260 @@ export function SettingsPage({
                 </div>
                 <PWAInstallButton variant="button" />
               </div>
+            </section>
+
+            {/* Mobile Grid Density */}
+            <section className="rounded-[24px] border border-md-outline-variant/45 bg-md-surface-low p-6">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <h2 className="font-display text-lg font-semibold text-md-on-surface">
+                    Mobile Gallery Columns
+                  </h2>
+                  <p className="mt-1 text-sm text-md-on-surface-variant">
+                    Number of columns in Gallery view on mobile screens.
+                  </p>
+                </div>
+                <div className="inline-flex overflow-hidden rounded-full border border-md-outline-variant bg-md-surface-container">
+                  {([1, 2, 3] as MobileGridColumns[]).map((cols) => (
+                    <button
+                      key={cols}
+                      type="button"
+                      onClick={() => onChange({ ...settings, mobileColumns: cols })}
+                      className={`h-9 px-4 text-xs font-semibold transition-colors ${
+                        settings.mobileColumns === cols
+                          ? 'bg-md-primary-container text-md-on-primary-container'
+                          : 'text-md-on-surface-variant hover:bg-md-surface-high'
+                      }`}
+                    >
+                      {cols} {cols === 1 ? 'Col' : 'Cols'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </section>
+
+            {/* Privacy & Security */}
+            <section className="rounded-[24px] border border-md-outline-variant/45 bg-md-surface-low p-6">
+              <div className="flex items-center gap-2.5">
+                <Shield className="h-5 w-5 text-md-primary" aria-hidden="true" />
+                <h2 className="font-display text-lg font-semibold text-md-on-surface">
+                  Privacy &amp; Security
+                </h2>
+              </div>
+              <div className="mt-2 divide-y divide-md-outline-variant/35">
+                <SettingsSwitchRow
+                  id="privacy-mode"
+                  label="Privacy Mode (Hide in Recents)"
+                  description="Blanks the app preview in Android Recents and blocks screenshots."
+                  checked={settings.privacyMode}
+                  onToggle={() =>
+                    onChange({ ...settings, privacyMode: !settings.privacyMode })
+                  }
+                />
+                <div className="py-4">
+                  <div className="flex items-center justify-between gap-6">
+                    <div className="min-w-0">
+                      <p className="flex items-center gap-1.5 text-[15px] font-semibold text-md-on-surface">
+                        <Lock className="h-4 w-4 text-md-primary" aria-hidden="true" />
+                        <span>App Lock (PIN / Biometrics)</span>
+                      </p>
+                      <p className="mt-1 text-sm leading-relaxed text-md-on-surface-variant">
+                        Require a 4–6 digit PIN (or device biometrics on Android) when opening Kurobooru.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={settings.appLockEnabled}
+                      onClick={() => {
+                        if (!settings.appLockEnabled && pinDraft.length < 4) {
+                          return;
+                        }
+                        onChange({
+                          ...settings,
+                          appLockEnabled: !settings.appLockEnabled,
+                          appLockPin: pinDraft || settings.appLockPin,
+                        });
+                      }}
+                      className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border-2 transition-colors ${
+                        settings.appLockEnabled
+                          ? 'border-md-primary bg-md-primary'
+                          : 'border-md-outline bg-md-surface-lowest'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block rounded-full transition-all ${
+                          settings.appLockEnabled
+                            ? 'h-5 w-5 translate-x-5 bg-md-on-primary'
+                            : 'h-4 w-4 translate-x-0.5 bg-md-on-surface'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={pinDraft}
+                      onChange={(e) => setPinDraft(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      placeholder="Set 4–6 digit PIN"
+                      className="h-9 w-40 rounded-xl border border-md-outline-variant bg-md-surface-container px-3 font-mono text-xs text-md-on-surface placeholder:text-md-outline focus:border-md-primary focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={pinDraft.length < 4}
+                      onClick={() =>
+                        onChange({
+                          ...settings,
+                          appLockPin: pinDraft,
+                          appLockEnabled: true,
+                        })
+                      }
+                      className="h-9 rounded-full bg-md-primary-container px-4 text-xs font-semibold text-md-on-primary-container hover:bg-md-primary-container-hover disabled:opacity-40"
+                    >
+                      Save PIN
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            {/* Storage & Backup */}
+            <section className="rounded-[24px] border border-md-outline-variant/45 bg-md-surface-low p-6">
+              <div className="flex items-center gap-2.5">
+                <HardDrive className="h-5 w-5 text-md-primary" aria-hidden="true" />
+                <h2 className="font-display text-lg font-semibold text-md-on-surface">
+                  Storage &amp; Backup
+                </h2>
+              </div>
+              <div className="mt-4 flex flex-wrap items-center gap-2.5">
+                {cacheBytes !== null && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const ok = window.KurobooruNative?.clearAppCache?.();
+                      if (ok) {
+                        setCacheBytes(0);
+                        setCacheClearedToast(true);
+                        window.setTimeout(() => setCacheClearedToast(false), 2000);
+                      }
+                    }}
+                    className="inline-flex h-10 items-center gap-2 rounded-full bg-md-surface-high px-4 text-xs font-semibold text-md-on-surface hover:bg-md-surface-highest"
+                  >
+                    <Trash2 className="h-3.5 w-3.5 text-md-primary" aria-hidden="true" />
+                    <span>
+                      {cacheClearedToast
+                        ? 'Cache Cleared'
+                        : `Clear Cache (${(cacheBytes / (1024 * 1024)).toFixed(1)} MB)`}
+                    </span>
+                  </button>
+                )}
+
+                {onExportBackup && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onExportBackup();
+                      setBackupFeedback('Backup exported');
+                      window.setTimeout(() => setBackupFeedback(null), 2200);
+                    }}
+                    className="inline-flex h-10 items-center gap-2 rounded-full bg-md-primary-container px-4 text-xs font-semibold text-md-on-primary-container hover:bg-md-primary-container-hover"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Export Backup</span>
+                  </button>
+                )}
+
+                {onImportBackup && (
+                  <>
+                    <input
+                      ref={importInputRef}
+                      type="file"
+                      accept="application/json,.json"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (!file) return;
+                        void file.text().then((txt) => {
+                          const ok = onImportBackup(txt);
+                          setBackupFeedback(ok ? 'Backup restored' : 'Invalid backup file');
+                          window.setTimeout(() => setBackupFeedback(null), 2500);
+                        });
+                        e.target.value = '';
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => importInputRef.current?.click()}
+                      className="inline-flex h-10 items-center gap-2 rounded-full border border-md-outline-variant bg-md-surface-container px-4 text-xs font-semibold text-md-on-surface hover:bg-md-surface-high"
+                    >
+                      <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Import Backup</span>
+                    </button>
+                  </>
+                )}
+
+                {backupFeedback && (
+                  <span className="text-xs font-medium text-md-primary">
+                    {backupFeedback}
+                  </span>
+                )}
+              </div>
+            </section>
+
+            {/* App Updates */}
+            <section className="rounded-[24px] border border-md-outline-variant/45 bg-md-surface-low p-6">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-lg font-semibold text-md-on-surface">
+                    App Updates
+                  </h2>
+                  <p className="mt-1 text-xs text-md-on-surface-variant">
+                    Installed version: <span className="font-mono text-md-on-surface">v{APP_VERSION}</span>
+                  </p>
+                </div>
+                {onCheckUpdates && (
+                  <button
+                    type="button"
+                    disabled={isCheckingUpdates}
+                    onClick={onCheckUpdates}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-full bg-md-surface-high px-4 text-xs font-semibold text-md-on-surface hover:bg-md-surface-highest disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${isCheckingUpdates ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>{isCheckingUpdates ? 'Checking…' : 'Check now'}</span>
+                  </button>
+                )}
+              </div>
+              <div className="mt-2">
+                <SettingsSwitchRow
+                  id="auto-check-updates"
+                  label="Auto-check for updates"
+                  description="Check GitHub Releases on launch for newer Kurobooru APKs."
+                  checked={settings.autoCheckUpdates}
+                  onToggle={() =>
+                    onChange({ ...settings, autoCheckUpdates: !settings.autoCheckUpdates })
+                  }
+                />
+              </div>
+              {updateInfo && (
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-md-primary/40 bg-md-primary-container/25 px-4 py-3 text-xs">
+                  <span className="font-medium text-md-on-surface">
+                    New version available: <strong className="text-md-primary">{updateInfo.version}</strong>
+                  </span>
+                  <a
+                    href={updateInfo.apkUrl || updateInfo.htmlUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="rounded-full bg-md-primary px-3.5 py-1.5 font-semibold text-md-on-primary hover:bg-md-primary-hover"
+                  >
+                    Download
+                  </a>
+                </div>
+              )}
             </section>
           </>
         )}

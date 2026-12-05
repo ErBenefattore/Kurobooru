@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ImageOff, RefreshCw } from 'lucide-react';
 import { resolveDirectCdnImageUrl } from '../utils/authHeader';
 
@@ -60,7 +60,7 @@ interface ResilientImageProps {
   overlay?: ReactNode;
 }
 
-export function ResilientImage({
+export const ResilientImage = memo(function ResilientImage({
   src,
   fallbackSrc,
   placeholderSrc,
@@ -91,10 +91,14 @@ export function ResilientImage({
     return list;
   }, [src, fallbackSrc]);
 
-  const resolvedPlaceholder = useMemo(
-    () => (placeholderSrc ? resolveDirectCdnImageUrl(placeholderSrc) || placeholderSrc : undefined),
-    [placeholderSrc]
-  );
+  const placeholderCandidates = useMemo(() => {
+    const list: string[] = [];
+    if (!placeholderSrc) return list;
+    const direct = resolveDirectCdnImageUrl(placeholderSrc);
+    if (direct && !list.includes(direct)) list.push(direct);
+    if (!list.includes(placeholderSrc)) list.push(placeholderSrc);
+    return list;
+  }, [placeholderSrc]);
 
   const containerRef = useRef<HTMLSpanElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -104,11 +108,15 @@ export function ResilientImage({
   const mountedRef = useRef(true);
 
   const [candidateIdx, setCandidateIdx] = useState(0);
+  const [placeholderIdx, setPlaceholderIdx] = useState(0);
   const [loaded, setLoaded] = useState(false);
   const [placeholderLoaded, setPlaceholderLoaded] = useState(false);
+  const [placeholderFailed, setPlaceholderFailed] = useState(false);
   const [placeholderDismissed, setPlaceholderDismissed] = useState(false);
   const [failed, setFailed] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
+
+  const resolvedPlaceholder = placeholderCandidates[placeholderIdx];
 
   const hasStagedPlaceholder = Boolean(
     resolvedPlaceholder && placeholderSrc && placeholderSrc !== src
@@ -127,12 +135,15 @@ export function ResilientImage({
   useEffect(() => {
     loadGenRef.current += 1;
     setCandidateIdx(0);
+    setPlaceholderIdx(0);
     setFailed(false);
     setRetryCount(0);
     setPlaceholderLoaded(false);
+    setPlaceholderFailed(false);
     setPlaceholderDismissed(false);
+    const firstPlaceholder = placeholderCandidates[0];
     const staged = Boolean(
-      resolvedPlaceholder && placeholderSrc && placeholderSrc !== src && !immediate
+      firstPlaceholder && placeholderSrc && placeholderSrc !== src && !immediate
     );
     setInView(!staged || priority);
     setUpgradeReady(!staged);
@@ -143,7 +154,7 @@ export function ResilientImage({
     } else {
       setLoaded(false);
     }
-  }, [src, fallbackSrc, placeholderSrc, resolvedPlaceholder, priority, immediate]);
+  }, [src, fallbackSrc, placeholderSrc, placeholderCandidates, priority, immediate]);
 
   // Only start downloading heavy full-size upgrades when the card is near/in the viewport;
   // if a card scrolls out of view before its slot is granted, release the queued slot.
@@ -270,6 +281,7 @@ export function ResilientImage({
     resolvedPlaceholder &&
       resolvedPlaceholder !== activeSrc &&
       placeholderSrc !== src &&
+      !placeholderFailed &&
       !placeholderDismissed &&
       !failed
   );
@@ -327,21 +339,30 @@ export function ResilientImage({
       {showPlaceholder && (
         <img
           src={resolvedPlaceholder}
-          alt={alt}
+          alt=""
           loading={priority ? 'eager' : 'lazy'}
           fetchPriority={priority ? 'high' : 'auto'}
           decoding="async"
           referrerPolicy="no-referrer"
           aria-hidden="true"
           onLoad={() => setPlaceholderLoaded(true)}
-          onError={() => setPlaceholderLoaded(true)}
+          onError={() => {
+            if (placeholderIdx + 1 < placeholderCandidates.length) {
+              setPlaceholderIdx((i) => i + 1);
+            } else {
+              setPlaceholderFailed(true);
+              setPlaceholderLoaded(true);
+            }
+          }}
           className={`${className} ${
-            isThumbPlaceholder ? 'scale-[1.01] blur-[3px] opacity-95' : ''
-          } transition-opacity duration-200`}
+            isThumbPlaceholder ? 'scale-[1.01] blur-[3px]' : ''
+          } transition-opacity duration-200 ${
+            placeholderLoaded ? (isThumbPlaceholder ? 'opacity-95' : 'opacity-100') : 'opacity-0'
+          }`}
         />
       )}
 
-      {!loaded && (!showPlaceholder || !placeholderLoaded) && (
+      {!loaded && (!showPlaceholder || !placeholderLoaded || placeholderFailed) && (
         <span
           aria-hidden="true"
           className="m3-skeleton absolute inset-0 block"
@@ -352,7 +373,7 @@ export function ResilientImage({
         <img
           ref={imgRef}
           src={activeSrc}
-          alt={alt}
+          alt={loaded ? alt : ''}
           loading={priority ? 'eager' : 'lazy'}
           fetchPriority={priority ? 'high' : needsStagedUpgrade ? 'low' : 'auto'}
           decoding="async"
@@ -386,4 +407,4 @@ export function ResilientImage({
   }
 
   return mediaContent;
-}
+});

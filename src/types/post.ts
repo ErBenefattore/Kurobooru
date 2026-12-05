@@ -11,6 +11,22 @@ export type SourceFilter = 'all' | BoardSource;
 export type ViewMode = 'gallery' | 'feed';
 export type TagActionType = 'only' | 'add' | 'exclude';
 export type MediaType = 'image' | 'video';
+export type MediaFilter = 'all' | 'image' | 'video' | 'gif';
+export type MinScoreFilter = 0 | 25 | 50 | 100;
+export type MobileGridColumns = 1 | 2 | 3;
+
+export interface SavedSearch {
+  id: string;
+  query: string;
+  source: SourceFilter;
+  createdAt: number;
+}
+
+export interface FavouriteCollection {
+  id: string;
+  name: string;
+  createdAt: number;
+}
 
 export type SortOrder =
   | 'recent'
@@ -102,6 +118,9 @@ export interface BoardPost {
   height: number | null;
   score: number | null;
   rating: string | null;
+  parentId?: string | null;
+  hasChildren?: boolean;
+  poolIds?: string[];
 }
 
 export interface SourceStatus {
@@ -156,4 +175,9 @@ export interface AppSettings {
   syncAndroidColor: boolean;
   themeSeed: string;
   siteAuth: BoardAuthMap;
+  mobileColumns: MobileGridColumns;
+  privacyMode: boolean;
+  appLockEnabled: boolean;
+  appLockPin: string;
+  autoCheckUpdates: boolean;
 }

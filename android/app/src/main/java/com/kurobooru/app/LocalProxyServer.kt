@@ -79,6 +79,13 @@ class LocalProxyServer(
     }
     private val headChunkBytes = 768 * 1024
 
+    fun clearCaches() {
+        videoHeadCache.evictAll()
+        resolvedCache.clear()
+        redirectCache.clear()
+        videoQualitiesCache.clear()
+    }
+
     private data class CachedImage(
         val bytes: ByteArray,
         val contentType: String,

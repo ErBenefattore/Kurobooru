@@ -8,6 +8,7 @@ import {
 import {
   ArrowDownWideNarrow,
   ArrowLeft,
+  Bookmark,
   Check,
   ChevronDown,
   Clock,
@@ -27,6 +28,9 @@ import {
 } from 'lucide-react';
 import type {
   BoardAuthMap,
+  MediaFilter,
+  MinScoreFilter,
+  SavedSearch,
   SortOrder,
   SourceFilter,
   SourceStatus,
@@ -64,6 +68,16 @@ interface SearchToolbarProps {
   onCloseStickyOverlay?: () => void;
   onOpenAccountsSettings: () => void;
   onRetryFailedSources?: () => void;
+  savedSearches?: SavedSearch[];
+  recentSearches?: string[];
+  onToggleSaveSearch?: (query: string) => void;
+  onRemoveSavedSearch?: (id: string) => void;
+  onRemoveRecentSearch?: (query: string) => void;
+  onClearRecentSearches?: () => void;
+  mediaFilter?: MediaFilter;
+  onChangeMediaFilter?: (filter: MediaFilter) => void;
+  minScore?: MinScoreFilter;
+  onChangeMinScore?: (score: MinScoreFilter) => void;
 }
 
 const SOURCE_NAME: Record<SourceFilter, string> = {
@@ -130,6 +144,16 @@ export function SearchToolbar({
   onCloseStickyOverlay,
   onOpenAccountsSettings,
   onRetryFailedSources,
+  savedSearches = [],
+  recentSearches = [],
+  onToggleSaveSearch,
+  onRemoveSavedSearch,
+  onRemoveRecentSearch,
+  onClearRecentSearches,
+  mediaFilter = 'all',
+  onChangeMediaFilter,
+  minScore = 0,
+  onChangeMinScore,
 }: SearchToolbarProps) {
   const tokens = parseTagQuery(activeQuery);
   const failedSources = sourceStatuses.filter((s) => !s.ok);
@@ -156,6 +180,18 @@ export function SearchToolbar({
     isFocused &&
     lookupTerm.length >= 1 &&
     (isLoadingTags || suggestions.length > 0);
+  const showHistoryDropdown =
+    isFocused &&
+    lookupTerm.length === 0 &&
+    (savedSearches.length > 0 || recentSearches.length > 0);
+  const isCurrentSaved = Boolean(
+    activeQuery.trim() &&
+      savedSearches.some(
+        (s) =>
+          s.query.toLowerCase() === activeQuery.trim().toLowerCase() &&
+          s.source === activeSource
+      )
+  );
 
   // Focus input when opened from the scrolled sticky header trigger
   useEffect(() => {
@@ -376,7 +412,7 @@ export function SearchToolbar({
                       ? 'ring-2 ring-md-primary'
                       : 'ring-1 ring-transparent'
                   } ${
-                    showDropdown
+                    showDropdown || showHistoryDropdown
                       ? 'rounded-t-[24px] rounded-b-none'
                       : 'rounded-[24px]'
                   }`}
@@ -457,6 +493,28 @@ export function SearchToolbar({
                     className="h-8 min-w-[100px] flex-1 bg-transparent text-base text-md-on-surface placeholder:text-md-outline focus:outline-none sm:min-w-[140px] sm:text-sm"
                   />
 
+                  {activeQuery.trim() && onToggleSaveSearch && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleSaveSearch(activeQuery.trim());
+                      }}
+                      aria-label={isCurrentSaved ? 'Remove saved search' : 'Save search'}
+                      title={isCurrentSaved ? 'Saved search' : 'Save search'}
+                      className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-md-primary ${
+                        isCurrentSaved
+                          ? 'text-md-primary hover:bg-md-surface-highest'
+                          : 'text-md-on-surface-variant hover:bg-md-surface-highest hover:text-md-on-surface'
+                      }`}
+                    >
+                      <Bookmark
+                        className={`h-3.5 w-3.5 ${isCurrentSaved ? 'fill-current' : ''}`}
+                        aria-hidden="true"
+                      />
+                    </button>
+                  )}
+
                   {hasAnySearch && (
                     <button
                       type="button"
@@ -474,6 +532,104 @@ export function SearchToolbar({
                     </button>
                   )}
                 </div>
+
+                {/* Saved & Recent Searches Dropdown */}
+                {showHistoryDropdown && (
+                  <div className="absolute top-full right-0 left-0 z-40 max-h-72 overflow-y-auto rounded-b-[24px] border-t border-md-outline-variant/60 bg-md-surface-high p-2 shadow-[0_16px_40px_rgba(0,0,0,0.65)]">
+                    {savedSearches.length > 0 && (
+                      <div className="mb-1.5">
+                        <div className="px-2.5 py-1 text-[10px] font-semibold tracking-wider text-md-on-surface-variant uppercase">
+                          Saved Searches
+                        </div>
+                        {savedSearches.map((item) => (
+                          <div
+                            key={item.id}
+                            className="flex items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 hover:bg-md-surface-highest"
+                          >
+                            <button
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                onSubmitSearch(item.query);
+                                setIsFocused(false);
+                              }}
+                              className="flex min-w-0 flex-1 items-center gap-2 text-left text-xs text-md-on-surface"
+                            >
+                              <Bookmark className="h-3.5 w-3.5 shrink-0 fill-current text-md-primary" aria-hidden="true" />
+                              <span className="truncate font-mono">{item.query}</span>
+                            </button>
+                            {onRemoveSavedSearch && (
+                              <button
+                                type="button"
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  onRemoveSavedSearch(item.id);
+                                }}
+                                aria-label={`Remove saved search ${item.query}`}
+                                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-md-on-surface-variant hover:bg-black/20 hover:text-md-on-surface"
+                              >
+                                <X className="h-3 w-3" aria-hidden="true" />
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {recentSearches.length > 0 && (
+                      <div>
+                        <div className="flex items-center justify-between px-2.5 py-1">
+                          <span className="text-[10px] font-semibold tracking-wider text-md-on-surface-variant uppercase">
+                            Recent
+                          </span>
+                          {onClearRecentSearches && (
+                            <button
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                onClearRecentSearches();
+                              }}
+                              className="text-[10px] font-medium text-md-primary hover:underline"
+                            >
+                              Clear
+                            </button>
+                          )}
+                        </div>
+                        {recentSearches.map((q) => (
+                          <div
+                            key={q}
+                            className="flex items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 hover:bg-md-surface-highest"
+                          >
+                            <button
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                onSubmitSearch(q);
+                                setIsFocused(false);
+                              }}
+                              className="flex min-w-0 flex-1 items-center gap-2 text-left text-xs text-md-on-surface"
+                            >
+                              <History className="h-3.5 w-3.5 shrink-0 text-md-outline" aria-hidden="true" />
+                              <span className="truncate font-mono">{q}</span>
+                            </button>
+                            {onRemoveRecentSearch && (
+                              <button
+                                type="button"
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  onRemoveRecentSearch(q);
+                                }}
+                                aria-label={`Remove recent search ${q}`}
+                                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-md-on-surface-variant hover:bg-black/20 hover:text-md-on-surface"
+                              >
+                                <X className="h-3 w-3" aria-hidden="true" />
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Site-Scoped Live Autocomplete Dropdown */}
                 {showDropdown && (
@@ -657,6 +813,43 @@ export function SearchToolbar({
                       );
                     })}
                   </div>
+                )}
+              </div>
+            )}
+
+            {/* Quick Media & Score Filters */}
+            {onChangeMediaFilter && (
+              <div className="flex items-center gap-1 overflow-x-auto py-0.5">
+                {(['all', 'image', 'video', 'gif'] as MediaFilter[]).map((mf) => (
+                  <button
+                    key={mf}
+                    type="button"
+                    onClick={() => onChangeMediaFilter(mf)}
+                    className={`h-8 shrink-0 rounded-full px-2.5 text-[11px] font-medium capitalize transition-colors ${
+                      mediaFilter === mf
+                        ? 'bg-md-primary-container text-md-on-primary-container'
+                        : 'bg-md-surface-low text-md-on-surface-variant hover:bg-md-surface-high'
+                    }`}
+                  >
+                    {mf === 'all' ? 'All Media' : mf === 'gif' ? 'GIFs' : `${mf}s`}
+                  </button>
+                ))}
+                {onChangeMinScore && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const order: MinScoreFilter[] = [0, 25, 50, 100];
+                      const next = order[(order.indexOf(minScore) + 1) % order.length];
+                      onChangeMinScore(next);
+                    }}
+                    className={`h-8 shrink-0 rounded-full px-2.5 font-mono text-[11px] font-medium transition-colors ${
+                      minScore > 0
+                        ? 'bg-md-primary-container text-md-on-primary-container'
+                        : 'bg-md-surface-low text-md-on-surface-variant hover:bg-md-surface-high'
+                    }`}
+                  >
+                    {minScore > 0 ? `Score ${minScore}+` : 'Score: Any'}
+                  </button>
                 )}
               </div>
             )}

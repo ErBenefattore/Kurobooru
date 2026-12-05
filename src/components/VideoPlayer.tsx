@@ -831,6 +831,10 @@ export function VideoPlayer({
   const lastDoubleClickSeekAtRef = useRef<number>(0);
   const rotateHoveredRef = useRef(false);
 
+  const [isFastForwarding, setIsFastForwarding] = useState(false);
+  const holdSpeedTimerRef = useRef<number | null>(null);
+  const holdStartRef = useRef<{ x: number; y: number } | null>(null);
+  const suppressClickUntilRef = useRef<number>(0);
   const [selectedQuality, setSelectedQuality] = useState<string>(defaultQuality);
   const [contentBounds, setContentBounds] = useState<ContentBounds | null>(
     () => detectedVideoBoundsCache.get(src) ?? null
@@ -1315,6 +1319,21 @@ export function VideoPlayer({
     }
   }, [src]);
 
+  const clearHoldSpeed = () => {
+    if (holdSpeedTimerRef.current !== null) {
+      window.clearTimeout(holdSpeedTimerRef.current);
+      holdSpeedTimerRef.current = null;
+    }
+    holdStartRef.current = null;
+    if (isFastForwarding) {
+      setIsFastForwarding(false);
+      if (videoRef.current) {
+        videoRef.current.playbackRate = 1.0;
+      }
+      suppressClickUntilRef.current = Date.now() + 280;
+    }
+  };
+
   return (
     <div
       ref={containerRef}
@@ -1385,10 +1404,50 @@ export function VideoPlayer({
           )}
 
           <div
-            onClick={handleVideoSurfaceClick}
+            onClick={(e) => {
+              if (Date.now() < suppressClickUntilRef.current) {
+                e.stopPropagation();
+                return;
+              }
+              handleVideoSurfaceClick(e);
+            }}
             onDoubleClick={handleVideoSurfaceDoubleClick}
+            onPointerDown={(e) => {
+              if (e.button !== 0 && e.pointerType === 'mouse') return;
+              holdStartRef.current = { x: e.clientX, y: e.clientY };
+              if (holdSpeedTimerRef.current !== null) {
+                window.clearTimeout(holdSpeedTimerRef.current);
+              }
+              holdSpeedTimerRef.current = window.setTimeout(() => {
+                holdSpeedTimerRef.current = null;
+                const v = videoRef.current;
+                if (!v) return;
+                v.playbackRate = 2.0;
+                setIsFastForwarding(true);
+                triggerHaptic('tap');
+              }, 260);
+            }}
+            onPointerMove={(e) => {
+              const start = holdStartRef.current;
+              if (!start || isFastForwarding) return;
+              if (Math.hypot(e.clientX - start.x, e.clientY - start.y) > 14) {
+                if (holdSpeedTimerRef.current !== null) {
+                  window.clearTimeout(holdSpeedTimerRef.current);
+                  holdSpeedTimerRef.current = null;
+                }
+                holdStartRef.current = null;
+              }
+            }}
+            onPointerUp={clearHoldSpeed}
+            onPointerCancel={clearHoldSpeed}
+            onPointerLeave={clearHoldSpeed}
             className="relative z-10 flex h-full w-full cursor-pointer items-center justify-center overflow-hidden select-none"
           >
+            {isFastForwarding && (
+              <div className="pointer-events-none absolute top-4 left-1/2 z-30 -translate-x-1/2 rounded-full border border-white/15 bg-black/75 px-3 py-1 font-mono text-xs font-semibold text-md-primary shadow-lg backdrop-blur-md">
+                2× ▶▶
+              </div>
+            )}
             <video
               ref={videoRef}
               src={effectiveSrc}

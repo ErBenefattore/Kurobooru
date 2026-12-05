@@ -6,15 +6,29 @@ import {
   useRef,
   useState,
 } from 'react';
-import { AlertCircle, ArrowUp, Heart, KeyRound, Loader2 } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowUp,
+  FolderPlus,
+  Heart,
+  KeyRound,
+  Loader2,
+  Trash2,
+  X,
+} from 'lucide-react';
 import type {
   AppSettings,
   AuthStatusResponse,
   BoardAuthMap,
   BoardPost,
   BoardSource,
+  FavouriteCollection,
+  MediaFilter,
+  MinScoreFilter,
+  MobileGridColumns,
   PostsResponse,
   PostTagsResponse,
+  SavedSearch,
   SiteBlacklistMap,
   SortOrder,
   SourceFilter,
@@ -54,10 +68,31 @@ import {
 import {
   filterFavourites,
   loadFavourites,
+  removeCollectionFromFavourites,
   saveFavourites,
+  toggleFavouriteCollection,
   toggleFavouritePost,
   type FavouritePost,
 } from './utils/favourites';
+import {
+  buildBackupPayload,
+  checkLatestGithubRelease,
+  createCollection,
+  deleteCollection,
+  loadCollections,
+  loadRecentSearches,
+  loadSavedSearches,
+  parseBackupPayload,
+  recordRecentSearch,
+  removeRecentSearch,
+  saveCollections,
+  saveRecentSearches,
+  saveSavedSearches,
+  toggleSavedSearch,
+  triggerJsonDownload,
+  type GithubReleaseUpdate,
+} from './utils/userData';
+import { AppLockScreen } from './components/AppLockScreen';
 import { Header } from './components/Header';
 import { SearchToolbar } from './components/SearchToolbar';
 import { GalleryView } from './components/GalleryView';
@@ -105,6 +140,11 @@ const DEFAULT_SETTINGS: AppSettings = {
   syncAndroidColor: true,
   themeSeed: LUSH_GREEN_SEED,
   siteAuth: {},
+  mobileColumns: 1,
+  privacyMode: false,
+  appLockEnabled: false,
+  appLockPin: '',
+  autoCheckUpdates: true,
 };
 
 const EMPTY_SERVER_CONFIGURED: Record<BoardSource, boolean> = {
@@ -225,6 +265,15 @@ function loadInitialSettings(): AppSettings {
           ? parsed.themeSeed.toUpperCase()
           : LUSH_GREEN_SEED,
       siteAuth,
+      mobileColumns:
+        parsed.mobileColumns === 1 || parsed.mobileColumns === 2 || parsed.mobileColumns === 3
+          ? (parsed.mobileColumns as MobileGridColumns)
+          : 1,
+      privacyMode: Boolean(parsed.privacyMode),
+      appLockEnabled: Boolean(parsed.appLockEnabled),
+      appLockPin: typeof parsed.appLockPin === 'string' ? parsed.appLockPin : '',
+      autoCheckUpdates:
+        typeof parsed.autoCheckUpdates === 'boolean' ? parsed.autoCheckUpdates : true,
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -311,6 +360,24 @@ export default function App() {
 
   const [favourites, setFavourites] = useState<FavouritePost[]>(loadFavourites);
   const [showFavouritesView, setShowFavouritesView] = useState(false);
+  const [collections, setCollections] = useState<FavouriteCollection[]>(loadCollections);
+  const [activeCollectionId, setActiveCollectionId] = useState<string | null>(null);
+  const [newCollectionName, setNewCollectionName] = useState('');
+  const [savedSearches, setSavedSearches] = useState<SavedSearch[]>(loadSavedSearches);
+  const [recentSearches, setRecentSearches] = useState<string[]>(loadRecentSearches);
+  const [mediaFilter, setMediaFilter] = useState<MediaFilter>('all');
+  const [minScore, setMinScore] = useState<MinScoreFilter>(0);
+  const [lightboxTagsOpen, setLightboxTagsOpen] = useState(false);
+  const [isLocked, setIsLocked] = useState(
+    () => settings.appLockEnabled && settings.appLockPin.length >= 4
+  );
+  const [updateInfo, setUpdateInfo] = useState<GithubReleaseUpdate | null>(null);
+  const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const hiddenAtRef = useRef<number | null>(null);
+  const page1CacheRef = useRef<
+    Map<string, { posts: BoardPost[]; hasMore: boolean; sourceStatuses: SourceStatus[]; expiresAt: number }>
+  >(new Map());
 
   const [posts, setPosts] = useState<BoardPost[]>([]);
   const [page, setPage] = useState(1);
@@ -446,6 +513,58 @@ export default function App() {
     saveFavourites(favourites);
   }, [favourites]);
 
+  useEffect(() => {
+    saveCollections(collections);
+  }, [collections]);
+
+  useEffect(() => {
+    saveSavedSearches(savedSearches);
+  }, [savedSearches]);
+
+  useEffect(() => {
+    saveRecentSearches(recentSearches);
+  }, [recentSearches]);
+
+  useEffect(() => {
+    window.KurobooruNative?.setPrivacyMode?.(settings.privacyMode);
+  }, [settings.privacyMode]);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        hiddenAtRef.current = Date.now();
+      } else if (
+        document.visibilityState === 'visible' &&
+        settings.appLockEnabled &&
+        settings.appLockPin.length >= 4 &&
+        hiddenAtRef.current !== null &&
+        Date.now() - hiddenAtRef.current > 15_000
+      ) {
+        setIsLocked(true);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [settings.appLockEnabled, settings.appLockPin]);
+
+  const handleCheckUpdates = useCallback(async () => {
+    setIsCheckingUpdates(true);
+    const found = await checkLatestGithubRelease();
+    setUpdateInfo(found);
+    setUpdateBannerDismissed(false);
+    setIsCheckingUpdates(false);
+  }, []);
+
+  useEffect(() => {
+    if (!settings.autoCheckUpdates) return;
+    const timer = window.setTimeout(() => {
+      void checkLatestGithubRelease().then((found) => {
+        if (found) setUpdateInfo(found);
+      });
+    }, 4000);
+    return () => window.clearTimeout(timer);
+  }, [settings.autoCheckUpdates]);
+
   const favouriteIds = useMemo(
     () => new Set(favourites.map((f) => f.uid)),
     [favourites]
@@ -514,6 +633,22 @@ export default function App() {
       const controller = new AbortController();
       abortRef.current = controller;
 
+      const cacheKey = `${source}|${query}|${sort}|${ratings}`;
+      if (!append) {
+        const cached = page1CacheRef.current.get(cacheKey);
+        if (cached && cached.expiresAt > Date.now()) {
+          setSourceStatuses(cached.sourceStatuses);
+          setHasMore(cached.hasMore);
+          setPage(1);
+          setPosts(cached.posts);
+          setExpandedTagPosts(new Set());
+          setIsLoading(false);
+          setIsLoadingMore(false);
+          setError(null);
+          return;
+        }
+      }
+
       if (append) {
         setIsLoadingMore(true);
       } else {
@@ -546,7 +681,23 @@ export default function App() {
         setHasMore(Boolean(data.hasMore));
         setPage(pageNum);
 
-        if (append) {
+        const cacheKey = `${source}|${query}|${sort}|${ratings}`;
+      if (!append) {
+        const cached = page1CacheRef.current.get(cacheKey);
+        if (cached && cached.expiresAt > Date.now()) {
+          setSourceStatuses(cached.sourceStatuses);
+          setHasMore(cached.hasMore);
+          setPage(1);
+          setPosts(cached.posts);
+          setExpandedTagPosts(new Set());
+          setIsLoading(false);
+          setIsLoadingMore(false);
+          setError(null);
+          return;
+        }
+      }
+
+      if (append) {
           setPosts((prev) => {
             const existing = new Set(prev.map((p) => p.uid));
             const fresh = data.posts.filter((p) => !existing.has(p.uid));
@@ -555,6 +706,18 @@ export default function App() {
         } else {
           setPosts(data.posts);
           setExpandedTagPosts(new Set());
+          if (pageNum === 1 && data.posts.length > 0) {
+            if (page1CacheRef.current.size >= 24) {
+              const firstKey = page1CacheRef.current.keys().next().value;
+              if (firstKey) page1CacheRef.current.delete(firstKey);
+            }
+            page1CacheRef.current.set(cacheKey, {
+              posts: data.posts,
+              hasMore: Boolean(data.hasMore),
+              sourceStatuses: data.sourceStatuses || [],
+              expiresAt: Date.now() + 120_000,
+            });
+          }
 
           // Silently retry transiently failed boards once (e.g. Gelbooru/TBIB hiccup) without wiping loaded posts
           if (source === 'all') {
@@ -666,22 +829,54 @@ export default function App() {
       settings.blacklistEnabled
     );
     const aiFiltered = filterAiPosts(siteFiltered, settings.blockAiPosts);
-    return filterPostsByRatings(aiFiltered, settings.ratingFilter);
+    const ratingFiltered = filterPostsByRatings(aiFiltered, settings.ratingFilter);
+    return ratingFiltered.filter((p) => {
+      if (mediaFilter === 'video' && p.mediaType !== 'video') return false;
+      if (mediaFilter === 'gif' && !p.isAnimatedGif) return false;
+      if (mediaFilter === 'image' && (p.mediaType !== 'image' || p.isAnimatedGif)) {
+        return false;
+      }
+      if (minScore > 0 && (p.score === null || p.score < minScore)) {
+        return false;
+      }
+      return true;
+    });
   }, [
     posts,
     settings.siteBlacklists,
     settings.blacklistEnabled,
     settings.blockAiPosts,
     settings.ratingFilter,
+    mediaFilter,
+    minScore,
   ]);
 
-  const displayedPosts = useMemo(
-    () =>
-      showFavouritesView
-        ? filterFavourites(favourites, activeSource, activeQuery)
-        : visiblePosts,
-    [showFavouritesView, favourites, activeSource, activeQuery, visiblePosts]
-  );
+  const displayedPosts = useMemo(() => {
+    const base = showFavouritesView
+      ? filterFavourites(favourites, activeSource, activeQuery, activeCollectionId)
+      : visiblePosts;
+    if (!showFavouritesView) return base;
+    return base.filter((p) => {
+      if (mediaFilter === 'video' && p.mediaType !== 'video') return false;
+      if (mediaFilter === 'gif' && !p.isAnimatedGif) return false;
+      if (mediaFilter === 'image' && (p.mediaType !== 'image' || p.isAnimatedGif)) {
+        return false;
+      }
+      if (minScore > 0 && (p.score === null || p.score < minScore)) {
+        return false;
+      }
+      return true;
+    });
+  }, [
+    showFavouritesView,
+    favourites,
+    activeSource,
+    activeQuery,
+    activeCollectionId,
+    visiblePosts,
+    mediaFilter,
+    minScore,
+  ]);
 
   const handleLoadMore = useCallback(() => {
     if (showFavouritesView || isLoading || isLoadingMore || !hasMore) return;
@@ -722,17 +917,25 @@ export default function App() {
   }, [handleLoadMore, settingsOpen, showFavouritesView]);
 
   useEffect(() => {
+    let rafId: number | null = null;
     const onScroll = () => {
-      const y = window.scrollY;
-      setShowScrollTop(y > 700);
-      const past = y > 150;
-      setIsScrolledPastSearch(past);
-      if (!past) {
-        setStickySearchOpen(false);
-      }
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        const y = window.scrollY;
+        setShowScrollTop(y > 700);
+        const past = y > 150;
+        setIsScrolledPastSearch(past);
+        if (!past) {
+          setStickySearchOpen(false);
+        }
+      });
     };
     window.addEventListener('scroll', onScroll, { passive: true });
-    return () => window.removeEventListener('scroll', onScroll);
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      window.removeEventListener('scroll', onScroll);
+    };
   }, []);
 
   // Automatically hydrate R34Video tag counts & categories as videos warm near the viewport
@@ -882,6 +1085,9 @@ export default function App() {
       showFavouritesView: snap.showFavouritesView,
     };
     setQueryHistory((prev) => [...prev.slice(-19), entry]);
+    if (next) {
+      setRecentSearches((prev) => recordRecentSearch(prev, next));
+    }
     setActiveQuery(next);
     window.scrollTo({ top: 0, behavior: 'auto' });
     try {
@@ -974,6 +1180,7 @@ export default function App() {
   // Keep fresh refs so Android back gesture handler never observes stale overlay state
   const backStateRef = useRef({
     lightboxIndex,
+    lightboxTagsOpen,
     tagMenu,
     stickySearchOpen,
     settingsOpen,
@@ -981,6 +1188,7 @@ export default function App() {
   });
   backStateRef.current = {
     lightboxIndex,
+    lightboxTagsOpen,
     tagMenu,
     stickySearchOpen,
     settingsOpen,
@@ -991,6 +1199,10 @@ export default function App() {
   useEffect(() => {
     window.__kurobooruHandleBack = () => {
       const st = backStateRef.current;
+      if (st.lightboxTagsOpen) {
+        setLightboxTagsOpen(false);
+        return true;
+      }
       if (st.lightboxIndex !== null) {
         setLightboxIndex(null);
         return true;
@@ -1178,6 +1390,7 @@ export default function App() {
   );
 
   const handleRefresh = () => {
+    page1CacheRef.current.clear();
     loadPosts(
       activeSource,
       effectiveQuery,
@@ -1196,6 +1409,71 @@ export default function App() {
     window.scrollTo({ top: 0 });
   };
 
+  const handleOpenLightbox = useCallback(
+    (idx: number) => {
+      const list = viewSnapshotRef.current.displayedPosts;
+      lightboxTrackRef.current = {
+        openedIndex: idx,
+        currentIndex: idx,
+        currentUid: list[idx]?.uid ?? null,
+      };
+      setLightboxTagsOpen(false);
+      setLightboxIndex(idx);
+    },
+    []
+  );
+
+  const handleQuickSearch = useCallback(
+    (query: string) => {
+      navigateQuery(query);
+    },
+    [navigateQuery]
+  );
+
+  const handleExportBackup = useCallback(() => {
+    const payload = buildBackupPayload({
+      settings,
+      favourites,
+      collections,
+      savedSearches,
+      recentSearches,
+    });
+    triggerJsonDownload(
+      `kurobooru-backup-${new Date().toISOString().slice(0, 10)}.json`,
+      payload
+    );
+  }, [settings, favourites, collections, savedSearches, recentSearches]);
+
+  const handleImportBackup = useCallback((rawJson: string): boolean => {
+    const parsed = parseBackupPayload(rawJson);
+    if (!parsed) return false;
+    if (parsed.settings) {
+      setSettings((prev) => ({ ...prev, ...parsed.settings }));
+    }
+    if (parsed.favourites) {
+      setFavourites(parsed.favourites);
+    }
+    if (parsed.collections) {
+      setCollections(parsed.collections);
+    }
+    if (parsed.savedSearches) {
+      setSavedSearches(parsed.savedSearches);
+    }
+    if (parsed.recentSearches) {
+      setRecentSearches(parsed.recentSearches);
+    }
+    return true;
+  }, []);
+
+  if (isLocked && settings.appLockEnabled && settings.appLockPin.length >= 4) {
+    return (
+      <AppLockScreen
+        expectedPin={settings.appLockPin}
+        onUnlock={() => setIsLocked(false)}
+      />
+    );
+  }
+
   if (settingsOpen) {
     return (
       <SettingsPage
@@ -1203,8 +1481,18 @@ export default function App() {
         initialTab={settingsInitialTab}
         detectedAndroidAccent={detectedAndroidAccent}
         serverConfigured={serverConfigured}
-        onChange={setSettings}
+        onChange={(next) => {
+          if (next.siteAuth !== settings.siteAuth) {
+            page1CacheRef.current.clear();
+          }
+          setSettings(next);
+        }}
         onBack={() => setSettingsOpen(false)}
+        onExportBackup={handleExportBackup}
+        onImportBackup={handleImportBackup}
+        updateInfo={updateInfo}
+        isCheckingUpdates={isCheckingUpdates}
+        onCheckUpdates={() => void handleCheckUpdates()}
       />
     );
   }
@@ -1289,7 +1577,119 @@ export default function App() {
           onCloseStickyOverlay={() => setStickySearchOpen(false)}
           onOpenAccountsSettings={() => openSettings('accounts')}
           onRetryFailedSources={() => void retryFailedSources()}
+          savedSearches={savedSearches}
+          recentSearches={recentSearches}
+          onToggleSaveSearch={(q) =>
+            setSavedSearches((prev) => toggleSavedSearch(prev, q, activeSource))
+          }
+          onRemoveSavedSearch={(id) =>
+            setSavedSearches((prev) => prev.filter((s) => s.id !== id))
+          }
+          onRemoveRecentSearch={(q) =>
+            setRecentSearches((prev) => removeRecentSearch(prev, q))
+          }
+          onClearRecentSearches={() => setRecentSearches([])}
+          mediaFilter={mediaFilter}
+          onChangeMediaFilter={setMediaFilter}
+          minScore={minScore}
+          onChangeMinScore={setMinScore}
         />
+
+        {updateInfo && !updateBannerDismissed && (
+          <div className="mx-auto mt-3 flex max-w-[1440px] items-center justify-between gap-3 px-3 sm:px-6">
+            <div className="flex w-full items-center justify-between gap-3 rounded-2xl border border-md-primary/40 bg-md-primary-container/25 px-4 py-2.5 text-xs">
+              <span className="text-md-on-surface">
+                Update available: <strong className="text-md-primary">{updateInfo.version}</strong>
+              </span>
+              <div className="flex items-center gap-2">
+                <a
+                  href={updateInfo.apkUrl || updateInfo.htmlUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="rounded-full bg-md-primary px-3 py-1 font-semibold text-md-on-primary hover:bg-md-primary-hover"
+                >
+                  Download
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setUpdateBannerDismissed(true)}
+                  aria-label="Dismiss update banner"
+                  className="flex h-6 w-6 items-center justify-center rounded-full text-md-on-surface-variant hover:bg-black/20"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {showFavouritesView && (
+          <div className="mx-auto mt-3 flex max-w-[1440px] flex-wrap items-center gap-2 px-3 sm:px-6">
+            <button
+              type="button"
+              onClick={() => setActiveCollectionId(null)}
+              className={`h-8 rounded-full px-3 text-xs font-medium transition-colors ${
+                activeCollectionId === null
+                  ? 'bg-md-primary-container text-md-on-primary-container'
+                  : 'bg-md-surface-low text-md-on-surface-variant hover:bg-md-surface-high'
+              }`}
+            >
+              All ({favourites.length})
+            </button>
+            {collections.map((col) => (
+              <div key={col.id} className="inline-flex items-center">
+                <button
+                  type="button"
+                  onClick={() => setActiveCollectionId(col.id)}
+                  className={`h-8 rounded-l-full pl-3 pr-2 text-xs font-medium transition-colors ${
+                    activeCollectionId === col.id
+                      ? 'bg-md-primary-container text-md-on-primary-container'
+                      : 'bg-md-surface-low text-md-on-surface-variant hover:bg-md-surface-high'
+                  }`}
+                >
+                  {col.name}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCollections((prev) => deleteCollection(prev, col.id));
+                    setFavourites((prev) => removeCollectionFromFavourites(prev, col.id));
+                    if (activeCollectionId === col.id) setActiveCollectionId(null);
+                  }}
+                  aria-label={`Delete collection ${col.name}`}
+                  className="flex h-8 w-7 items-center justify-center rounded-r-full bg-md-surface-low text-md-on-surface-variant hover:bg-md-error-container hover:text-md-on-error-container"
+                >
+                  <Trash2 className="h-3 w-3" aria-hidden="true" />
+                </button>
+              </div>
+            ))}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!newCollectionName.trim()) return;
+                setCollections((prev) => createCollection(prev, newCollectionName));
+                setNewCollectionName('');
+              }}
+              className="inline-flex items-center gap-1"
+            >
+              <input
+                type="text"
+                value={newCollectionName}
+                onChange={(e) => setNewCollectionName(e.target.value)}
+                placeholder="New collection…"
+                maxLength={32}
+                className="h-8 w-32 rounded-full border border-md-outline-variant bg-md-surface-low px-3 text-xs text-md-on-surface placeholder:text-md-outline focus:border-md-primary focus:outline-none"
+              />
+              <button
+                type="submit"
+                aria-label="Create collection"
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-md-surface-high text-md-primary hover:bg-md-surface-highest"
+              >
+                <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </form>
+          </div>
+        )}
 
         <main className="min-h-[65vh] pb-20">
           {!showFavouritesView && isLoading && displayedPosts.length === 0 && (
@@ -1425,19 +1825,14 @@ export default function App() {
                   onToggleFavourite={handleToggleFavourite}
                   onTogglePostTags={handleTogglePostTags}
                   onTagClick={handleTagClick}
-                  onOpenLightbox={(idx) => {
-                    lightboxTrackRef.current = {
-                      openedIndex: idx,
-                      currentIndex: idx,
-                      currentUid: displayedPosts[idx]?.uid ?? null,
-                    };
-                    setLightboxIndex(idx);
-                  }}
+                  onOpenLightbox={handleOpenLightbox}
                   pausedByOverlay={isOverlayOpen}
                   fullSizeImages={settings.fullSizeImages}
                   autoplayGifs={settings.autoplayGifs}
                   videoQuality={settings.videoQuality}
                   highlightedTags={highlightedTags}
+                  mobileColumns={settings.mobileColumns}
+                  onQuickSearch={handleQuickSearch}
                 />
               ) : (
                 <FeedView
@@ -1448,19 +1843,13 @@ export default function App() {
                   onToggleFavourite={handleToggleFavourite}
                   onTogglePostTags={handleTogglePostTags}
                   onTagClick={handleTagClick}
-                  onOpenLightbox={(idx) => {
-                    lightboxTrackRef.current = {
-                      openedIndex: idx,
-                      currentIndex: idx,
-                      currentUid: displayedPosts[idx]?.uid ?? null,
-                    };
-                    setLightboxIndex(idx);
-                  }}
+                  onOpenLightbox={handleOpenLightbox}
                   pausedByOverlay={isOverlayOpen}
                   fullSizeImages={settings.fullSizeImages}
                   autoplayGifs={settings.autoplayGifs}
                   videoQuality={settings.videoQuality}
                   highlightedTags={highlightedTags}
+                  onQuickSearch={handleQuickSearch}
                 />
               )}
 
@@ -1517,8 +1906,12 @@ export default function App() {
         activeIndex={lightboxIndex}
         favouriteIds={favouriteIds}
         defaultVideoQuality={settings.videoQuality}
+        hasMore={hasMore && !showFavouritesView}
+        isLoadingMore={isLoadingMore}
+        onLoadMore={handleLoadMore}
         onToggleFavourite={handleToggleFavourite}
         onClose={() => {
+          setLightboxTagsOpen(false);
           setLightboxIndex(null);
           setTagMenu(null);
         }}
@@ -1529,6 +1922,22 @@ export default function App() {
           setLightboxIndex(nextIdx);
           setTagMenu(null);
         }}
+        onTagClick={handleTagClick}
+        onHydratePostTags={hydratePostTags}
+        onSearchQuery={handleQuickSearch}
+        collections={collections}
+        postCollectionIds={
+          lightboxIndex !== null && displayedPosts[lightboxIndex]
+            ? favourites.find((f) => f.uid === displayedPosts[lightboxIndex].uid)
+                ?.collectionIds || []
+            : []
+        }
+        onTogglePostCollection={(uid, colId) =>
+          setFavourites((prev) => toggleFavouriteCollection(prev, uid, colId))
+        }
+        tagsDrawerOpen={lightboxTagsOpen}
+        onTagsDrawerOpenChange={setLightboxTagsOpen}
+        highlightedTags={highlightedTags}
       />
 
       <TagActionMenu

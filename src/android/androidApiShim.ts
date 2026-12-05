@@ -22,9 +22,16 @@ declare global {
     __KUROBOORU_ANDROID_ACCENT__?: string;
     __kurobooruHandleBack?: () => boolean;
     __kurobooruOnSiteVerified?: (siteId: string, cookie: string) => void;
+    __kurobooruOnDeviceUnlocked?: (ok: boolean) => void;
     KurobooruNative?: {
       openSiteVerification?: (url: string, siteId: string) => void;
       vibrate?: (durationMs: number, amplitude: number) => void;
+      setPrivacyMode?: (enabled: boolean) => void;
+      saveMedia?: (rawUrl: string, filename: string, mimeType: string) => void;
+      shareLink?: (title: string, url: string) => void;
+      getCacheSizeBytes?: () => number;
+      clearAppCache?: () => boolean;
+      authenticateDevice?: () => boolean;
     };
   }
 }

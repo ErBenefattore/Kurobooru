@@ -538,6 +538,19 @@ function parseDanbooruFamilyPostsJson(
         ? previewProxyUrl
         : buildProxyImageUrl(full, source, 'full', preview);
 
+    const rawPoolStr = typeof (item as { pool_string?: unknown }).pool_string === 'string'
+      ? String((item as { pool_string?: unknown }).pool_string)
+      : '';
+    const poolIds = rawPoolStr
+      ? Array.from(rawPoolStr.matchAll(/pool:(\d+)/g), (m) => m[1])
+      : undefined;
+    const rawParentId = (item as { parent_id?: unknown }).parent_id;
+    const parentId =
+      typeof rawParentId === 'number' && rawParentId > 0
+        ? String(rawParentId)
+        : null;
+    const hasChildren = Boolean((item as { has_children?: unknown }).has_children);
+
     posts.push({
       uid: `${source}:${id}`,
       id,
@@ -562,6 +575,9 @@ function parseDanbooruFamilyPostsJson(
         ? DANBOORU_RATING_MAP[String(item.rating).toLowerCase()] ||
           String(item.rating)
         : null,
+      parentId,
+      hasChildren,
+      poolIds: poolIds && poolIds.length > 0 ? poolIds : undefined,
     });
   }
 
@@ -809,6 +825,15 @@ export function parseGelbooruJson(data: unknown): BoardPost[] {
         ? gelPreviewProxy
         : buildProxyImageUrl(full, 'gelbooru', 'full', preview);
 
+    const rawGelParent = (item as { parent_id?: unknown }).parent_id;
+    const gelParentNum = Number(rawGelParent);
+    const parentId =
+      Number.isFinite(gelParentNum) && gelParentNum > 0
+        ? String(gelParentNum)
+        : null;
+    const rawGelChildren = (item as { has_children?: unknown }).has_children;
+    const hasChildren = rawGelChildren === true || rawGelChildren === 'true';
+
     posts.push({
       uid: `gelbooru:${id}`,
       id,
@@ -830,6 +855,8 @@ export function parseGelbooruJson(data: unknown): BoardPost[] {
       height: typeof item.height === 'number' ? item.height : null,
       score: typeof item.score === 'number' ? item.score : null,
       rating: item.rating ? String(item.rating) : null,
+      parentId,
+      hasChildren,
     });
   }
 
