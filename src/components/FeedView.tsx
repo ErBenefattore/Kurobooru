@@ -99,6 +99,7 @@ export function FeedView({
         return (
           <article
             key={post.uid}
+            data-post-uid={post.uid}
             className="overflow-hidden rounded-[20px] border border-md-outline-variant/45 bg-md-surface-low shadow-sm sm:rounded-[24px]"
           >
             {/* Card Header */}

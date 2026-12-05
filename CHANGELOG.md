@@ -4,6 +4,10 @@ All notable changes and downloadable Android APK builds of **Kurobooru** are doc
 
 ---
 
+## v1.2.11 (versionCode 16)
+- **Fullscreen Exit Scroll Sync:** Scrolling through posts in fullscreen and exiting now scrolls the feed/gallery directly to the post you exited from.
+- **Exact Position Restore on Nested Tag Back:** Stepping back through nested tag searches now restores the previous feed snapshot (loaded pages, expanded tags) and scrolls back to the exact spot where you added the tag.
+
 ## v1.2.10 (versionCode 15)
 - **Instant Fullscreen Black-Bar Zoom:** Detected baked-in black bars from the cached poster image before playback begins, cached detected bounds per video URL, and removed the CSS `transform` transition so videos open directly at full zoomed size with zero stretching animation.
 

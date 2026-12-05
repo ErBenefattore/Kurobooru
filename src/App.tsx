@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { AlertCircle, ArrowUp, Heart, KeyRound, Loader2 } from 'lucide-react';
 import type {
   AppSettings,
@@ -224,10 +231,55 @@ function loadInitialSettings(): AppSettings {
   }
 }
 
+interface QueryHistoryEntry {
+  query: string;
+  scrollY: number;
+  anchorPostUid: string | null;
+  anchorOffsetTop: number;
+  posts: BoardPost[];
+  page: number;
+  hasMore: boolean;
+  sourceStatuses: SourceStatus[];
+  expandedTagPosts: string[];
+  source: SourceFilter;
+  sortOrder: SortOrder;
+  ratingsParam: string;
+  showFavouritesView: boolean;
+}
+
+function findPostCardElement(uid: string): HTMLElement | null {
+  if (typeof document === 'undefined') return null;
+  const nodes = document.querySelectorAll<HTMLElement>('[data-post-uid]');
+  for (let i = 0; i < nodes.length; i++) {
+    if (nodes[i].dataset.postUid === uid) return nodes[i];
+  }
+  return null;
+}
+
+function captureViewportPostAnchor(): {
+  anchorPostUid: string | null;
+  anchorOffsetTop: number;
+} {
+  if (typeof document === 'undefined') {
+    return { anchorPostUid: null, anchorOffsetTop: 0 };
+  }
+  const nodes = document.querySelectorAll<HTMLElement>('[data-post-uid]');
+  for (let i = 0; i < nodes.length; i++) {
+    const rect = nodes[i].getBoundingClientRect();
+    if (rect.bottom > 80) {
+      return {
+        anchorPostUid: nodes[i].dataset.postUid ?? null,
+        anchorOffsetTop: rect.top,
+      };
+    }
+  }
+  return { anchorPostUid: null, anchorOffsetTop: 0 };
+}
+
 export default function App() {
   const [activeSource, setActiveSource] = useState<SourceFilter>('all');
   const [activeQuery, setActiveQuery] = useState('');
-  const [queryHistory, setQueryHistory] = useState<string[]>([]);
+  const [queryHistory, setQueryHistory] = useState<QueryHistoryEntry[]>([]);
   const [sortOrder, setSortOrder] = useState<SortOrder>('recent');
   const [settings, setSettings] = useState<AppSettings>(loadInitialSettings);
   const [detectedAndroidAccent, setDetectedAndroidAccent] = useState<
@@ -275,6 +327,23 @@ export default function App() {
   activeQueryRef.current = activeQuery;
   queryHistoryRef.current = queryHistory;
 
+  const skipNextLoadRef = useRef<{
+    query: string;
+    source: SourceFilter;
+    sortOrder: SortOrder;
+    ratingsParam: string;
+  } | null>(null);
+  const pendingScrollRestoreRef = useRef<{
+    scrollY: number;
+    anchorPostUid: string | null;
+    anchorOffsetTop: number;
+  } | null>(null);
+  const lightboxTrackRef = useRef<{
+    openedIndex: number | null;
+    currentIndex: number | null;
+    currentUid: string | null;
+  }>({ openedIndex: null, currentIndex: null, currentUid: null });
+
   useEffect(() => {
     setHapticsConfig(settings.hapticEnabled, settings.hapticStrength);
   }, [settings.hapticEnabled, settings.hapticStrength]);
@@ -302,12 +371,13 @@ export default function App() {
           ? event.state.kurobooruQuery
           : '';
       if (stateQuery === activeQueryRef.current) return;
-      setQueryHistory((prev) => {
-        if (prev.length > 0 && prev[prev.length - 1] === stateQuery) {
-          return prev.slice(0, -1);
-        }
-        return prev;
-      });
+      const history = queryHistoryRef.current;
+      if (history.length > 0 && history[history.length - 1].query === stateQuery) {
+        const entry = history[history.length - 1];
+        setQueryHistory((prev) => prev.slice(0, -1));
+        restoreHistoryEntry(entry);
+        return;
+      }
       setActiveQuery(stateQuery);
       setTagMenu(null);
       setLightboxIndex(null);
@@ -545,6 +615,17 @@ export default function App() {
   );
 
   useEffect(() => {
+    const skip = skipNextLoadRef.current;
+    if (
+      skip &&
+      skip.query === activeQuery &&
+      skip.source === activeSource &&
+      skip.sortOrder === sortOrder &&
+      skip.ratingsParam === ratingsParam
+    ) {
+      skipNextLoadRef.current = null;
+      return;
+    }
     loadPosts(
       activeSource,
       effectiveQuery,
@@ -554,6 +635,7 @@ export default function App() {
       false
     );
   }, [
+    activeQuery,
     activeSource,
     effectiveQuery,
     sortOrder,
@@ -686,11 +768,105 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [settingsOpen, lightboxIndex]);
 
+  const viewSnapshotRef = useRef({
+    posts,
+    page,
+    hasMore,
+    sourceStatuses,
+    expandedTagPosts,
+    activeSource,
+    sortOrder,
+    ratingsParam,
+    showFavouritesView,
+    displayedPosts,
+  });
+  viewSnapshotRef.current = {
+    posts,
+    page,
+    hasMore,
+    sourceStatuses,
+    expandedTagPosts,
+    activeSource,
+    sortOrder,
+    ratingsParam,
+    showFavouritesView,
+    displayedPosts,
+  };
+
+  const restoreHistoryEntry = useCallback((entry: QueryHistoryEntry) => {
+    lightboxTrackRef.current = {
+      openedIndex: null,
+      currentIndex: null,
+      currentUid: null,
+    };
+    setTagMenu(null);
+    setLightboxIndex(null);
+    setStickySearchOpen(false);
+
+    const snap = viewSnapshotRef.current;
+    const canRestorePosts =
+      entry.source === snap.activeSource &&
+      entry.sortOrder === snap.sortOrder &&
+      entry.ratingsParam === snap.ratingsParam &&
+      entry.showFavouritesView === snap.showFavouritesView &&
+      (entry.showFavouritesView || entry.posts.length > 0);
+
+    if (canRestorePosts && !entry.showFavouritesView) {
+      abortRef.current?.abort();
+      requestIdRef.current += 1;
+      cancelPendingVideoWarms();
+      skipNextLoadRef.current = {
+        query: entry.query,
+        source: entry.source,
+        sortOrder: entry.sortOrder,
+        ratingsParam: entry.ratingsParam,
+      };
+      setPosts(entry.posts);
+      setPage(entry.page);
+      setHasMore(entry.hasMore);
+      setSourceStatuses(entry.sourceStatuses);
+      setExpandedTagPosts(new Set(entry.expandedTagPosts));
+      setIsLoading(false);
+      setIsLoadingMore(false);
+      setError(null);
+    }
+
+    pendingScrollRestoreRef.current = {
+      scrollY: entry.scrollY,
+      anchorPostUid: entry.anchorPostUid,
+      anchorOffsetTop: entry.anchorOffsetTop,
+    };
+    setActiveQuery(entry.query);
+  }, []);
+
   const navigateQuery = useCallback((nextRaw: string) => {
     const next = nextRaw.trim();
     const current = activeQueryRef.current.trim();
     if (next === current) return;
-    setQueryHistory((prev) => [...prev.slice(-39), current]);
+    lightboxTrackRef.current = {
+      openedIndex: null,
+      currentIndex: null,
+      currentUid: null,
+    };
+    pendingScrollRestoreRef.current = null;
+    const snap = viewSnapshotRef.current;
+    const { anchorPostUid, anchorOffsetTop } = captureViewportPostAnchor();
+    const entry: QueryHistoryEntry = {
+      query: current,
+      scrollY: window.scrollY,
+      anchorPostUid,
+      anchorOffsetTop,
+      posts: snap.posts,
+      page: snap.page,
+      hasMore: snap.hasMore,
+      sourceStatuses: snap.sourceStatuses,
+      expandedTagPosts: Array.from(snap.expandedTagPosts),
+      source: snap.activeSource,
+      sortOrder: snap.sortOrder,
+      ratingsParam: snap.ratingsParam,
+      showFavouritesView: snap.showFavouritesView,
+    };
+    setQueryHistory((prev) => [...prev.slice(-19), entry]);
     setActiveQuery(next);
     window.scrollTo({ top: 0, behavior: 'auto' });
     try {
@@ -705,18 +881,78 @@ export default function App() {
     if (history.length === 0) return false;
     const previous = history[history.length - 1];
     setQueryHistory((prev) => prev.slice(0, -1));
-    setActiveQuery(previous);
-    setTagMenu(null);
-    setLightboxIndex(null);
-    setStickySearchOpen(false);
-    window.scrollTo({ top: 0, behavior: 'auto' });
+    restoreHistoryEntry(previous);
     try {
-      window.history.replaceState({ kurobooruQuery: previous }, '');
+      window.history.replaceState({ kurobooruQuery: previous.query }, '');
     } catch {
       // Ignore history API restrictions
     }
     return true;
-  }, []);
+  }, [restoreHistoryEntry]);
+
+  // Restore exact scroll position after stepping back in nested tag search
+  useLayoutEffect(() => {
+    const target = pendingScrollRestoreRef.current;
+    if (!target || isLoading) return;
+    pendingScrollRestoreRef.current = null;
+    window.scrollTo({ top: target.scrollY, behavior: 'auto' });
+    if (target.anchorPostUid) {
+      const uid = target.anchorPostUid;
+      const expectedTop = target.anchorOffsetTop;
+      requestAnimationFrame(() => {
+        const el = findPostCardElement(uid);
+        if (!el) return;
+        const delta = el.getBoundingClientRect().top - expectedTop;
+        if (Math.abs(delta) > 2) {
+          window.scrollTo({
+            top: Math.max(0, window.scrollY + delta),
+            behavior: 'auto',
+          });
+        }
+      });
+    }
+  }, [activeQuery, posts, isLoading]);
+
+  // Sync feed/gallery scroll position when exiting fullscreen after navigating to a different post
+  useEffect(() => {
+    if (lightboxIndex !== null) {
+      const list = viewSnapshotRef.current.displayedPosts;
+      const track = lightboxTrackRef.current;
+      if (track.openedIndex === null) {
+        track.openedIndex = lightboxIndex;
+      }
+      track.currentIndex = lightboxIndex;
+      track.currentUid = list[lightboxIndex]?.uid ?? null;
+      return;
+    }
+
+    const tracked = lightboxTrackRef.current;
+    lightboxTrackRef.current = {
+      openedIndex: null,
+      currentIndex: null,
+      currentUid: null,
+    };
+
+    if (
+      tracked.currentUid &&
+      tracked.openedIndex !== null &&
+      tracked.currentIndex !== null &&
+      tracked.currentIndex !== tracked.openedIndex
+    ) {
+      const uid = tracked.currentUid;
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          const el = findPostCardElement(uid);
+          if (!el) return;
+          const rect = el.getBoundingClientRect();
+          window.scrollTo({
+            top: Math.max(0, window.scrollY + rect.top - 72),
+            behavior: 'auto',
+          });
+        });
+      });
+    }
+  }, [lightboxIndex]);
 
   // Keep fresh refs so Android back gesture handler never observes stale overlay state
   const backStateRef = useRef({
@@ -1010,7 +1246,7 @@ export default function App() {
           canStepBack={queryHistory.length > 0}
           previousQuery={
             queryHistory.length > 0
-              ? queryHistory[queryHistory.length - 1]
+              ? queryHistory[queryHistory.length - 1].query
               : null
           }
           onStepBack={handleStepBackQuery}
@@ -1172,7 +1408,14 @@ export default function App() {
                   onToggleFavourite={handleToggleFavourite}
                   onTogglePostTags={handleTogglePostTags}
                   onTagClick={handleTagClick}
-                  onOpenLightbox={(idx) => setLightboxIndex(idx)}
+                  onOpenLightbox={(idx) => {
+                    lightboxTrackRef.current = {
+                      openedIndex: idx,
+                      currentIndex: idx,
+                      currentUid: displayedPosts[idx]?.uid ?? null,
+                    };
+                    setLightboxIndex(idx);
+                  }}
                   pausedByOverlay={isOverlayOpen}
                   fullSizeImages={settings.fullSizeImages}
                   autoplayGifs={settings.autoplayGifs}
@@ -1188,7 +1431,14 @@ export default function App() {
                   onToggleFavourite={handleToggleFavourite}
                   onTogglePostTags={handleTogglePostTags}
                   onTagClick={handleTagClick}
-                  onOpenLightbox={(idx) => setLightboxIndex(idx)}
+                  onOpenLightbox={(idx) => {
+                    lightboxTrackRef.current = {
+                      openedIndex: idx,
+                      currentIndex: idx,
+                      currentUid: displayedPosts[idx]?.uid ?? null,
+                    };
+                    setLightboxIndex(idx);
+                  }}
                   pausedByOverlay={isOverlayOpen}
                   fullSizeImages={settings.fullSizeImages}
                   autoplayGifs={settings.autoplayGifs}
@@ -1256,6 +1506,9 @@ export default function App() {
           setTagMenu(null);
         }}
         onNavigate={(nextIdx) => {
+          lightboxTrackRef.current.currentIndex = nextIdx;
+          lightboxTrackRef.current.currentUid =
+            displayedPosts[nextIdx]?.uid ?? null;
           setLightboxIndex(nextIdx);
           setTagMenu(null);
         }}

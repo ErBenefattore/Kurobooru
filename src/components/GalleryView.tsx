@@ -131,6 +131,7 @@ export function GalleryView({
             return (
               <article
                 key={post.uid}
+                data-post-uid={post.uid}
                 className="group relative overflow-hidden rounded-[18px] border border-md-outline-variant/45 bg-md-surface-low shadow-sm transition-all duration-200 hover:border-md-primary/50 hover:shadow-lg hover:shadow-black/40 sm:rounded-[20px]"
               >
                 {post.mediaType === 'video' && post.videoUrl ? (
