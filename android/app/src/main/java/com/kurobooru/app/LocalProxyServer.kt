@@ -28,7 +28,13 @@ class LocalProxyServer(
     private val webViewUserAgent: String? = null,
 ) : NanoHTTPD("127.0.0.1", port) {
 
+    private val imageDiskCache = okhttp3.Cache(
+        java.io.File(context.cacheDir, "okhttp_cache"),
+        96L * 1024L * 1024L
+    )
+
     private val okHttp = OkHttpClient.Builder()
+        .cache(imageDiskCache)
         .dispatcher(Dispatcher().apply {
             maxRequests = 80
             maxRequestsPerHost = 20
@@ -81,9 +87,14 @@ class LocalProxyServer(
 
     fun clearCaches() {
         videoHeadCache.evictAll()
+        imageCache.evictAll()
         resolvedCache.clear()
         redirectCache.clear()
         videoQualitiesCache.clear()
+        try {
+            imageDiskCache.evictAll()
+        } catch (_: Exception) {
+        }
     }
 
     private data class CachedImage(
@@ -93,8 +104,8 @@ class LocalProxyServer(
         val expiresAt: Long,
     )
 
-    // 32 MB memory-bounded LRU cache for proxied images
-    private val imageCache = object : LruCache<String, CachedImage>(32 * 1024 * 1024) {
+    // 48 MB memory-bounded LRU cache for proxied images
+    private val imageCache = object : LruCache<String, CachedImage>(48 * 1024 * 1024) {
         override fun sizeOf(key: String, value: CachedImage): Int = value.bytes.size
     }
 
@@ -251,6 +262,133 @@ class LocalProxyServer(
         }
     }
 
+    fun interceptImageRequest(uri: android.net.Uri): android.webkit.WebResourceResponse? {
+        val rawUrl = uri.getQueryParameter("url")?.trim() ?: return null
+        val source = uri.getQueryParameter("source")?.trim()?.lowercase() ?: return null
+        val rawMode = uri.getQueryParameter("mode")?.trim()?.lowercase()?.ifEmpty { "preview" } ?: "preview"
+        val fallback = uri.getQueryParameter("fallback")?.trim()?.ifEmpty { null }
+
+        if (source !in UrlSafety.VALID_BOARD_SOURCES) return null
+        val mode = if (rawMode in setOf("preview", "full", "thumb")) rawMode else "preview"
+        if (!UrlSafety.isAllowedMediaUrl(rawUrl, source)) return null
+        if (fallback != null && !UrlSafety.isAllowedMediaUrl(fallback, source)) return null
+
+        val cacheKey = "$source:$mode:$rawUrl"
+        val now = System.currentTimeMillis()
+        val cached = imageCache.get(cacheKey)
+        if (cached != null && cached.expiresAt > now) {
+            return android.webkit.WebResourceResponse(
+                cached.contentType,
+                null,
+                200,
+                "OK",
+                mapOf("Cache-Control" to "public, max-age=86400, immutable"),
+                ByteArrayInputStream(cached.bytes)
+            )
+        }
+
+        val candidates = mutableListOf<String>()
+        val resolvedCached = getResolvedCache(cacheKey)
+        if (resolvedCached != null) {
+            candidates.add(resolvedCached)
+        } else if ((source == "rule34" || source == "gelbooru") && rawUrl.contains("/thumbnails/") && mode != "thumb") {
+            val derived = UrlSafety.deriveBooruHighResCandidates(rawUrl, mode)
+            val highResCandidates = if (derived.size > 1) derived.dropLast(1) else emptyList()
+            val winner = probeFirstValid(highResCandidates) { probeImageCandidate(it, source) }
+            if (winner != null) candidates.add(winner)
+            candidates.add(rawUrl)
+        } else {
+            candidates.add(rawUrl)
+        }
+        if (fallback != null && fallback !in candidates) {
+            candidates.add(fallback)
+        }
+
+        for (candidate in candidates) {
+            var currentUrl = candidate
+            for (hop in 0 until 3) {
+                if (!UrlSafety.isAllowedMediaUrl(currentUrl, source)) break
+                val reqBuilder = Request.Builder()
+                    .url(currentUrl)
+                    .get()
+                    .header("User-Agent", effectiveUserAgent(source))
+                    .header("Referer", UrlSafety.refererFor(source))
+                    .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                if (source == "allthefallen") {
+                    browserCookieFor(currentUrl)?.let { reqBuilder.header("Cookie", it) }
+                }
+                val okResp = try {
+                    okHttp.newCall(reqBuilder.build()).execute()
+                } catch (_: Exception) {
+                    break
+                }
+                if (okResp.code in 300..399) {
+                    val loc = okResp.header("Location")
+                    okResp.close()
+                    if (loc.isNullOrBlank()) break
+                    currentUrl = resolveRelativeUrl(currentUrl, loc) ?: break
+                    continue
+                }
+                val ct = (okResp.header("Content-Type") ?: "").lowercase()
+                if (!okResp.isSuccessful || !ct.startsWith("image/")) {
+                    okResp.close()
+                    break
+                }
+                val cl = okResp.header("Content-Length")?.toLongOrNull() ?: -1L
+                if (cl > 25L * 1024 * 1024) {
+                    okResp.close()
+                    break
+                }
+                val body = okResp.body
+                if (body == null) {
+                    okResp.close()
+                    break
+                }
+                val mime = okResp.header("Content-Type") ?: "image/jpeg"
+                val shouldStream = (mode == "full" && (cl < 0L || cl > 384L * 1024)) || cl > 384L * 1024
+                if (shouldStream) {
+                    setResolvedCache(cacheKey, candidate)
+                    val stream = ClosingInputStream(body.byteStream(), okResp)
+                    return android.webkit.WebResourceResponse(
+                        mime,
+                        null,
+                        200,
+                        "OK",
+                        mapOf("Cache-Control" to "public, max-age=86400, immutable"),
+                        stream
+                    )
+                }
+                val bytes = try {
+                    okResp.use { it.body?.bytes() }
+                } catch (_: Exception) {
+                    null
+                } ?: break
+                if (bytes.isEmpty() || bytes.size > 20 * 1024 * 1024) break
+
+                val etag = "\"${sha1Short("$currentUrl:${bytes.size}")}\""
+                val img = CachedImage(
+                    bytes = bytes,
+                    contentType = mime,
+                    etag = etag,
+                    expiresAt = System.currentTimeMillis() + 15 * 60 * 1000L
+                )
+                if (bytes.size <= 2 * 1024 * 1024) {
+                    imageCache.put(cacheKey, img)
+                }
+                setResolvedCache(cacheKey, candidate)
+                return android.webkit.WebResourceResponse(
+                    mime,
+                    null,
+                    200,
+                    "OK",
+                    mapOf("Cache-Control" to "public, max-age=86400, immutable"),
+                    ByteArrayInputStream(bytes)
+                )
+            }
+        }
+        return null
+    }
+
     // ── /api/image: Cached native image proxy with high-res candidate probing ──
 
     private fun handleImage(session: IHTTPSession): Response {
@@ -362,8 +500,8 @@ class LocalProxyServer(
             }
             val mime = okResp.header("Content-Type") ?: "image/jpeg"
 
-            // Stream full-size or large (>1MB) images directly to WebView for instant progressive paint
-            val shouldStream = (mode == "full" && (cl < 0L || cl > 512L * 1024)) || cl > 1024L * 1024
+            // Stream full-size or large (>384KB) images directly to WebView for instant progressive paint
+            val shouldStream = (mode == "full" && (cl < 0L || cl > 384L * 1024)) || cl > 384L * 1024
             if (shouldStream) {
                 val stream = ClosingInputStream(body.byteStream(), okResp)
                 val resp = if (cl >= 0L) {

@@ -819,7 +819,7 @@ export function SearchToolbar({
 
             {/* Quick Media & Score Filters */}
             {onChangeMediaFilter && (
-              <div className="flex items-center gap-1 overflow-x-auto py-0.5">
+              <div className="kuro-hide-scrollbar flex w-full items-center gap-1.5 overflow-x-auto pt-0.5 sm:w-auto">
                 {(['all', 'image', 'video', 'gif'] as MediaFilter[]).map((mf) => (
                   <button
                     key={mf}

@@ -97,12 +97,9 @@ export function LightboxModal({
   onTagsDrawerOpenChange,
   highlightedTags,
 }: LightboxModalProps) {
-  const [zoomScale, setZoomScale] = useState(1);
-  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
-  const [dismissDragY, setDismissDragY] = useState(0);
+  const [zoomed, setZoomed] = useState(false);
   const [localTagsOpen, setLocalTagsOpen] = useState(false);
   const [downloadFeedback, setDownloadFeedback] = useState<string | null>(null);
-  const zoomed = zoomScale > 1.02;
   const tagsOpen = tagsDrawerOpen ?? localTagsOpen;
   const setTagsOpen = useCallback(
     (next: boolean) => {
@@ -115,9 +112,25 @@ export function LightboxModal({
     [onTagsDrawerOpenChange]
   );
 
+  const backdropRef = useRef<HTMLDivElement | null>(null);
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const dismissDragYRef = useRef<number>(0);
+  const imageStageRef = useRef<HTMLDivElement | null>(null);
+  const tagsSheetRef = useRef<HTMLDivElement | null>(null);
+  const sheetDragStartYRef = useRef<number | null>(null);
+  const sheetDragYRef = useRef<number>(0);
+  const zoomStateRef = useRef<{ scale: number; x: number; y: number }>({
+    scale: 1,
+    x: 0,
+    y: 0,
+  });
   const pinchRef = useRef<{
     startDist: number;
     startScale: number;
+    startX: number;
+    startY: number;
+    midX: number;
+    midY: number;
   } | null>(null);
   const panStartRef = useRef<{
     x: number;
@@ -126,6 +139,45 @@ export function LightboxModal({
     panY: number;
   } | null>(null);
   const lastTapRef = useRef<number>(0);
+
+  const applyZoomTransform = useCallback(
+    (scale: number, x: number, y: number, animate: boolean) => {
+      zoomStateRef.current = { scale, x, y };
+      const el = imageStageRef.current;
+      if (!el) return;
+      el.style.transition = animate
+        ? 'transform 220ms cubic-bezier(0.2, 0, 0, 1)'
+        : 'none';
+      el.style.transform =
+        scale <= 1.001 && Math.abs(x) < 0.5 && Math.abs(y) < 0.5
+          ? 'translate3d(0px, 0px, 0) scale(1)'
+          : `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) scale(${scale.toFixed(3)})`;
+    },
+    []
+  );
+
+  const clampPan = useCallback((x: number, y: number, scale: number) => {
+    const el = imageStageRef.current;
+    if (!el || scale <= 1.01) return { x: 0, y: 0 };
+    const rect = el.getBoundingClientRect();
+    const baseW = rect.width / Math.max(zoomStateRef.current.scale, 1);
+    const baseH = rect.height / Math.max(zoomStateRef.current.scale, 1);
+    const maxPanX = Math.max(0, (baseW * (scale - 1)) / 2 + 24);
+    const maxPanY = Math.max(0, (baseH * (scale - 1)) / 2 + 24);
+    return {
+      x: Math.min(maxPanX, Math.max(-maxPanX, x)),
+      y: Math.min(maxPanY, Math.max(-maxPanY, y)),
+    };
+  }, []);
+
+  const setAnimatedZoom = useCallback(
+    (nextScale: number, x = 0, y = 0) => {
+      const clamped = clampPan(x, y, nextScale);
+      applyZoomTransform(nextScale, clamped.x, clamped.y, true);
+      setZoomed(nextScale > 1.02);
+    },
+    [applyZoomTransform, clampPan]
+  );
   const [isMobile, setIsMobile] = useState<boolean>(detectMobileViewport);
   const [isMobileLandscape, setIsMobileLandscape] = useState(false);
   const [desktopArrowsVisible, setDesktopArrowsVisible] = useState(false);
@@ -171,16 +223,16 @@ export function LightboxModal({
   }, []);
 
   useEffect(() => {
-    setZoomScale(1);
-    setPan({ x: 0, y: 0 });
-    setDismissDragY(0);
+    applyZoomTransform(1, 0, 0, false);
+    setZoomed(false);
+    dismissDragYRef.current = 0;
     setDesktopArrowsVisible(false);
     setDownloadFeedback(null);
     arrowHoveredRef.current = false;
     if (!post || post.mediaType !== 'video') {
       setIsMobileLandscape(false);
     }
-  }, [activeIndex, post]);
+  }, [activeIndex, post, applyZoomTransform]);
 
   // Infinite pagination inside fullscreen when approaching the end of loaded posts
   useEffect(() => {
@@ -241,6 +293,9 @@ export function LightboxModal({
 
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
+    document.documentElement.classList.add('kuro-hide-scrollbar');
+    document.body.classList.add('kuro-hide-scrollbar');
+    window.KurobooruNative?.setScrollbarsVisible?.(false);
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -255,6 +310,9 @@ export function LightboxModal({
     window.addEventListener('keydown', handleKeyDown);
     return () => {
       document.body.style.overflow = prevOverflow;
+      document.documentElement.classList.remove('kuro-hide-scrollbar');
+      document.body.classList.remove('kuro-hide-scrollbar');
+      window.KurobooruNative?.setScrollbarsVisible?.(true);
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [activeIndex, posts.length, onClose, onNavigate]);
@@ -290,8 +348,7 @@ export function LightboxModal({
     e.stopPropagation();
     if (Date.now() - lastSwipeAtRef.current < 350) return;
     if (zoomed) {
-      setZoomScale(1);
-      setPan({ x: 0, y: 0 });
+      setAnimatedZoom(1, 0, 0);
       return;
     }
     const rect = e.currentTarget.getBoundingClientRect();
@@ -314,12 +371,11 @@ export function LightboxModal({
     if (target.closest('input, select, textarea, a')) return true;
     if (
       target.closest(
-        '[data-testid="viewer-bottom-controls"], [data-testid="video-quality-menu"], [data-testid="video-rotate-button"]'
+        '[data-testid="video-quality-menu"], [data-testid="video-rotate-button"]'
       )
     ) {
       return true;
     }
-    // Ignore touches starting on interactive video control buttons, while allowing swipes on the video itself
     const btn = target.closest('button');
     if (btn && btn.closest('[data-testid="video-player"]')) {
       return true;
@@ -328,17 +384,34 @@ export function LightboxModal({
   };
 
   const handleTouchStart = (e: TouchEvent<HTMLDivElement>) => {
-    if (tagsOpen || shouldIgnoreSwipeTarget(e.target)) {
+    if (shouldIgnoreSwipeTarget(e.target)) {
       touchStartRef.current = null;
       pinchRef.current = null;
       panStartRef.current = null;
       return;
     }
-    if (e.touches.length === 2 && !isVideo) {
+    if (e.touches.length === 2 && !isVideo && !tagsOpen) {
+      if (dismissDragYRef.current !== 0) {
+        dismissDragYRef.current = 0;
+        if (shellRef.current) {
+          shellRef.current.style.transition = 'none';
+          shellRef.current.style.transform = '';
+        }
+        if (backdropRef.current) {
+          backdropRef.current.style.opacity = '';
+        }
+      }
       const t0 = e.touches[0];
       const t1 = e.touches[1];
       const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
-      pinchRef.current = { startDist: dist, startScale: zoomScale };
+      pinchRef.current = {
+        startDist: dist,
+        startScale: zoomStateRef.current.scale,
+        startX: zoomStateRef.current.x,
+        startY: zoomStateRef.current.y,
+        midX: (t0.clientX + t1.clientX) / 2,
+        midY: (t0.clientY + t1.clientY) / 2,
+      };
       touchStartRef.current = null;
       panStartRef.current = null;
       return;
@@ -348,12 +421,12 @@ export function LightboxModal({
       return;
     }
     const touch = e.touches[0];
-    if (zoomed && !isVideo) {
+    if (zoomed && !isVideo && !tagsOpen) {
       panStartRef.current = {
         x: touch.clientX,
         y: touch.clientY,
-        panX: pan.x,
-        panY: pan.y,
+        panX: zoomStateRef.current.x,
+        panY: zoomStateRef.current.y,
       };
       touchStartRef.current = null;
       return;
@@ -366,48 +439,76 @@ export function LightboxModal({
   };
 
   const handleTouchMove = (e: TouchEvent<HTMLDivElement>) => {
-    if (e.touches.length === 2 && pinchRef.current && !isVideo) {
+    if (e.touches.length === 2 && pinchRef.current && !isVideo && !tagsOpen) {
       const t0 = e.touches[0];
       const t1 = e.touches[1];
       const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      const midX = (t0.clientX + t1.clientX) / 2;
+      const midY = (t0.clientY + t1.clientY) / 2;
       if (pinchRef.current.startDist > 0) {
         const nextScale = Math.min(
           4,
           Math.max(1, pinchRef.current.startScale * (dist / pinchRef.current.startDist))
         );
-        setZoomScale(nextScale);
-        if (nextScale <= 1.02) {
-          setPan({ x: 0, y: 0 });
-        }
+        const rawX = pinchRef.current.startX + (midX - pinchRef.current.midX);
+        const rawY = pinchRef.current.startY + (midY - pinchRef.current.midY);
+        const clamped = clampPan(rawX, rawY, nextScale);
+        applyZoomTransform(nextScale, clamped.x, clamped.y, false);
       }
       return;
     }
-    if (e.touches.length === 1 && panStartRef.current && zoomed && !isVideo) {
+    if (e.touches.length === 1 && panStartRef.current && zoomed && !isVideo && !tagsOpen) {
       const t = e.touches[0];
-      setPan({
-        x: panStartRef.current.panX + (t.clientX - panStartRef.current.x),
-        y: panStartRef.current.panY + (t.clientY - panStartRef.current.y),
-      });
+      const rawX = panStartRef.current.panX + (t.clientX - panStartRef.current.x);
+      const rawY = panStartRef.current.panY + (t.clientY - panStartRef.current.y);
+      const clamped = clampPan(rawX, rawY, zoomStateRef.current.scale);
+      applyZoomTransform(zoomStateRef.current.scale, clamped.x, clamped.y, false);
       return;
     }
-    if (e.touches.length === 1 && touchStartRef.current && !zoomed && !rotatedLandscape && !tagsOpen) {
+    if (e.touches.length === 1 && touchStartRef.current && !zoomed && !rotatedLandscape) {
       const t = e.touches[0];
       const dy = t.clientY - touchStartRef.current.y;
       const dx = t.clientX - touchStartRef.current.x;
       if (dy > 14 && Math.abs(dy) > Math.abs(dx) * 1.25) {
-        setDismissDragY(Math.min(260, dy));
-      } else if (dy <= 0 && dismissDragY !== 0) {
-        setDismissDragY(0);
+        const clamped = Math.min(260, dy);
+        dismissDragYRef.current = clamped;
+        if (shellRef.current) {
+          shellRef.current.style.transition = 'none';
+          shellRef.current.style.transform = `translate3d(0, ${clamped}px, 0) scale(${Math.max(0.88, 1 - clamped / 1400)})`;
+        }
+        if (backdropRef.current) {
+          backdropRef.current.style.opacity = String(Math.max(0.3, 1 - clamped / 340));
+        }
+      } else if (dy <= 0 && dismissDragYRef.current !== 0) {
+        dismissDragYRef.current = 0;
+        if (shellRef.current) {
+          shellRef.current.style.transform = '';
+        }
+        if (backdropRef.current) {
+          backdropRef.current.style.opacity = '';
+        }
       }
+    }
+  };
+
+  const resetDismissDrag = () => {
+    dismissDragYRef.current = 0;
+    if (shellRef.current) {
+      shellRef.current.style.transition = 'transform 180ms cubic-bezier(0.2, 0, 0, 1)';
+      shellRef.current.style.transform = '';
+    }
+    if (backdropRef.current) {
+      backdropRef.current.style.opacity = '';
     }
   };
 
   const handleTouchEnd = (e: TouchEvent<HTMLDivElement>) => {
     if (pinchRef.current) {
       pinchRef.current = null;
-      if (zoomScale <= 1.05) {
-        setZoomScale(1);
-        setPan({ x: 0, y: 0 });
+      if (zoomStateRef.current.scale < 1.08) {
+        setAnimatedZoom(1, 0, 0);
+      } else {
+        setZoomed(true);
       }
       return;
     }
@@ -419,7 +520,7 @@ export function LightboxModal({
     const start = touchStartRef.current;
     touchStartRef.current = null;
     if (!start || zoomed || e.changedTouches.length !== 1) {
-      setDismissDragY(0);
+      resetDismissDrag();
       return;
     }
 
@@ -428,19 +529,24 @@ export function LightboxModal({
     const rawDy = touch.clientY - start.y;
     const elapsed = Date.now() - start.time;
 
-    if (!rotatedLandscape && !tagsOpen && rawDy > 110 && Math.abs(rawDy) > Math.abs(rawDx) * 1.2) {
-      setDismissDragY(0);
+    // Swipe down outside tag sheet closes fullscreen cleanly
+    if (!rotatedLandscape && rawDy > 110 && Math.abs(rawDy) > Math.abs(rawDx) * 1.2) {
+      resetDismissDrag();
       triggerHaptic('tap');
+      if (tagsOpen) setTagsOpen(false);
       onClose();
       return;
     }
-    setDismissDragY(0);
+    resetDismissDrag();
 
-    if (!rotatedLandscape && !tagsOpen && elapsed < 700 && rawDy < -72 && Math.abs(rawDy) > Math.abs(rawDx) * 1.2) {
+    // Responsive swipe-up to open in-fullscreen tag sheet
+    if (!rotatedLandscape && !tagsOpen && rawDy < -44 && Math.abs(rawDy) > Math.abs(rawDx) * 1.1) {
       triggerHaptic('tap');
       setTagsOpen(true);
       return;
     }
+
+    if (tagsOpen) return;
 
     const dx = rotatedLandscape ? rawDy : rawDx;
     const dy = rotatedLandscape ? rawDx : rawDy;
@@ -465,11 +571,12 @@ export function LightboxModal({
     touchStartRef.current = null;
     pinchRef.current = null;
     panStartRef.current = null;
-    setDismissDragY(0);
+    resetDismissDrag();
   };
 
   return (
     <div
+      ref={backdropRef}
       role="dialog"
       aria-modal="true"
       data-testid="lightbox-dialog"
@@ -495,15 +602,11 @@ export function LightboxModal({
         arrowHoveredRef.current = false;
         setDesktopArrowsVisible(false);
       }}
-      style={
-        dismissDragY > 0
-          ? { backgroundColor: `rgba(3, 6, 4, ${Math.max(0.25, 0.9 - dismissDragY / 320)})` }
-          : undefined
-      }
-      className="m3-overlay-in fixed inset-0 z-40 flex items-center justify-center bg-[#030604]/90 backdrop-blur-md"
+      className="fixed inset-0 z-40 flex items-center justify-center bg-[#040705]/96"
     >
       {/* Entire Fullscreen Viewport + Controls Shell (rotates 90deg together on mobile landscape) */}
       <div
+        ref={shellRef}
         data-testid="lightbox-screen-shell"
         onClick={onClose}
         onTouchStart={handleTouchStart}
@@ -517,14 +620,9 @@ export function LightboxModal({
                 height: '100dvw',
                 transform: 'rotate(90deg)',
               }
-            : dismissDragY > 0
-              ? {
-                  transform: `translate3d(0, ${dismissDragY}px, 0) scale(${Math.max(0.86, 1 - dismissDragY / 1200)})`,
-                  transition: 'none',
-                }
-              : undefined
+            : undefined
         }
-        className={`relative flex items-center justify-center transition-transform duration-300 ${
+        className={`relative flex items-center justify-center ${
           rotatedLandscape
             ? 'shrink-0 px-3 pt-2 pb-14'
             : isVideo
@@ -535,14 +633,12 @@ export function LightboxModal({
         <div
           key={post.uid}
           onClick={(e) => e.stopPropagation()}
-          className={`m3-stage-in relative flex items-center justify-center ${
+          className={`relative flex items-center justify-center ${
             rotatedLandscape
               ? 'h-full w-full'
               : isVideo
                 ? 'h-full w-full sm:max-h-[92dvh] sm:max-w-[98vw]'
-                : zoomed
-                  ? 'max-h-[90vh] max-w-[96vw] overflow-auto rounded-[20px]'
-                  : 'max-h-[90vh] max-w-[96vw]'
+                : 'max-h-[90vh] max-w-[96vw] overflow-visible'
           }`}
         >
           {isVideo && post.videoUrl ? (
@@ -564,17 +660,22 @@ export function LightboxModal({
             />
           ) : (
             <div
+              ref={imageStageRef}
               data-testid="foreground-image-stage"
               onClick={(e) => {
+                if (tagsOpen) {
+                  e.stopPropagation();
+                  setTagsOpen(false);
+                  return;
+                }
                 const now = Date.now();
                 if (now - lastTapRef.current < 280) {
                   e.stopPropagation();
                   lastTapRef.current = 0;
                   if (zoomed) {
-                    setZoomScale(1);
-                    setPan({ x: 0, y: 0 });
+                    setAnimatedZoom(1, 0, 0);
                   } else {
-                    setZoomScale(2.5);
+                    setAnimatedZoom(2.5, 0, 0);
                   }
                   return;
                 }
@@ -586,15 +687,11 @@ export function LightboxModal({
                   ? 'Tap to fit image'
                   : 'Tap left side for previous, right side for next, or tap outside to close'
               }
-              style={
-                zoomed
-                  ? {
-                      transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoomScale})`,
-                      willChange: 'transform',
-                    }
-                  : undefined
-              }
-              className={`relative overflow-hidden rounded-[20px] shadow-[0_28px_90px_rgba(0,0,0,0.88)] ring-1 ring-white/10 select-none ${
+              style={{
+                transform: 'translate3d(0px, 0px, 0) scale(1)',
+                transformOrigin: 'center center',
+              }}
+              className={`relative touch-none overflow-hidden rounded-[20px] shadow-[0_28px_90px_rgba(0,0,0,0.88)] ring-1 ring-white/10 select-none will-change-transform ${
                 zoomed ? 'cursor-zoom-out' : 'cursor-pointer'
               }`}
             >
@@ -610,7 +707,7 @@ export function LightboxModal({
                 className="block max-h-[88vh] max-w-[95vw] object-contain"
               />
 
-              {!zoomed && (
+              {!zoomed && !isMobile && (
                 <>
                   {hasPrev && (
                     <button
@@ -746,10 +843,9 @@ export function LightboxModal({
               type="button"
               onClick={() => {
                 if (zoomed) {
-                  setZoomScale(1);
-                  setPan({ x: 0, y: 0 });
+                  setAnimatedZoom(1, 0, 0);
                 } else {
-                  setZoomScale(2.5);
+                  setAnimatedZoom(2.5, 0, 0);
                 }
               }}
               aria-label={zoomed ? 'Fit image to screen' : 'Zoom image'}
@@ -829,16 +925,77 @@ export function LightboxModal({
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
-        {/* In-Fullscreen Tag & Related Drawer */}
+        {/* In-Fullscreen Tag & Related Drawer (matches Feed/Gallery dropdown design) */}
         {tagsOpen && (
           <div
+            ref={tagsSheetRef}
             onClick={(e) => e.stopPropagation()}
-            className="fixed inset-x-0 bottom-0 z-[55] max-h-[70vh] overflow-y-auto rounded-t-[24px] border-t border-md-outline-variant/50 bg-md-surface-container/95 p-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] shadow-[0_-18px_50px_rgba(0,0,0,0.85)] backdrop-blur-xl sm:mx-auto sm:max-w-[740px]"
+            onTouchStart={(e) => {
+              e.stopPropagation();
+              if (e.touches.length !== 1) return;
+              if ((tagsSheetRef.current?.scrollTop ?? 0) <= 2) {
+                sheetDragStartYRef.current = e.touches[0].clientY;
+                sheetDragYRef.current = 0;
+              } else {
+                sheetDragStartYRef.current = null;
+              }
+            }}
+            onTouchMove={(e) => {
+              e.stopPropagation();
+              const startY = sheetDragStartYRef.current;
+              if (startY === null || e.touches.length !== 1) return;
+              const dy = e.touches[0].clientY - startY;
+              if (dy > 0) {
+                sheetDragYRef.current = dy;
+                if (tagsSheetRef.current) {
+                  tagsSheetRef.current.style.transition = 'none';
+                  tagsSheetRef.current.style.transform = `translate3d(0, ${dy}px, 0)`;
+                }
+              }
+            }}
+            onTouchEnd={(e) => {
+              e.stopPropagation();
+              const dy = sheetDragYRef.current;
+              sheetDragStartYRef.current = null;
+              sheetDragYRef.current = 0;
+              if (tagsSheetRef.current) {
+                tagsSheetRef.current.style.transition = 'transform 200ms cubic-bezier(0.2, 0, 0, 1)';
+                tagsSheetRef.current.style.transform = '';
+              }
+              if (dy > 60) {
+                triggerHaptic('tap');
+                setTagsOpen(false);
+              }
+            }}
+            onTouchCancel={(e) => {
+              e.stopPropagation();
+              sheetDragStartYRef.current = null;
+              sheetDragYRef.current = 0;
+              if (tagsSheetRef.current) {
+                tagsSheetRef.current.style.transition = '';
+                tagsSheetRef.current.style.transform = '';
+              }
+            }}
+            className="fixed inset-x-0 bottom-0 z-[55] max-h-[68vh] overflow-y-auto rounded-t-[24px] border-t border-md-outline-variant/45 bg-md-surface-container px-3.5 pt-2.5 pb-[max(1.25rem,env(safe-area-inset-bottom))] shadow-[0_-18px_50px_rgba(0,0,0,0.85)] sm:mx-auto sm:max-w-[740px] sm:px-5"
           >
+            <div className="mx-auto mb-2.5 h-1 w-10 rounded-full bg-md-outline/50" />
             <div className="mb-3 flex items-center justify-between gap-2">
-              <h3 className="font-display truncate text-sm font-semibold text-md-on-surface">
-                {post.title}
-              </h3>
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-[11px] text-md-on-surface-variant">
+                  <span className="font-semibold text-md-on-surface">
+                    {SOURCE_LABEL[post.source]}
+                  </span>
+                  {post.author && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="truncate">{post.author}</span>
+                    </>
+                  )}
+                </div>
+                <h3 className="font-display truncate text-sm font-semibold text-md-on-surface">
+                  {post.title}
+                </h3>
+              </div>
               <button
                 type="button"
                 onClick={() => setTagsOpen(false)}
@@ -928,6 +1085,7 @@ export function LightboxModal({
             <CategorizedTagList
               post={post}
               isLoading={post.tagsLoaded === false}
+              compact
               highlightedTags={highlightedTags}
               onTagClick={(tag, rect) => {
                 if (onTagClick) {

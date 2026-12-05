@@ -102,6 +102,16 @@
   background: var(--md-outline-variant);
 }
 
+.kuro-hide-scrollbar {
+  scrollbar-width: none;
+}
+
+.kuro-hide-scrollbar::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
 @keyframes m3Shimmer {
   0% {
     background-position: -200% 0;
@@ -109,12 +119,6 @@
   100% {
     background-position: 200% 0;
   }
-}
-
-.kuro-card-cv {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 340px;
-  contain: layout style;
 }
 
 .m3-skeleton {

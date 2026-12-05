@@ -4,7 +4,7 @@ import { resolveDirectCdnImageUrl } from '../utils/authHeader';
 
 // Limit simultaneous multi-MB full-size upgrades so fast previews, videos, and /api/posts
 // are never starved behind concurrent 15 MB PNG downloads on HTTP/1.1 localhost proxies.
-const MAX_CONCURRENT_FULL_UPGRADES = 2;
+const MAX_CONCURRENT_FULL_UPGRADES = 3;
 let activeFullUpgrades = 0;
 const fullUpgradeQueue: Array<() => void> = [];
 
@@ -234,7 +234,7 @@ export const ResilientImage = memo(function ResilientImage({
       setLoaded(true);
     };
 
-    if (img && typeof img.decode === 'function') {
+    if (hasStagedPlaceholder && img && typeof img.decode === 'function') {
       img.decode().then(finish, finish);
     } else {
       finish();
@@ -376,13 +376,13 @@ export const ResilientImage = memo(function ResilientImage({
           alt={loaded ? alt : ''}
           loading={priority ? 'eager' : 'lazy'}
           fetchPriority={priority ? 'high' : needsStagedUpgrade ? 'low' : 'auto'}
-          decoding="async"
+          decoding={priority ? 'sync' : 'async'}
           referrerPolicy="no-referrer"
           onLoad={handleLoad}
           onError={handleError}
           className={`${className} ${
             showPlaceholder ? 'absolute inset-0 h-full w-full' : ''
-          } transition-opacity duration-200 ${loaded ? 'opacity-100' : 'opacity-0'}`}
+          } transition-opacity duration-100 ${loaded ? 'opacity-100' : 'opacity-0'}`}
         />
       )}
 

@@ -238,12 +238,18 @@ export function SettingsPage({
 }: SettingsPageProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [blacklistScope, setBlacklistScope] = useState<SourceFilter>('all');
-  const [cacheBytes, setCacheBytes] = useState<number | null>(() =>
-    typeof window !== 'undefined' && window.KurobooruNative?.getCacheSizeBytes
-      ? window.KurobooruNative.getCacheSizeBytes()
-      : null
-  );
+  const [cacheBytes, setCacheBytes] = useState<number | null>(null);
   const [cacheClearedToast, setCacheClearedToast] = useState(false);
+
+  useEffect(() => {
+    window.__kurobooruOnCacheSize = (bytes: number) => {
+      setCacheBytes(bytes);
+    };
+    window.KurobooruNative?.requestCacheSize?.();
+    return () => {
+      delete window.__kurobooruOnCacheSize;
+    };
+  }, []);
   const [backupFeedback, setBackupFeedback] = useState<string | null>(null);
   const [pinDraft, setPinDraft] = useState(settings.appLockPin || '');
   const importInputRef = useRef<HTMLInputElement | null>(null);
@@ -1042,53 +1048,75 @@ export function SettingsPage({
               </div>
             </section>
 
-            {/* Install as Phone App (PWA) */}
-            <section className="rounded-[24px] border border-md-outline-variant/45 bg-md-surface-low px-5 py-4 sm:px-6">
-              <div className="flex flex-wrap items-center justify-between gap-4">
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-md-primary">
-                    <Smartphone className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Phone App (PWA)</span>
+            {/* Install as Phone App (PWA) - hidden on native Android app */}
+            {!isAndroidAppEnvironment() && (
+              <section className="rounded-[24px] border border-md-outline-variant/45 bg-md-surface-low px-5 py-4 sm:px-6">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-md-primary">
+                      <Smartphone className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Phone App (PWA)</span>
+                    </div>
+                    <p className="mt-1.5 text-[15px] font-semibold text-md-on-surface">
+                      Install Kurobooru on your phone
+                    </p>
+                    <p className="mt-1 text-sm leading-relaxed text-md-on-surface-variant">
+                      Add Kurobooru to your Android or iPhone home screen for a
+                      full-screen native app feel without browser toolbars.
+                    </p>
                   </div>
-                  <p className="mt-1.5 text-[15px] font-semibold text-md-on-surface">
-                    Install Kurobooru on your phone
-                  </p>
-                  <p className="mt-1 text-sm leading-relaxed text-md-on-surface-variant">
-                    Add Kurobooru to your Android or iPhone home screen for a
-                    full-screen native app feel without browser toolbars.
-                  </p>
+                  <PWAInstallButton variant="button" />
                 </div>
-                <PWAInstallButton variant="button" />
-              </div>
-            </section>
+              </section>
+            )}
 
             {/* Mobile Grid Density */}
             <section className="rounded-[24px] border border-md-outline-variant/45 bg-md-surface-low p-6">
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                <div>
-                  <h2 className="font-display text-lg font-semibold text-md-on-surface">
-                    Mobile Gallery Columns
-                  </h2>
-                  <p className="mt-1 text-sm text-md-on-surface-variant">
-                    Number of columns in Gallery view on mobile screens.
-                  </p>
-                </div>
-                <div className="inline-flex overflow-hidden rounded-full border border-md-outline-variant bg-md-surface-container">
-                  {([1, 2, 3] as MobileGridColumns[]).map((cols) => (
+              <div>
+                <h2 className="font-display text-lg font-semibold text-md-on-surface">
+                  Mobile Gallery Columns
+                </h2>
+                <p className="mt-1 text-sm text-md-on-surface-variant">
+                  Choose how many columns to show in Gallery view on mobile screens.
+                </p>
+              </div>
+              <div className="mt-4 grid w-full grid-cols-3 gap-2.5">
+                {(
+                  [
+                    { cols: 1, title: '1 Col', sub: 'Large' },
+                    { cols: 2, title: '2 Cols', sub: 'Balanced' },
+                    { cols: 3, title: '3 Cols', sub: 'Compact' },
+                  ] as Array<{ cols: MobileGridColumns; title: string; sub: string }>
+                ).map(({ cols, title, sub }) => {
+                  const selected = settings.mobileColumns === cols;
+                  return (
                     <button
                       key={cols}
                       type="button"
                       onClick={() => onChange({ ...settings, mobileColumns: cols })}
-                      className={`h-9 px-4 text-xs font-semibold transition-colors ${
-                        settings.mobileColumns === cols
-                          ? 'bg-md-primary-container text-md-on-primary-container'
-                          : 'text-md-on-surface-variant hover:bg-md-surface-high'
+                      className={`flex flex-col items-center justify-center gap-1.5 rounded-2xl border px-3 py-3 transition-all ${
+                        selected
+                          ? 'border-md-primary bg-md-primary-container text-md-on-primary-container shadow-sm'
+                          : 'border-md-outline-variant/50 bg-md-surface-container text-md-on-surface-variant hover:bg-md-surface-high'
                       }`}
                     >
-                      {cols} {cols === 1 ? 'Col' : 'Cols'}
+                      <span className="flex h-4 items-center gap-1" aria-hidden="true">
+                        {Array.from({ length: cols }).map((_, idx) => (
+                          <span
+                            key={idx}
+                            className={`h-3.5 rounded-sm ${
+                              cols === 1 ? 'w-5' : cols === 2 ? 'w-2.5' : 'w-1.5'
+                            } ${
+                              selected ? 'bg-md-on-primary-container' : 'bg-md-outline'
+                            }`}
+                          />
+                        ))}
+                      </span>
+                      <span className="text-xs font-semibold">{title}</span>
+                      <span className="text-[10px] opacity-80">{sub}</span>
                     </button>
-                  ))}
-                </div>
+                  );
+                })}
               </div>
             </section>
 
@@ -1187,7 +1215,7 @@ export function SettingsPage({
                   Storage &amp; Backup
                 </h2>
               </div>
-              <div className="mt-4 flex flex-wrap items-center gap-2.5">
+              <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-3">
                 {cacheBytes !== null && (
                   <button
                     type="button"

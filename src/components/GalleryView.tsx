@@ -68,13 +68,25 @@ export const GalleryView = memo(function GalleryView({
   mobileColumns = 1,
   onQuickSearch,
 }: GalleryViewProps) {
-  const [columnCount, setColumnCount] = useState<number>(() =>
-    typeof window !== 'undefined' ? getColumnCount(window.innerWidth, mobileColumns) : 4
+  const [layoutState, setLayoutState] = useState<{
+    columnCount: number;
+    isCompactMobile: boolean;
+  }>(() =>
+    typeof window !== 'undefined'
+      ? {
+          columnCount: getColumnCount(window.innerWidth, mobileColumns),
+          isCompactMobile: window.innerWidth < 768 && mobileColumns >= 2,
+        }
+      : { columnCount: 4, isCompactMobile: false }
   );
+  const { columnCount, isCompactMobile } = layoutState;
 
   useEffect(() => {
     const handleResize = () => {
-      setColumnCount(getColumnCount(window.innerWidth, mobileColumns));
+      setLayoutState({
+        columnCount: getColumnCount(window.innerWidth, mobileColumns),
+        isCompactMobile: window.innerWidth < 768 && mobileColumns >= 2,
+      });
     };
     handleResize();
     window.addEventListener('resize', handleResize);
@@ -95,12 +107,18 @@ export const GalleryView = memo(function GalleryView({
   return (
     <div
       data-testid="gallery-grid"
-      className="mx-auto flex max-w-[1440px] items-start gap-3.5 px-3 py-4 sm:gap-4 sm:px-6 sm:py-6"
+      className={`mx-auto flex max-w-[1440px] items-start ${
+        isCompactMobile
+          ? 'gap-2 px-2 py-3'
+          : 'gap-3.5 px-3 py-4 sm:gap-4 sm:px-6 sm:py-6'
+      }`}
     >
       {columns.map((col, colIdx) => (
         <div
           key={colIdx}
-          className="flex min-w-0 flex-1 flex-col gap-3.5 sm:gap-4"
+          className={`flex min-w-0 flex-1 flex-col ${
+            isCompactMobile ? 'gap-2' : 'gap-3.5 sm:gap-4'
+          }`}
         >
           {col.map(({ post, index }) => {
             const ratio =
@@ -122,23 +140,31 @@ export const GalleryView = memo(function GalleryView({
 
             const imageSrc = pauseGif
               ? post.thumbUrl
-              : fullSizeImages
-                ? post.fullUrl
-                : post.previewUrl;
+              : isCompactMobile
+                ? columnCount >= 3 && !post.isAnimatedGif
+                  ? post.thumbUrl
+                  : post.previewUrl
+                : fullSizeImages
+                  ? post.fullUrl
+                  : post.previewUrl;
             // Only load a low-res placeholder when the primary image is heavy (full-size mode or raw Paheal file)
             const imagePlaceholder = pauseGif
               ? undefined
-              : fullSizeImages
-                ? post.previewUrl
-                : post.source === 'paheal'
+              : isCompactMobile
+                ? post.source === 'paheal' && imageSrc !== post.thumbUrl
                   ? post.thumbUrl
-                  : undefined;
+                  : undefined
+                : fullSizeImages
+                  ? post.previewUrl
+                  : post.source === 'paheal'
+                    ? post.thumbUrl
+                    : undefined;
 
             return (
               <article
                 key={post.uid}
                 data-post-uid={post.uid}
-                className="kuro-card-cv group relative overflow-hidden rounded-[18px] border border-md-outline-variant/45 bg-md-surface-low shadow-sm transition-all duration-200 hover:border-md-primary/50 hover:shadow-lg hover:shadow-black/40 sm:rounded-[20px]"
+                className="group relative overflow-hidden rounded-[18px] border border-md-outline-variant/45 bg-md-surface-low shadow-sm transition-colors duration-150 hover:border-md-primary/50 sm:rounded-[20px]"
               >
                 {post.mediaType === 'video' && post.videoUrl ? (
                   <InlineScrollVideo
@@ -162,7 +188,7 @@ export const GalleryView = memo(function GalleryView({
                     placeholderSrc={imagePlaceholder}
                     alt={post.title}
                     aspectRatio={ratio}
-                    priority={index < 8}
+                    priority={isCompactMobile ? index < columnCount * 5 : index < 8}
                     containerClassName="w-full"
                     className="block h-auto w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
                     onImageClick={() => onOpenLightbox(index)}
@@ -183,61 +209,71 @@ export const GalleryView = memo(function GalleryView({
                 )}
 
                 {/* Card Footer Bar with Favourite + Categorized Tag Dropdown Toggle */}
-                <div className="flex items-center justify-between gap-2 border-t border-md-outline-variant/30 bg-md-surface-low px-3 py-2">
-                  <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-md-on-surface-variant">
-                    <span className="shrink-0 font-medium text-md-on-surface">
-                      {SOURCE_LABEL[post.source]}
-                    </span>
-                    {post.author && (
-                      <>
-                        <span aria-hidden="true" className="text-md-outline">
-                          ·
-                        </span>
-                        {onQuickSearch ? (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onQuickSearch(
-                                post.categorizedTags?.artists?.[0] ||
-                                  post.author!.trim().replace(/\s+/g, '_')
-                              )
-                            }
-                            title={`More by ${post.author}`}
-                            className="truncate text-left hover:text-md-primary hover:underline"
-                          >
-                            {post.author}
-                          </button>
-                        ) : (
-                          <span className="truncate">{post.author}</span>
-                        )}
-                      </>
-                    )}
-                    {post.poolIds && post.poolIds.length > 0 && onQuickSearch && (
-                      <button
-                        type="button"
-                        onClick={() => onQuickSearch(`pool:${post.poolIds![0]}`)}
-                        title={`Pool #${post.poolIds[0]}`}
-                        className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-md-surface-high px-1.5 py-0.5 text-[10px] text-md-primary hover:bg-md-surface-highest"
-                      >
-                        <Layers className="h-2.5 w-2.5" aria-hidden="true" />
-                        <span>Pool</span>
-                      </button>
-                    )}
-                    {(post.parentId || post.hasChildren) && onQuickSearch && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onQuickSearch(`parent:${post.parentId || post.id}`)
-                        }
-                        title="View related posts"
-                        className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-md-surface-high px-1.5 py-0.5 text-[10px] text-md-on-surface-variant hover:bg-md-surface-highest"
-                      >
-                        <GitBranch className="h-2.5 w-2.5" aria-hidden="true" />
-                      </button>
-                    )}
-                  </div>
+                <div
+                  className={`flex items-center justify-between gap-1.5 border-t border-md-outline-variant/30 bg-md-surface-low ${
+                    isCompactMobile ? 'px-2 py-1.5' : 'gap-2 px-3 py-2'
+                  }`}
+                >
+                  {!(isCompactMobile && columnCount >= 3) && (
+                    <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-md-on-surface-variant">
+                      <span className="truncate font-medium text-md-on-surface">
+                        {SOURCE_LABEL[post.source]}
+                      </span>
+                      {!isCompactMobile && post.author && (
+                        <>
+                          <span aria-hidden="true" className="text-md-outline">
+                            ·
+                          </span>
+                          {onQuickSearch ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onQuickSearch(
+                                  post.categorizedTags?.artists?.[0] ||
+                                    post.author!.trim().replace(/\s+/g, '_')
+                                )
+                              }
+                              title={`More by ${post.author}`}
+                              className="truncate text-left hover:text-md-primary hover:underline"
+                            >
+                              {post.author}
+                            </button>
+                          ) : (
+                            <span className="truncate">{post.author}</span>
+                          )}
+                        </>
+                      )}
+                      {!isCompactMobile && post.poolIds && post.poolIds.length > 0 && onQuickSearch && (
+                        <button
+                          type="button"
+                          onClick={() => onQuickSearch(`pool:${post.poolIds![0]}`)}
+                          title={`Pool #${post.poolIds[0]}`}
+                          className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-md-surface-high px-1.5 py-0.5 text-[10px] text-md-primary hover:bg-md-surface-highest"
+                        >
+                          <Layers className="h-2.5 w-2.5" aria-hidden="true" />
+                          <span>Pool</span>
+                        </button>
+                      )}
+                      {!isCompactMobile && (post.parentId || post.hasChildren) && onQuickSearch && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onQuickSearch(`parent:${post.parentId || post.id}`)
+                          }
+                          title="View related posts"
+                          className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-md-surface-high px-1.5 py-0.5 text-[10px] text-md-on-surface-variant hover:bg-md-surface-highest"
+                        >
+                          <GitBranch className="h-2.5 w-2.5" aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
+                  )}
 
-                  <div className="flex shrink-0 items-center gap-1">
+                  <div
+                    className={`flex shrink-0 items-center gap-1 ${
+                      isCompactMobile && columnCount >= 3 ? 'w-full justify-between' : ''
+                    }`}
+                  >
                     <button
                       type="button"
                       data-testid="card-favourite-button"

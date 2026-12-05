@@ -4,6 +4,14 @@ All notable changes and downloadable Android APK builds of **Kurobooru** are doc
 
 ---
 
+## v1.3.1 (versionCode 19)
+- **120fps Fullscreen Gestures & Responsiveness:** Removed full-screen `backdrop-blur-md` GPU thrashing, switched swipe-down dismiss to zero-rerender direct DOM transforms, deferred background scroll sync by 120ms so fullscreen swipes paint instantly, and moved Android cache-size measurement off the main thread.
+- **Major Image Rendering Speedup:** Added in-process Android `shouldInterceptRequest` `/api/image` interception (bypassing WebView's 6-socket HTTP/1.1 loopback bottleneck), a 96 MB OkHttp disk cache + 48 MB RAM LRU cache, 384 KB progressive streaming, and instant synchronous reveal for non-staged images.
+- **Fixed Multi-Column Mobile Gallery Rendering:** Removed `content-visibility: auto` from cards (which deadlocked lazy images in multi-column flex masonry), switched 2/3-column mobile tiles to fast `previewUrl`/`thumbUrl` loading with eager top-row priority, and compacted 3-column card footers so text never clips.
+- **Smooth 120fps GPU Pinch Zoom & Fixed Right-Edge Bar:** Removed `overflow-auto` on zoomed images, switched pinch/pan to direct GPU `translate3d`/`scale` transforms with clamped bounds, and enabled reliable double-tap zoom anywhere on the image.
+- **Cohesive In-Fullscreen Tag Sheet & Swipe Gestures:** Matched the in-fullscreen tag sheet to the Feed/Gallery dropdown design with a top drag handle, made swipe-up consistently open it, swipe-down on the sheet close it, and swipe-down outside the sheet dismiss fullscreen.
+- **Hidden Background Scrollbar in Fullscreen & Polished Settings:** Hid native Android WebView & CSS scrollbars while fullscreen is open, hid the PWA install card on native Android, and upgraded Mobile Gallery Columns to a full-width 3-card visual selector.
+
 ## v1.3.0 (versionCode 18)
 - **Fullscreen Upgrades:** Added multi-touch pinch-to-zoom & pan, double-tap zoom, swipe-down to dismiss, swipe-up for the in-fullscreen tag & related drawer (with artist, pool, parent/child, and collection actions), infinite pagination inside fullscreen, native Save to Device & Share sheet, and press-and-hold `2×` video playback.
 - **Search, Filters & Favourites Collections:** Added Saved Searches, Recent Search history, quick Media (`All / Images / Videos / GIFs`) & Min Score (`25+ / 50+ / 100+`) filters, clickable "More by artist" & Pool/Related links, and custom Favourites Collections.

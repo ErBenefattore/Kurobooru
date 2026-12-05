@@ -1146,7 +1146,10 @@ export default function App() {
       const uid = list[lightboxIndex]?.uid ?? null;
       track.currentUid = uid;
       if (uid && track.openedIndex !== null && lightboxIndex !== track.openedIndex) {
-        scrollPostIntoView(uid);
+        const timer = window.setTimeout(() => {
+          scrollPostIntoView(uid);
+        }, 120);
+        return () => window.clearTimeout(timer);
       }
       return;
     }

@@ -107,7 +107,7 @@ export const FeedView = memo(function FeedView({
           <article
             key={post.uid}
             data-post-uid={post.uid}
-            className="kuro-card-cv overflow-hidden rounded-[20px] border border-md-outline-variant/45 bg-md-surface-low shadow-sm sm:rounded-[24px]"
+            className="overflow-hidden rounded-[20px] border border-md-outline-variant/45 bg-md-surface-low shadow-sm sm:rounded-[24px]"
           >
             {/* Card Header */}
             <header className="flex items-center justify-between gap-2 px-3.5 py-3 sm:gap-3 sm:px-5 sm:py-3.5">

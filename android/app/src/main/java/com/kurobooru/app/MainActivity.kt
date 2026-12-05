@@ -197,6 +197,23 @@ class MainActivity : AppCompatActivity() {
         view.addJavascriptInterface(NativeBridge(), "KurobooruNative")
 
         view.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                wv: WebView?,
+                request: WebResourceRequest?
+            ): android.webkit.WebResourceResponse? {
+                val uri = request?.url
+                if (
+                    request?.method == "GET" &&
+                    uri != null &&
+                    uri.host == "127.0.0.1" &&
+                    uri.port == serverPort &&
+                    uri.path == "/api/image"
+                ) {
+                    proxyServer?.interceptImageRequest(uri)?.let { return it }
+                }
+                return super.shouldInterceptRequest(wv, request)
+            }
+
             override fun shouldOverrideUrlLoading(
                 wv: WebView?,
                 request: WebResourceRequest?
@@ -401,6 +418,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun setScrollbarsVisible(visible: Boolean) {
+            runOnUiThread {
+                webView.isVerticalScrollBarEnabled = visible
+                webView.isHorizontalScrollBarEnabled = visible
+            }
+        }
+
+        @JavascriptInterface
         fun setPrivacyMode(enabled: Boolean) {
             getSharedPreferences("kurobooru_prefs", MODE_PRIVATE)
                 .edit()
@@ -496,6 +521,19 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Exception) {
                 }
             }
+        }
+
+        @JavascriptInterface
+        fun requestCacheSize() {
+            Thread {
+                val bytes = getCacheSizeBytes()
+                runOnUiThread {
+                    webView.evaluateJavascript(
+                        "window.__kurobooruOnCacheSize && window.__kurobooruOnCacheSize($bytes);",
+                        null
+                    )
+                }
+            }.start()
         }
 
         @JavascriptInterface

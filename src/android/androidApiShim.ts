@@ -23,12 +23,15 @@ declare global {
     __kurobooruHandleBack?: () => boolean;
     __kurobooruOnSiteVerified?: (siteId: string, cookie: string) => void;
     __kurobooruOnDeviceUnlocked?: (ok: boolean) => void;
+    __kurobooruOnCacheSize?: (bytes: number) => void;
     KurobooruNative?: {
       openSiteVerification?: (url: string, siteId: string) => void;
       vibrate?: (durationMs: number, amplitude: number) => void;
+      setScrollbarsVisible?: (visible: boolean) => void;
       setPrivacyMode?: (enabled: boolean) => void;
       saveMedia?: (rawUrl: string, filename: string, mimeType: string) => void;
       shareLink?: (title: string, url: string) => void;
+      requestCacheSize?: () => void;
       getCacheSizeBytes?: () => number;
       clearAppCache?: () => boolean;
       authenticateDevice?: () => boolean;
