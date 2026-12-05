@@ -82,15 +82,19 @@ import {
   checkLatestGithubRelease,
   createCollection,
   deleteCollection,
+  downloadPostMedia,
   loadCollections,
+  loadDownloadedMap,
   loadRecentSearches,
   loadSavedSearches,
   loadSubscriptions,
   parseBackupPayload,
   recordRecentSearch,
+  removeDownloadedPostMedia,
   removeRecentSearch,
   removeSubscription,
   saveCollections,
+  saveDownloadedMap,
   saveRecentSearches,
   saveSavedSearches,
   saveSubscriptions,
@@ -373,6 +377,13 @@ export default function App() {
   const [savedSearches, setSavedSearches] = useState<SavedSearch[]>(loadSavedSearches);
   const [recentSearches, setRecentSearches] = useState<string[]>(loadRecentSearches);
   const [subscriptions, setSubscriptions] = useState<TagSubscription[]>(loadSubscriptions);
+  const [downloadedMap, setDownloadedMap] = useState<Record<string, string>>(loadDownloadedMap);
+  const downloadedMapRef = useRef(downloadedMap);
+  downloadedMapRef.current = downloadedMap;
+  const downloadedIds = useMemo(
+    () => new Set(Object.keys(downloadedMap)),
+    [downloadedMap]
+  );
   const [showFollowingView, setShowFollowingView] = useState(false);
   const [activeSubscriptionTag, setActiveSubscriptionTag] = useState<string | null>(null);
   const [newSubTag, setNewSubTag] = useState('');
@@ -541,6 +552,28 @@ export default function App() {
   useEffect(() => {
     saveSubscriptions(subscriptions);
   }, [subscriptions]);
+
+  useEffect(() => {
+    saveDownloadedMap(downloadedMap);
+  }, [downloadedMap]);
+
+  const handleToggleDownload = useCallback((post: BoardPost) => {
+    const existing = downloadedMapRef.current[post.uid];
+    if (existing) {
+      removeDownloadedPostMedia(existing);
+      setDownloadedMap((prev) => {
+        const next = { ...prev };
+        delete next[post.uid];
+        return next;
+      });
+      triggerHaptic('tap');
+      return;
+    }
+    triggerHaptic('confirm');
+    void downloadPostMedia(post).then((filename) => {
+      setDownloadedMap((prev) => ({ ...prev, [post.uid]: filename }));
+    });
+  }, []);
 
   useEffect(() => {
     window.KurobooruNative?.setPrivacyMode?.(settings.privacyMode);
@@ -2059,6 +2092,8 @@ export default function App() {
                   videoQuality={settings.videoQuality}
                   highlightedTags={highlightedTags}
                   onQuickSearch={handleQuickSearch}
+                  downloadedIds={downloadedIds}
+                  onToggleDownload={handleToggleDownload}
                 />
               )}
 
@@ -2163,6 +2198,12 @@ export default function App() {
         onToggleSubscribeTag={(tag) =>
           setSubscriptions((prev) => toggleSubscription(prev, tag))
         }
+        isDownloaded={Boolean(
+          lightboxIndex !== null &&
+            displayedPosts[lightboxIndex] &&
+            downloadedIds.has(displayedPosts[lightboxIndex].uid)
+        )}
+        onToggleDownload={handleToggleDownload}
       />
 
       <TagActionMenu

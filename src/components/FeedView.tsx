@@ -1,5 +1,6 @@
 import { memo } from 'react';
 import {
+  Check,
   ChevronDown,
   Download,
   ExternalLink,
@@ -39,6 +40,8 @@ interface FeedViewProps {
   videoQuality?: VideoQualityPreference;
   highlightedTags?: ReadonlySet<string>;
   onQuickSearch?: (query: string) => void;
+  downloadedIds?: Set<string>;
+  onToggleDownload?: (post: BoardPost) => void;
 }
 
 const SOURCE_LABEL: Record<BoardSource, string> = {
@@ -66,6 +69,8 @@ export const FeedView = memo(function FeedView({
   videoQuality = 'max',
   highlightedTags,
   onQuickSearch,
+  downloadedIds,
+  onToggleDownload,
 }: FeedViewProps) {
   return (
     <div
@@ -189,11 +194,30 @@ export const FeedView = memo(function FeedView({
                 </button>
                 <button
                   type="button"
-                  onClick={() => void downloadPostMedia(post)}
-                  aria-label={`Download ${post.title}`}
-                  className="flex h-9 w-9 items-center justify-center rounded-full text-md-on-surface-variant hover:bg-md-surface-high hover:text-md-primary focus-visible:outline-2 focus-visible:outline-md-primary transition-colors"
+                  onClick={() => {
+                    if (onToggleDownload) {
+                      onToggleDownload(post);
+                    } else {
+                      void downloadPostMedia(post);
+                    }
+                  }}
+                  aria-pressed={Boolean(downloadedIds?.has(post.uid))}
+                  aria-label={
+                    downloadedIds?.has(post.uid)
+                      ? `Remove downloaded ${post.title}`
+                      : `Download ${post.title}`
+                  }
+                  className={`flex h-9 w-9 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-md-primary ${
+                    downloadedIds?.has(post.uid)
+                      ? 'bg-md-primary-container text-md-on-primary-container'
+                      : 'text-md-on-surface-variant hover:bg-md-surface-high hover:text-md-primary'
+                  }`}
                 >
-                  <Download className="h-4 w-4" aria-hidden="true" />
+                  {downloadedIds?.has(post.uid) ? (
+                    <Check className="h-4 w-4" aria-hidden="true" />
+                  ) : (
+                    <Download className="h-4 w-4" aria-hidden="true" />
+                  )}
                 </button>
                 <button
                   type="button"

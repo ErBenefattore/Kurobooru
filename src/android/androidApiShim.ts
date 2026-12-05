@@ -30,6 +30,7 @@ declare global {
       setScrollbarsVisible?: (visible: boolean) => void;
       setPrivacyMode?: (enabled: boolean) => void;
       saveMedia?: (rawUrl: string, filename: string, mimeType: string) => void;
+      removeMedia?: (filename: string) => boolean;
       shareLink?: (title: string, url: string) => void;
       requestCacheSize?: () => void;
       getCacheSizeBytes?: () => number;

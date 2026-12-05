@@ -9,12 +9,13 @@ import type {
 import type { FavouritePost } from './favourites';
 import { resolveDirectCdnImageUrl } from './authHeader';
 
-export const APP_VERSION = '1.3.2';
+export const APP_VERSION = '1.3.3';
 
 const SAVED_SEARCHES_KEY = 'kurobooru_saved_searches_v1';
 const RECENT_SEARCHES_KEY = 'kurobooru_recent_searches_v1';
 const COLLECTIONS_KEY = 'kurobooru_collections_v1';
 const SUBSCRIPTIONS_KEY = 'kurobooru_subscriptions_v1';
+const DOWNLOADED_KEY = 'kurobooru_downloaded_v1';
 const MAX_SAVED_SEARCHES = 40;
 const MAX_RECENT_SEARCHES = 15;
 const MAX_COLLECTIONS = 24;
@@ -394,6 +395,38 @@ function buildCleanMediaFilename(post: BoardPost): string {
   return `${post.source}_${post.id}_${safeAuthor || 'art'}.${ext}`;
 }
 
+export function loadDownloadedMap(): Record<string, string> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(DOWNLOADED_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed as Record<string, string>;
+  } catch {
+    return {};
+  }
+}
+
+export function saveDownloadedMap(map: Record<string, string>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const entries = Object.entries(map).slice(-500);
+    window.localStorage.setItem(
+      DOWNLOADED_KEY,
+      JSON.stringify(Object.fromEntries(entries))
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function removeDownloadedPostMedia(filename: string): void {
+  if (typeof window !== 'undefined' && window.KurobooruNative?.removeMedia) {
+    window.KurobooruNative.removeMedia(filename);
+  }
+}
+
 export async function downloadPostMedia(post: BoardPost): Promise<string> {
   const filename = buildCleanMediaFilename(post);
   const rawMediaUrl =
@@ -412,7 +445,7 @@ export async function downloadPostMedia(post: BoardPost): Promise<string> {
 
   if (typeof window !== 'undefined' && window.KurobooruNative?.saveMedia) {
     window.KurobooruNative.saveMedia(rawMediaUrl, filename, mimeType);
-    return `Saving ${filename}…`;
+    return filename;
   }
 
   try {
@@ -424,10 +457,10 @@ export async function downloadPostMedia(post: BoardPost): Promise<string> {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    return `Downloading ${filename}`;
   } catch {
-    return 'Unable to start download';
+    // Ignore anchor download errors
   }
+  return filename;
 }
 
 export async function sharePostMedia(post: BoardPost): Promise<string> {

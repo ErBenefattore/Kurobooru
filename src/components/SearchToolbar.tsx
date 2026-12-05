@@ -166,6 +166,8 @@ export function SearchToolbar({
 
   const formWrapperRef = useRef<HTMLDivElement | null>(null);
   const sortWrapperRef = useRef<HTMLDivElement | null>(null);
+  const mediaWrapperRef = useRef<HTMLDivElement | null>(null);
+  const scoreWrapperRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const [draftText, setDraftText] = useState('');
@@ -174,6 +176,8 @@ export function SearchToolbar({
   const [isLoadingTags, setIsLoadingTags] = useState(false);
   const [highlightedIdx, setHighlightedIdx] = useState(-1);
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
+  const [mediaMenuOpen, setMediaMenuOpen] = useState(false);
+  const [scoreMenuOpen, setScoreMenuOpen] = useState(false);
 
   const trimmedDraft = draftText.trim();
   const isDraftExcluded = trimmedDraft.startsWith('-');
@@ -267,6 +271,12 @@ export function SearchToolbar({
       }
       if (sortWrapperRef.current && !sortWrapperRef.current.contains(target)) {
         setSortMenuOpen(false);
+      }
+      if (mediaWrapperRef.current && !mediaWrapperRef.current.contains(target)) {
+        setMediaMenuOpen(false);
+      }
+      if (scoreWrapperRef.current && !scoreWrapperRef.current.contains(target)) {
+        setScoreMenuOpen(false);
       }
     };
     window.addEventListener('mousedown', onPointerDown);
@@ -841,49 +851,145 @@ export function SearchToolbar({
               </div>
             )}
 
-            {/* Compact Media & Score Cycling Pills */}
+            {/* Compact Media & Score Dropdowns */}
             {onChangeMediaFilter && (
-              <button
-                type="button"
-                onClick={() => {
-                  const order: MediaFilter[] = ['all', 'image', 'video', 'gif'];
-                  const next = order[(order.indexOf(mediaFilter) + 1) % order.length];
-                  onChangeMediaFilter(next);
-                }}
-                aria-label={`Media filter: ${mediaFilter}`}
-                className={`h-8 shrink-0 whitespace-nowrap rounded-full border px-2.5 text-[11px] font-medium transition-colors sm:h-9 sm:px-3 sm:text-xs ${
-                  mediaFilter !== 'all'
-                    ? 'border-md-primary/60 bg-md-primary-container text-md-on-primary-container'
-                    : 'border-md-outline-variant bg-md-surface-low text-md-on-surface-variant hover:bg-md-surface-high'
-                }`}
-              >
-                {mediaFilter === 'all'
-                  ? 'All'
-                  : mediaFilter === 'gif'
-                    ? 'GIFs'
-                    : mediaFilter === 'image'
-                      ? 'Images'
-                      : 'Videos'}
-              </button>
+              <div ref={mediaWrapperRef} className="relative shrink-0">
+                <button
+                  type="button"
+                  aria-haspopup="menu"
+                  aria-expanded={mediaMenuOpen}
+                  aria-label={`Media filter: ${mediaFilter}`}
+                  onClick={() => {
+                    setMediaMenuOpen((o) => !o);
+                    setSortMenuOpen(false);
+                    setScoreMenuOpen(false);
+                  }}
+                  className={`inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2.5 text-[11px] font-medium transition-colors sm:h-9 sm:px-3 sm:text-xs ${
+                    mediaFilter !== 'all'
+                      ? 'border-md-primary/60 bg-md-primary-container text-md-on-primary-container'
+                      : 'border-md-outline-variant bg-md-surface-low text-md-on-surface-variant hover:bg-md-surface-high'
+                  }`}
+                >
+                  <span>
+                    {mediaFilter === 'all'
+                      ? 'All'
+                      : mediaFilter === 'gif'
+                        ? 'GIFs'
+                        : mediaFilter === 'image'
+                          ? 'Images'
+                          : 'Videos'}
+                  </span>
+                  <ChevronDown
+                    className={`h-3 w-3 transition-transform duration-150 ${
+                      mediaMenuOpen ? 'rotate-180' : ''
+                    }`}
+                    aria-hidden="true"
+                  />
+                </button>
+                {mediaMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Media filter"
+                    className="m3-stage-in absolute top-full left-0 z-40 mt-2 w-36 overflow-hidden rounded-[20px] border border-md-outline-variant/60 bg-md-surface-container p-1.5 shadow-[0_16px_42px_rgba(0,0,0,0.72)]"
+                  >
+                    {(
+                      [
+                        { id: 'all', label: 'All Media' },
+                        { id: 'image', label: 'Images' },
+                        { id: 'video', label: 'Videos' },
+                        { id: 'gif', label: 'GIFs' },
+                      ] as Array<{ id: MediaFilter; label: string }>
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={mediaFilter === opt.id}
+                        onClick={() => {
+                          onChangeMediaFilter(opt.id);
+                          setMediaMenuOpen(false);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs font-medium transition-colors ${
+                          mediaFilter === opt.id
+                            ? 'bg-md-primary-container text-md-on-primary-container'
+                            : 'text-md-on-surface hover:bg-md-surface-high'
+                        }`}
+                      >
+                        <span>{opt.label}</span>
+                        {mediaFilter === opt.id && (
+                          <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
             )}
 
             {onChangeMinScore && (
-              <button
-                type="button"
-                onClick={() => {
-                  const order: MinScoreFilter[] = [0, 25, 50, 100];
-                  const next = order[(order.indexOf(minScore) + 1) % order.length];
-                  onChangeMinScore(next);
-                }}
-                aria-label={`Minimum score: ${minScore > 0 ? `${minScore}+` : 'Any'}`}
-                className={`h-8 shrink-0 whitespace-nowrap rounded-full border px-2.5 font-mono text-[11px] font-medium transition-colors sm:h-9 sm:px-3 sm:text-xs ${
-                  minScore > 0
-                    ? 'border-md-primary/60 bg-md-primary-container text-md-on-primary-container'
-                    : 'border-md-outline-variant bg-md-surface-low text-md-on-surface-variant hover:bg-md-surface-high'
-                }`}
-              >
-                {minScore > 0 ? `${minScore}+` : 'Score'}
-              </button>
+              <div ref={scoreWrapperRef} className="relative shrink-0">
+                <button
+                  type="button"
+                  aria-haspopup="menu"
+                  aria-expanded={scoreMenuOpen}
+                  aria-label={`Minimum score: ${minScore > 0 ? `${minScore}+` : 'Any'}`}
+                  onClick={() => {
+                    setScoreMenuOpen((o) => !o);
+                    setSortMenuOpen(false);
+                    setMediaMenuOpen(false);
+                  }}
+                  className={`inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2.5 font-mono text-[11px] font-medium transition-colors sm:h-9 sm:px-3 sm:text-xs ${
+                    minScore > 0
+                      ? 'border-md-primary/60 bg-md-primary-container text-md-on-primary-container'
+                      : 'border-md-outline-variant bg-md-surface-low text-md-on-surface-variant hover:bg-md-surface-high'
+                  }`}
+                >
+                  <span>{minScore > 0 ? `${minScore}+` : 'Score'}</span>
+                  <ChevronDown
+                    className={`h-3 w-3 transition-transform duration-150 ${
+                      scoreMenuOpen ? 'rotate-180' : ''
+                    }`}
+                    aria-hidden="true"
+                  />
+                </button>
+                {scoreMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Minimum score"
+                    className="m3-stage-in absolute top-full left-0 z-40 mt-2 w-36 overflow-hidden rounded-[20px] border border-md-outline-variant/60 bg-md-surface-container p-1.5 shadow-[0_16px_42px_rgba(0,0,0,0.72)]"
+                  >
+                    {(
+                      [
+                        { id: 0, label: 'Any Score' },
+                        { id: 25, label: 'Score 25+' },
+                        { id: 50, label: 'Score 50+' },
+                        { id: 100, label: 'Score 100+' },
+                      ] as Array<{ id: MinScoreFilter; label: string }>
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={minScore === opt.id}
+                        onClick={() => {
+                          onChangeMinScore(opt.id);
+                          setScoreMenuOpen(false);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs font-medium transition-colors ${
+                          minScore === opt.id
+                            ? 'bg-md-primary-container text-md-on-primary-container'
+                            : 'text-md-on-surface hover:bg-md-surface-high'
+                        }`}
+                      >
+                        <span>{opt.label}</span>
+                        {minScore === opt.id && (
+                          <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
             )}
 
             {/* Layout View Mode Segmented Control */}

@@ -4,6 +4,11 @@ All notable changes and downloadable Android APK builds of **Kurobooru** are doc
 
 ---
 
+## v1.3.3 (versionCode 21)
+- **Dropdown Media & Score Filters:** Converted the Media (`All / Images / Videos / GIFs`) and Score (`Any / 25+ / 50+ / 100+`) pills into clean Material 3 dropdown menus.
+- **Fullscreen Polish:** Single-tapping anywhere outside the tag sheet now closes the tags with haptic feedback; swipe-only navigation between posts (removed tap-left/right); double-tap toggles zoom on/off cleanly.
+- **Toggleable Silent Downloads:** Tapping the download icon saves the post silently (no Toast popup) and highlights the icon; tapping it again deletes the downloaded file.
+
 ## v1.3.2 (versionCode 20)
 - **Subscription ("Following") Feed:** Follow favorite artists and tag queries from the search bar or fullscreen tag drawer, and browse a dedicated **Following** feed in the header.
 - **Unified Fullscreen Tag Dismissal & Seamless Preloading:** Tapping or swiping down anywhere on the screen while the tag sheet is open now closes only the tags (swiping down with tags closed exits fullscreen); visible feed/gallery images also preload their full-resolution versions on dwell and `pointerdown` for instant fullscreen transitions.

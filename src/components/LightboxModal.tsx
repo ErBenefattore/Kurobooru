@@ -59,6 +59,8 @@ interface LightboxModalProps {
   highlightedTags?: ReadonlySet<string>;
   isArtistSubscribed?: boolean;
   onToggleSubscribeTag?: (tag: string) => void;
+  isDownloaded?: boolean;
+  onToggleDownload?: (post: BoardPost) => void;
 }
 
 const SOURCE_LABEL: Record<BoardSource, string> = {
@@ -101,6 +103,8 @@ export function LightboxModal({
   highlightedTags,
   isArtistSubscribed = false,
   onToggleSubscribeTag,
+  isDownloaded = false,
+  onToggleDownload,
 }: LightboxModalProps) {
   const [zoomed, setZoomed] = useState(false);
   const [localTagsOpen, setLocalTagsOpen] = useState(false);
@@ -610,6 +614,7 @@ export function LightboxModal({
       aria-label={`Post viewer: ${post.title}`}
       onClick={() => {
         if (tagsOpen) {
+          triggerHaptic('tap');
           setTagsOpen(false);
         } else {
           onClose();
@@ -642,6 +647,7 @@ export function LightboxModal({
         data-testid="lightbox-screen-shell"
         onClick={() => {
         if (tagsOpen) {
+          triggerHaptic('tap');
           setTagsOpen(false);
         } else {
           onClose();
@@ -701,6 +707,7 @@ export function LightboxModal({
                 <div
                   onClick={(e) => {
                     e.stopPropagation();
+                    triggerHaptic('tap');
                     setTagsOpen(false);
                   }}
                   className="absolute inset-0 z-20 bg-transparent"
@@ -713,15 +720,17 @@ export function LightboxModal({
               ref={imageStageRef}
               data-testid="foreground-image-stage"
               onClick={(e) => {
+                e.stopPropagation();
                 if (tagsOpen) {
-                  e.stopPropagation();
+                  lastTapRef.current = 0;
+                  triggerHaptic('tap');
                   setTagsOpen(false);
                   return;
                 }
                 const now = Date.now();
-                if (now - lastTapRef.current < 280) {
-                  e.stopPropagation();
+                if (now - lastTapRef.current < 320) {
                   lastTapRef.current = 0;
+                  triggerHaptic('tap');
                   if (zoomed) {
                     setAnimatedZoom(1, 0, 0);
                   } else {
@@ -730,12 +739,11 @@ export function LightboxModal({
                   return;
                 }
                 lastTapRef.current = now;
-                handleImageTap(e);
               }}
               title={
                 zoomed
-                  ? 'Tap to fit image'
-                  : 'Tap left side for previous, right side for next, or tap outside to close'
+                  ? 'Double-tap to fit image'
+                  : 'Double-tap to zoom, swipe left/right to navigate'
               }
               style={{
                 transform: 'translate3d(0px, 0px, 0) scale(1)',
@@ -756,35 +764,6 @@ export function LightboxModal({
                 containerClassName="bg-transparent"
                 className="block max-h-[88vh] max-w-[95vw] object-contain"
               />
-
-              {!zoomed && !isMobile && (
-                <>
-                  {hasPrev && (
-                    <button
-                      type="button"
-                      aria-label="Previous post"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (Date.now() - lastSwipeAtRef.current < 350) return;
-                        onNavigate(activeIndex - 1);
-                      }}
-                      className="absolute inset-y-0 left-0 w-1/2 cursor-w-resize bg-transparent focus-visible:outline-2 focus-visible:outline-offset-[-4px] focus-visible:outline-md-primary"
-                    />
-                  )}
-                  {hasNext && (
-                    <button
-                      type="button"
-                      aria-label="Next post"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (Date.now() - lastSwipeAtRef.current < 350) return;
-                        onNavigate(activeIndex + 1);
-                      }}
-                      className="absolute inset-y-0 right-0 w-1/2 cursor-e-resize bg-transparent focus-visible:outline-2 focus-visible:outline-offset-[-4px] focus-visible:outline-md-primary"
-                    />
-                  )}
-                </>
-              )}
             </div>
           )}
         </div>
@@ -928,21 +907,27 @@ export function LightboxModal({
           <button
             type="button"
             onClick={() => {
-              void downloadPostMedia(post).then((msg) => {
-                setDownloadFeedback(msg);
-                window.setTimeout(() => setDownloadFeedback(null), 2000);
-              });
+              if (onToggleDownload) {
+                onToggleDownload(post);
+              } else {
+                void downloadPostMedia(post);
+              }
             }}
-            aria-label="Save media to device"
-            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium text-md-on-surface hover:bg-md-surface-high hover:text-md-primary focus-visible:outline-2 focus-visible:outline-md-primary transition-colors"
+            aria-pressed={isDownloaded}
+            aria-label={isDownloaded ? 'Remove downloaded media' : 'Save media to device'}
+            className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-md-primary ${
+              isDownloaded
+                ? 'bg-md-primary-container text-md-on-primary-container'
+                : 'text-md-on-surface hover:bg-md-surface-high hover:text-md-primary'
+            }`}
           >
-            {downloadFeedback ? (
-              <Check className="h-3.5 w-3.5 text-md-primary" aria-hidden="true" />
+            {isDownloaded ? (
+              <Check className="h-3.5 w-3.5" aria-hidden="true" />
             ) : (
               <Download className="h-3.5 w-3.5" aria-hidden="true" />
             )}
             <span className="hidden sm:inline">
-              {downloadFeedback ? 'Saved' : 'Save'}
+              {isDownloaded ? 'Saved' : 'Save'}
             </span>
           </button>
 
@@ -970,6 +955,7 @@ export function LightboxModal({
             type="button"
             onClick={() => {
         if (tagsOpen) {
+          triggerHaptic('tap');
           setTagsOpen(false);
         } else {
           onClose();

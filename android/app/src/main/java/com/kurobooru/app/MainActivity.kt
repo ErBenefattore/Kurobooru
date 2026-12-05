@@ -484,9 +484,10 @@ class MainActivity : AppCompatActivity() {
                             values.clear()
                             values.put(MediaStore.MediaColumns.IS_PENDING, 0)
                             resolver.update(uri, values, null, null)
-                            runOnUiThread {
-                                Toast.makeText(this@MainActivity, "Saved to $relPath", Toast.LENGTH_SHORT).show()
-                            }
+                            getSharedPreferences("kurobooru_downloads", MODE_PRIVATE)
+                                .edit()
+                                .putString(safeName, uri.toString())
+                                .apply()
                             return@Thread
                         }
                     }
@@ -498,14 +499,27 @@ class MainActivity : AppCompatActivity() {
                         req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeName)
                         val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
                         dm.enqueue(req)
-                        Toast.makeText(this@MainActivity, "Downloading $safeName", Toast.LENGTH_SHORT).show()
                     }
                 } catch (_: Exception) {
-                    runOnUiThread {
-                        Toast.makeText(this@MainActivity, "Unable to save media", Toast.LENGTH_SHORT).show()
-                    }
                 }
             }.start()
+        }
+
+        @JavascriptInterface
+        fun removeMedia(filename: String): Boolean {
+            val safeName = filename.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { return false }
+            Thread {
+                try {
+                    val prefs = getSharedPreferences("kurobooru_downloads", MODE_PRIVATE)
+                    val uriStr = prefs.getString(safeName, null)
+                    if (!uriStr.isNullOrBlank()) {
+                        contentResolver.delete(Uri.parse(uriStr), null, null)
+                        prefs.edit().remove(safeName).apply()
+                    }
+                } catch (_: Exception) {
+                }
+            }.start()
+            return true
         }
 
         @JavascriptInterface
