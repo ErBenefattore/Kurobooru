@@ -16,6 +16,7 @@ import {
   GitBranch,
   Heart,
   Layers,
+  Rss,
   Share2,
   Tag,
   User,
@@ -56,6 +57,8 @@ interface LightboxModalProps {
   tagsDrawerOpen?: boolean;
   onTagsDrawerOpenChange?: (open: boolean) => void;
   highlightedTags?: ReadonlySet<string>;
+  isArtistSubscribed?: boolean;
+  onToggleSubscribeTag?: (tag: string) => void;
 }
 
 const SOURCE_LABEL: Record<BoardSource, string> = {
@@ -96,6 +99,8 @@ export function LightboxModal({
   tagsDrawerOpen,
   onTagsDrawerOpenChange,
   highlightedTags,
+  isArtistSubscribed = false,
+  onToggleSubscribeTag,
 }: LightboxModalProps) {
   const [zoomed, setZoomed] = useState(false);
   const [localTagsOpen, setLocalTagsOpen] = useState(false);
@@ -472,15 +477,25 @@ export function LightboxModal({
       if (dy > 14 && Math.abs(dy) > Math.abs(dx) * 1.25) {
         const clamped = Math.min(260, dy);
         dismissDragYRef.current = clamped;
-        if (shellRef.current) {
-          shellRef.current.style.transition = 'none';
-          shellRef.current.style.transform = `translate3d(0, ${clamped}px, 0) scale(${Math.max(0.88, 1 - clamped / 1400)})`;
-        }
-        if (backdropRef.current) {
-          backdropRef.current.style.opacity = String(Math.max(0.3, 1 - clamped / 340));
+        if (tagsOpen) {
+          if (tagsSheetRef.current) {
+            tagsSheetRef.current.style.transition = 'none';
+            tagsSheetRef.current.style.transform = `translate3d(0, ${clamped}px, 0)`;
+          }
+        } else {
+          if (shellRef.current) {
+            shellRef.current.style.transition = 'none';
+            shellRef.current.style.transform = `translate3d(0, ${clamped}px, 0) scale(${Math.max(0.88, 1 - clamped / 1400)})`;
+          }
+          if (backdropRef.current) {
+            backdropRef.current.style.opacity = String(Math.max(0.3, 1 - clamped / 340));
+          }
         }
       } else if (dy <= 0 && dismissDragYRef.current !== 0) {
         dismissDragYRef.current = 0;
+        if (tagsSheetRef.current) {
+          tagsSheetRef.current.style.transform = '';
+        }
         if (shellRef.current) {
           shellRef.current.style.transform = '';
         }
@@ -493,6 +508,10 @@ export function LightboxModal({
 
   const resetDismissDrag = () => {
     dismissDragYRef.current = 0;
+    if (tagsSheetRef.current) {
+      tagsSheetRef.current.style.transition = 'transform 180ms cubic-bezier(0.2, 0, 0, 1)';
+      tagsSheetRef.current.style.transform = '';
+    }
     if (shellRef.current) {
       shellRef.current.style.transition = 'transform 180ms cubic-bezier(0.2, 0, 0, 1)';
       shellRef.current.style.transform = '';
@@ -529,13 +548,20 @@ export function LightboxModal({
     const rawDy = touch.clientY - start.y;
     const elapsed = Date.now() - start.time;
 
-    // Swipe down outside tag sheet closes fullscreen cleanly
-    if (!rotatedLandscape && rawDy > 110 && Math.abs(rawDy) > Math.abs(rawDx) * 1.2) {
-      resetDismissDrag();
-      triggerHaptic('tap');
-      if (tagsOpen) setTagsOpen(false);
-      onClose();
-      return;
+    // Unified swipe-down: if tags are up, closes tags; if just media, closes fullscreen
+    if (!rotatedLandscape && rawDy > 55 && Math.abs(rawDy) > Math.abs(rawDx) * 1.15) {
+      if (tagsOpen) {
+        resetDismissDrag();
+        triggerHaptic('tap');
+        setTagsOpen(false);
+        return;
+      }
+      if (rawDy > 95) {
+        resetDismissDrag();
+        triggerHaptic('tap');
+        onClose();
+        return;
+      }
     }
     resetDismissDrag();
 
@@ -582,7 +608,13 @@ export function LightboxModal({
       data-testid="lightbox-dialog"
       data-orientation={rotatedLandscape ? 'landscape' : 'portrait'}
       aria-label={`Post viewer: ${post.title}`}
-      onClick={onClose}
+      onClick={() => {
+        if (tagsOpen) {
+          setTagsOpen(false);
+        } else {
+          onClose();
+        }
+      }}
       onMouseMove={
         !isMobile
           ? (e) => {
@@ -608,7 +640,13 @@ export function LightboxModal({
       <div
         ref={shellRef}
         data-testid="lightbox-screen-shell"
-        onClick={onClose}
+        onClick={() => {
+        if (tagsOpen) {
+          setTagsOpen(false);
+        } else {
+          onClose();
+        }
+      }}
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
@@ -642,22 +680,34 @@ export function LightboxModal({
           }`}
         >
           {isVideo && post.videoUrl ? (
-            <VideoPlayer
-              src={post.videoUrl}
-              poster={post.previewUrl}
-              fallbackPoster={post.thumbUrl}
-              title={post.title}
-              autoPlay
-              defaultQuality={defaultVideoQuality}
-              showMobileRotate={isMobile}
-              isLandscape={isMobileLandscape}
-              onToggleLandscape={handleToggleMobileLandscape}
-              className={
-                rotatedLandscape
-                  ? 'h-full w-full rounded-[16px] shadow-[0_28px_90px_rgba(0,0,0,0.88)] ring-1 ring-white/10'
-                  : 'h-full w-full rounded-none sm:h-[90dvh] sm:w-[min(96vw,1440px)] sm:rounded-[20px] shadow-[0_28px_90px_rgba(0,0,0,0.88)] sm:ring-1 sm:ring-white/10'
-              }
-            />
+            <div className="relative h-full w-full">
+              <VideoPlayer
+                src={post.videoUrl}
+                poster={post.previewUrl}
+                fallbackPoster={post.thumbUrl}
+                title={post.title}
+                autoPlay
+                defaultQuality={defaultVideoQuality}
+                showMobileRotate={isMobile}
+                isLandscape={isMobileLandscape}
+                onToggleLandscape={handleToggleMobileLandscape}
+                className={
+                  rotatedLandscape
+                    ? 'h-full w-full rounded-[16px] shadow-[0_28px_90px_rgba(0,0,0,0.88)] ring-1 ring-white/10'
+                    : 'h-full w-full rounded-none sm:h-[90dvh] sm:w-[min(96vw,1440px)] sm:rounded-[20px] shadow-[0_28px_90px_rgba(0,0,0,0.88)] sm:ring-1 sm:ring-white/10'
+                }
+              />
+              {tagsOpen && (
+                <div
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setTagsOpen(false);
+                  }}
+                  className="absolute inset-0 z-20 bg-transparent"
+                  aria-hidden="true"
+                />
+              )}
+            </div>
           ) : (
             <div
               ref={imageStageRef}
@@ -918,7 +968,13 @@ export function LightboxModal({
 
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => {
+        if (tagsOpen) {
+          setTagsOpen(false);
+        } else {
+          onClose();
+        }
+      }}
             aria-label="Close viewer"
             className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-md-surface-high text-md-on-surface hover:bg-md-primary-container hover:text-md-on-primary-container focus-visible:outline-2 focus-visible:outline-md-primary transition-colors"
           >
@@ -1008,21 +1064,42 @@ export function LightboxModal({
 
             <div className="mb-3 flex flex-wrap items-center gap-1.5">
               {(post.author || post.categorizedTags?.artists?.[0]) && onSearchQuery && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const artistTag =
-                      post.categorizedTags?.artists?.[0] ||
-                      post.author!.trim().replace(/\s+/g, '_');
-                    setTagsOpen(false);
-                    onClose();
-                    onSearchQuery(artistTag);
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-sky-500/15 px-3 py-1 text-xs font-medium text-sky-300 hover:bg-sky-500/25"
-                >
-                  <User className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>More by {post.author || post.categorizedTags?.artists?.[0]}</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const artistTag =
+                        post.categorizedTags?.artists?.[0] ||
+                        post.author!.trim().replace(/\s+/g, '_');
+                      setTagsOpen(false);
+                      onClose();
+                      onSearchQuery(artistTag);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-sky-500/15 px-3 py-1 text-xs font-medium text-sky-300 hover:bg-sky-500/25"
+                  >
+                    <User className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>More by {post.author || post.categorizedTags?.artists?.[0]}</span>
+                  </button>
+                  {onToggleSubscribeTag && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const artistTag =
+                          post.categorizedTags?.artists?.[0] ||
+                          post.author!.trim().replace(/\s+/g, '_');
+                        onToggleSubscribeTag(artistTag);
+                      }}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                        isArtistSubscribed
+                          ? 'bg-md-primary-container text-md-on-primary-container'
+                          : 'bg-md-surface-high text-md-on-surface hover:bg-md-surface-highest'
+                      }`}
+                    >
+                      <Rss className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{isArtistSubscribed ? 'Following' : 'Follow'}</span>
+                    </button>
+                  )}
+                </>
               )}
               {post.poolIds?.map((poolId) => (
                 <button

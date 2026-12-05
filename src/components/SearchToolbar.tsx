@@ -21,6 +21,7 @@ import {
   Minus,
   Plus,
   Rows3,
+  Rss,
   Search,
   Shuffle,
   TrendingUp,
@@ -78,6 +79,8 @@ interface SearchToolbarProps {
   onChangeMediaFilter?: (filter: MediaFilter) => void;
   minScore?: MinScoreFilter;
   onChangeMinScore?: (score: MinScoreFilter) => void;
+  isSubscribed?: boolean;
+  onToggleSubscribe?: (query: string) => void;
 }
 
 const SOURCE_NAME: Record<SourceFilter, string> = {
@@ -107,10 +110,10 @@ const SORT_OPTIONS: Array<{
   label: string;
   icon: typeof Clock;
 }> = [
-  { id: 'recent', label: 'Most Recent', icon: Clock },
-  { id: 'score', label: 'Top Score', icon: TrendingUp },
+  { id: 'recent', label: 'Recent', icon: Clock },
+  { id: 'score', label: 'Score', icon: TrendingUp },
   { id: 'popular', label: 'Popular', icon: Flame },
-  { id: 'views', label: 'Most Views', icon: Eye },
+  { id: 'views', label: 'Views', icon: Eye },
   { id: 'oldest', label: 'Oldest', icon: History },
   { id: 'random', label: 'Random', icon: Shuffle },
 ];
@@ -154,6 +157,8 @@ export function SearchToolbar({
   onChangeMediaFilter,
   minScore = 0,
   onChangeMinScore,
+  isSubscribed = false,
+  onToggleSubscribe,
 }: SearchToolbarProps) {
   const tokens = parseTagQuery(activeQuery);
   const failedSources = sourceStatuses.filter((s) => !s.ok);
@@ -493,6 +498,25 @@ export function SearchToolbar({
                     className="h-8 min-w-[100px] flex-1 bg-transparent text-base text-md-on-surface placeholder:text-md-outline focus:outline-none sm:min-w-[140px] sm:text-sm"
                   />
 
+                  {activeQuery.trim() && onToggleSubscribe && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleSubscribe(activeQuery.trim());
+                      }}
+                      aria-label={isSubscribed ? 'Unfollow tag' : 'Follow tag'}
+                      title={isSubscribed ? 'Following' : 'Follow tag'}
+                      className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-md-primary ${
+                        isSubscribed
+                          ? 'text-md-primary hover:bg-md-surface-highest'
+                          : 'text-md-on-surface-variant hover:bg-md-surface-highest hover:text-md-on-surface'
+                      }`}
+                    >
+                      <Rss className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+
                   {activeQuery.trim() && onToggleSaveSearch && (
                     <button
                       type="button"
@@ -748,11 +772,11 @@ export function SearchToolbar({
             </form>
           </div>
 
-          {/* Sort Filter Dropdown + Gallery/Feed Segmented Control */}
-          <div className="flex flex-wrap items-center justify-between gap-2 sm:justify-end lg:pt-1">
+          {/* Single-line Compact Controls: Sort + Media + Score + Gallery/Feed */}
+          <div className="flex flex-nowrap items-center gap-1.5 lg:pt-1">
             {/* Sort Filter */}
             {!showFavourites && (
-              <div ref={sortWrapperRef} className="relative">
+              <div ref={sortWrapperRef} className="relative shrink-0">
                 <button
                   type="button"
                   data-testid="sort-filter-trigger"
@@ -760,7 +784,7 @@ export function SearchToolbar({
                   aria-expanded={sortMenuOpen}
                   aria-label={`Sort posts (current: ${activeSortMeta.label})`}
                   onClick={() => setSortMenuOpen((o) => !o)}
-                  className="inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-md-outline-variant bg-md-surface-low px-3 text-xs font-medium text-md-on-surface hover:bg-md-surface-high focus-visible:outline-2 focus-visible:outline-md-primary transition-colors sm:h-10 sm:gap-2 sm:px-3.5"
+                  className="inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-md-outline-variant bg-md-surface-low px-2.5 text-[11px] font-medium text-md-on-surface hover:bg-md-surface-high focus-visible:outline-2 focus-visible:outline-md-primary transition-colors sm:h-9 sm:px-3 sm:text-xs"
                 >
                   <ArrowDownWideNarrow
                     className="h-3.5 w-3.5 text-md-primary"
@@ -768,7 +792,7 @@ export function SearchToolbar({
                   />
                   <span>{activeSortMeta.label}</span>
                   <ChevronDown
-                    className={`h-3.5 w-3.5 text-md-on-surface-variant transition-transform duration-150 ${
+                    className={`h-3 w-3 text-md-on-surface-variant transition-transform duration-150 ${
                       sortMenuOpen ? 'rotate-180' : ''
                     }`}
                     aria-hidden="true"
@@ -780,7 +804,7 @@ export function SearchToolbar({
                     role="menu"
                     data-testid="sort-filter-menu"
                     aria-label="Sort order"
-                    className="m3-stage-in absolute top-full left-0 z-40 mt-2 w-48 max-w-[calc(100vw-1.5rem)] overflow-hidden rounded-[20px] border border-md-outline-variant/60 bg-md-surface-container p-1.5 shadow-[0_16px_42px_rgba(0,0,0,0.72)] backdrop-blur-xl sm:right-0 sm:left-auto"
+                    className="m3-stage-in absolute top-full left-0 z-40 mt-2 w-44 max-w-[calc(100vw-1.5rem)] overflow-hidden rounded-[20px] border border-md-outline-variant/60 bg-md-surface-container p-1.5 shadow-[0_16px_42px_rgba(0,0,0,0.72)] sm:right-0 sm:left-auto"
                   >
                     {SORT_OPTIONS.map((opt) => {
                       const Icon = opt.icon;
@@ -817,97 +841,91 @@ export function SearchToolbar({
               </div>
             )}
 
-            {/* Quick Media & Score Filters */}
+            {/* Compact Media & Score Cycling Pills */}
             {onChangeMediaFilter && (
-              <div className="kuro-hide-scrollbar flex w-full items-center gap-1.5 overflow-x-auto pt-0.5 sm:w-auto">
-                {(['all', 'image', 'video', 'gif'] as MediaFilter[]).map((mf) => (
-                  <button
-                    key={mf}
-                    type="button"
-                    onClick={() => onChangeMediaFilter(mf)}
-                    className={`h-8 shrink-0 rounded-full px-2.5 text-[11px] font-medium capitalize transition-colors ${
-                      mediaFilter === mf
-                        ? 'bg-md-primary-container text-md-on-primary-container'
-                        : 'bg-md-surface-low text-md-on-surface-variant hover:bg-md-surface-high'
-                    }`}
-                  >
-                    {mf === 'all' ? 'All Media' : mf === 'gif' ? 'GIFs' : `${mf}s`}
-                  </button>
-                ))}
-                {onChangeMinScore && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const order: MinScoreFilter[] = [0, 25, 50, 100];
-                      const next = order[(order.indexOf(minScore) + 1) % order.length];
-                      onChangeMinScore(next);
-                    }}
-                    className={`h-8 shrink-0 rounded-full px-2.5 font-mono text-[11px] font-medium transition-colors ${
-                      minScore > 0
-                        ? 'bg-md-primary-container text-md-on-primary-container'
-                        : 'bg-md-surface-low text-md-on-surface-variant hover:bg-md-surface-high'
-                    }`}
-                  >
-                    {minScore > 0 ? `Score ${minScore}+` : 'Score: Any'}
-                  </button>
-                )}
-              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const order: MediaFilter[] = ['all', 'image', 'video', 'gif'];
+                  const next = order[(order.indexOf(mediaFilter) + 1) % order.length];
+                  onChangeMediaFilter(next);
+                }}
+                aria-label={`Media filter: ${mediaFilter}`}
+                className={`h-8 shrink-0 whitespace-nowrap rounded-full border px-2.5 text-[11px] font-medium transition-colors sm:h-9 sm:px-3 sm:text-xs ${
+                  mediaFilter !== 'all'
+                    ? 'border-md-primary/60 bg-md-primary-container text-md-on-primary-container'
+                    : 'border-md-outline-variant bg-md-surface-low text-md-on-surface-variant hover:bg-md-surface-high'
+                }`}
+              >
+                {mediaFilter === 'all'
+                  ? 'All'
+                  : mediaFilter === 'gif'
+                    ? 'GIFs'
+                    : mediaFilter === 'image'
+                      ? 'Images'
+                      : 'Videos'}
+              </button>
+            )}
+
+            {onChangeMinScore && (
+              <button
+                type="button"
+                onClick={() => {
+                  const order: MinScoreFilter[] = [0, 25, 50, 100];
+                  const next = order[(order.indexOf(minScore) + 1) % order.length];
+                  onChangeMinScore(next);
+                }}
+                aria-label={`Minimum score: ${minScore > 0 ? `${minScore}+` : 'Any'}`}
+                className={`h-8 shrink-0 whitespace-nowrap rounded-full border px-2.5 font-mono text-[11px] font-medium transition-colors sm:h-9 sm:px-3 sm:text-xs ${
+                  minScore > 0
+                    ? 'border-md-primary/60 bg-md-primary-container text-md-on-primary-container'
+                    : 'border-md-outline-variant bg-md-surface-low text-md-on-surface-variant hover:bg-md-surface-high'
+                }`}
+              >
+                {minScore > 0 ? `${minScore}+` : 'Score'}
+              </button>
             )}
 
             {/* Layout View Mode Segmented Control */}
             <div
               role="group"
               aria-label="Layout view mode"
-              className="inline-flex h-9 shrink-0 overflow-hidden rounded-full border border-md-outline-variant bg-md-surface-low sm:h-10"
+              className="ml-auto inline-flex h-8 shrink-0 overflow-hidden rounded-full border border-md-outline-variant bg-md-surface-low sm:h-9"
             >
               <button
                 type="button"
+                aria-label="Gallery view"
                 aria-pressed={viewMode === 'gallery'}
                 onClick={() => onChangeViewMode('gallery')}
-                className={`inline-flex h-full shrink-0 items-center gap-1.5 whitespace-nowrap border-r border-md-outline-variant px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-md-primary sm:px-4 ${
+                className={`inline-flex h-full shrink-0 items-center gap-1 whitespace-nowrap border-r border-md-outline-variant px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-md-primary sm:px-3 ${
                   viewMode === 'gallery'
                     ? 'bg-md-secondary-container text-md-on-secondary-container'
                     : 'text-md-on-surface-variant hover:bg-md-on-surface/[0.08]'
                 }`}
               >
-                {viewMode === 'gallery' ? (
-                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                ) : (
-                  <LayoutGrid className="h-3.5 w-3.5" aria-hidden="true" />
-                )}
-                <span>Gallery</span>
+                <LayoutGrid className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Gallery</span>
               </button>
               <button
                 type="button"
+                aria-label="Feed view"
                 aria-pressed={viewMode === 'feed'}
                 onClick={() => onChangeViewMode('feed')}
-                className={`inline-flex h-full shrink-0 items-center gap-1.5 whitespace-nowrap px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-md-primary sm:px-4 ${
+                className={`inline-flex h-full shrink-0 items-center gap-1 whitespace-nowrap px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-md-primary sm:px-3 ${
                   viewMode === 'feed'
                     ? 'bg-md-secondary-container text-md-on-secondary-container'
                     : 'text-md-on-surface-variant hover:bg-md-on-surface/[0.08]'
                 }`}
               >
-                {viewMode === 'feed' ? (
-                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                ) : (
-                  <Rows3 className="h-3.5 w-3.5" aria-hidden="true" />
-                )}
-                <span>Feed</span>
+                <Rows3 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Feed</span>
               </button>
             </div>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-md-on-surface-variant sm:text-xs">
-          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
-            <span className="truncate">
-              {showFavourites
-                ? `Saved Favourites (${SOURCE_NAME[activeSource]})`
-                : SOURCE_DISPLAY[activeSource]}
-            </span>
-          </div>
-
-          {!showFavourites && failedSources.length > 0 && (
+        {!showFavourites && failedSources.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-md-on-surface-variant sm:text-xs">
             <div className="flex flex-wrap items-center gap-2 text-xs text-md-error">
               <span>
                 {failedSources
@@ -939,8 +957,8 @@ export function SearchToolbar({
                   </button>
                 )}
             </div>
-          )}
-        </div>
+          </div>
+        )}
       </div>
     </section>
   );

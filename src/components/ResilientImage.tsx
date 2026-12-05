@@ -220,6 +220,36 @@ export const ResilientImage = memo(function ResilientImage({
     };
   }, []);
 
+  // Automatically preload full-resolution image for fullscreen when card dwells in viewport
+  useEffect(() => {
+    if (!loaded || !onPrefetch) return;
+    const node = containerRef.current;
+    if (!node || typeof IntersectionObserver === 'undefined') return;
+    let dwellTimer: number | null = null;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          if (dwellTimer === null) {
+            dwellTimer = window.setTimeout(() => {
+              dwellTimer = null;
+              onPrefetch();
+              observer.disconnect();
+            }, 180);
+          }
+        } else if (dwellTimer !== null) {
+          window.clearTimeout(dwellTimer);
+          dwellTimer = null;
+        }
+      },
+      { threshold: 0.25 }
+    );
+    observer.observe(node);
+    return () => {
+      if (dwellTimer !== null) window.clearTimeout(dwellTimer);
+      observer.disconnect();
+    };
+  }, [loaded, onPrefetch]);
+
   const releaseUpgradeSlot = () => {
     releaseSlotRef.current?.();
     releaseSlotRef.current = null;
@@ -395,6 +425,7 @@ export const ResilientImage = memo(function ResilientImage({
       <button
         type="button"
         onClick={onImageClick}
+        onPointerDown={() => onPrefetch?.()}
         onMouseEnter={schedulePrefetch}
         onMouseLeave={cancelPrefetch}
         onFocus={onPrefetch}

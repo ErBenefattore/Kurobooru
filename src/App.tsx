@@ -13,6 +13,8 @@ import {
   Heart,
   KeyRound,
   Loader2,
+  Plus,
+  Rss,
   Trash2,
   X,
 } from 'lucide-react';
@@ -34,6 +36,7 @@ import type {
   SourceFilter,
   SourceStatus,
   TagActionType,
+  TagSubscription,
   VideoQualityPreference,
   ViewMode,
 } from './types/post';
@@ -82,13 +85,17 @@ import {
   loadCollections,
   loadRecentSearches,
   loadSavedSearches,
+  loadSubscriptions,
   parseBackupPayload,
   recordRecentSearch,
   removeRecentSearch,
+  removeSubscription,
   saveCollections,
   saveRecentSearches,
   saveSavedSearches,
+  saveSubscriptions,
   toggleSavedSearch,
+  toggleSubscription,
   triggerJsonDownload,
   type GithubReleaseUpdate,
 } from './utils/userData';
@@ -365,6 +372,12 @@ export default function App() {
   const [newCollectionName, setNewCollectionName] = useState('');
   const [savedSearches, setSavedSearches] = useState<SavedSearch[]>(loadSavedSearches);
   const [recentSearches, setRecentSearches] = useState<string[]>(loadRecentSearches);
+  const [subscriptions, setSubscriptions] = useState<TagSubscription[]>(loadSubscriptions);
+  const [showFollowingView, setShowFollowingView] = useState(false);
+  const [activeSubscriptionTag, setActiveSubscriptionTag] = useState<string | null>(null);
+  const [newSubTag, setNewSubTag] = useState('');
+  const [followingPosts, setFollowingPosts] = useState<BoardPost[]>([]);
+  const [isFollowingLoading, setIsFollowingLoading] = useState(false);
   const [mediaFilter, setMediaFilter] = useState<MediaFilter>('all');
   const [minScore, setMinScore] = useState<MinScoreFilter>(0);
   const [lightboxTagsOpen, setLightboxTagsOpen] = useState(false);
@@ -524,6 +537,10 @@ export default function App() {
   useEffect(() => {
     saveRecentSearches(recentSearches);
   }, [recentSearches]);
+
+  useEffect(() => {
+    saveSubscriptions(subscriptions);
+  }, [subscriptions]);
 
   useEffect(() => {
     window.KurobooruNative?.setPrivacyMode?.(settings.privacyMode);
@@ -822,6 +839,73 @@ export default function App() {
     loadPosts,
   ]);
 
+  useEffect(() => {
+    if (!showFollowingView) return;
+    const tagsToFetch = activeSubscriptionTag
+      ? [activeSubscriptionTag]
+      : subscriptions.slice(0, 8).map((s) => s.tag);
+    if (tagsToFetch.length === 0) {
+      setFollowingPosts([]);
+      setIsFollowingLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setIsFollowingLoading(true);
+    void Promise.all(
+      tagsToFetch.map(async (tag) => {
+        try {
+          const params = new URLSearchParams({
+            source: activeSource,
+            tags: tag,
+            page: '1',
+            sort: sortOrder,
+            blockAi: '0',
+            ratings: ratingsParam,
+          });
+          const res = await fetch(`/api/posts?${params.toString()}`, {
+            signal: controller.signal,
+            headers: buildAuthHeaders(siteAuthRef.current),
+          });
+          if (!res.ok) return [] as BoardPost[];
+          const data = (await res.json()) as PostsResponse;
+          return data.posts || [];
+        } catch {
+          return [] as BoardPost[];
+        }
+      })
+    )
+      .then((lists) => {
+        if (controller.signal.aborted) return;
+        const merged: BoardPost[] = [];
+        const seen = new Set<string>();
+        const maxLen = Math.max(0, ...lists.map((l) => l.length));
+        for (let i = 0; i < maxLen; i++) {
+          for (const list of lists) {
+            const p = list[i];
+            if (p && !seen.has(p.uid)) {
+              seen.add(p.uid);
+              merged.push(p);
+            }
+          }
+        }
+        setFollowingPosts(merged);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setIsFollowingLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [
+    showFollowingView,
+    activeSubscriptionTag,
+    subscriptions,
+    activeSource,
+    sortOrder,
+    ratingsParam,
+    authRevision,
+  ]);
+
   const visiblePosts = useMemo(() => {
     const siteFiltered = filterPostsBySiteBlacklists(
       posts,
@@ -854,8 +938,10 @@ export default function App() {
   const displayedPosts = useMemo(() => {
     const base = showFavouritesView
       ? filterFavourites(favourites, activeSource, activeQuery, activeCollectionId)
-      : visiblePosts;
-    if (!showFavouritesView) return base;
+      : showFollowingView
+        ? followingPosts
+        : visiblePosts;
+    if (!showFavouritesView && !showFollowingView) return base;
     return base.filter((p) => {
       if (mediaFilter === 'video' && p.mediaType !== 'video') return false;
       if (mediaFilter === 'gif' && !p.isAnimatedGif) return false;
@@ -869,6 +955,8 @@ export default function App() {
     });
   }, [
     showFavouritesView,
+    showFollowingView,
+    followingPosts,
     favourites,
     activeSource,
     activeQuery,
@@ -1188,6 +1276,7 @@ export default function App() {
     stickySearchOpen,
     settingsOpen,
     showFavouritesView,
+    showFollowingView,
   });
   backStateRef.current = {
     lightboxIndex,
@@ -1196,9 +1285,10 @@ export default function App() {
     stickySearchOpen,
     settingsOpen,
     showFavouritesView,
+    showFollowingView,
   };
 
-  // Unified Android hardware/gesture Back handler: overlays -> settings -> favourites -> nested tag search history
+  // Unified Android hardware/gesture Back handler: overlays -> settings -> favourites -> following -> nested tag search history
   useEffect(() => {
     window.__kurobooruHandleBack = () => {
       const st = backStateRef.current;
@@ -1224,6 +1314,10 @@ export default function App() {
       }
       if (st.showFavouritesView) {
         setShowFavouritesView(false);
+        return true;
+      }
+      if (st.showFollowingView) {
+        setShowFollowingView(false);
         return true;
       }
       if (queryHistoryRef.current.length > 0) {
@@ -1440,12 +1534,13 @@ export default function App() {
       collections,
       savedSearches,
       recentSearches,
+      subscriptions,
     });
     triggerJsonDownload(
       `kurobooru-backup-${new Date().toISOString().slice(0, 10)}.json`,
       payload
     );
-  }, [settings, favourites, collections, savedSearches, recentSearches]);
+  }, [settings, favourites, collections, savedSearches, recentSearches, subscriptions]);
 
   const handleImportBackup = useCallback((rawJson: string): boolean => {
     const parsed = parseBackupPayload(rawJson);
@@ -1464,6 +1559,9 @@ export default function App() {
     }
     if (parsed.recentSearches) {
       setRecentSearches(parsed.recentSearches);
+    }
+    if (parsed.subscriptions) {
+      setSubscriptions(parsed.subscriptions);
     }
     return true;
   }, []);
@@ -1531,7 +1629,23 @@ export default function App() {
           showFavourites={showFavouritesView}
           favouritesCount={favourites.length}
           onToggleFavourites={() => {
-            setShowFavouritesView((prev) => !prev);
+            setShowFavouritesView((prev) => {
+              const next = !prev;
+              if (next) setShowFollowingView(false);
+              return next;
+            });
+            setLightboxIndex(null);
+            setTagMenu(null);
+            setStickySearchOpen(false);
+          }}
+          showFollowing={showFollowingView}
+          subscriptionsCount={subscriptions.length}
+          onToggleFollowing={() => {
+            setShowFollowingView((prev) => {
+              const next = !prev;
+              if (next) setShowFavouritesView(false);
+              return next;
+            });
             setLightboxIndex(null);
             setTagMenu(null);
             setStickySearchOpen(false);
@@ -1596,6 +1710,15 @@ export default function App() {
           onChangeMediaFilter={setMediaFilter}
           minScore={minScore}
           onChangeMinScore={setMinScore}
+          isSubscribed={Boolean(
+            activeQuery.trim() &&
+              subscriptions.some(
+                (s) => s.tag.toLowerCase() === activeQuery.trim().toLowerCase()
+              )
+          )}
+          onToggleSubscribe={(q) =>
+            setSubscriptions((prev) => toggleSubscription(prev, q))
+          }
         />
 
         {updateInfo && !updateBannerDismissed && (
@@ -1623,6 +1746,75 @@ export default function App() {
                 </button>
               </div>
             </div>
+          </div>
+        )}
+
+        {showFollowingView && (
+          <div className="mx-auto mt-3 flex max-w-[1440px] flex-wrap items-center gap-2 px-3 sm:px-6">
+            <button
+              type="button"
+              onClick={() => setActiveSubscriptionTag(null)}
+              className={`h-8 rounded-full px-3 text-xs font-medium transition-colors ${
+                activeSubscriptionTag === null
+                  ? 'bg-md-primary-container text-md-on-primary-container'
+                  : 'bg-md-surface-low text-md-on-surface-variant hover:bg-md-surface-high'
+              }`}
+            >
+              All Following ({subscriptions.length})
+            </button>
+            {subscriptions.map((sub) => (
+              <div key={sub.id} className="inline-flex items-center">
+                <button
+                  type="button"
+                  onClick={() => setActiveSubscriptionTag(sub.tag)}
+                  className={`h-8 rounded-l-full pl-3 pr-2 font-mono text-xs font-medium transition-colors ${
+                    activeSubscriptionTag === sub.tag
+                      ? 'bg-md-primary-container text-md-on-primary-container'
+                      : 'bg-md-surface-low text-md-on-surface-variant hover:bg-md-surface-high'
+                  }`}
+                >
+                  {sub.tag}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSubscriptions((prev) => removeSubscription(prev, sub.id));
+                    if (activeSubscriptionTag === sub.tag) {
+                      setActiveSubscriptionTag(null);
+                    }
+                  }}
+                  aria-label={`Unfollow ${sub.tag}`}
+                  className="flex h-8 w-7 items-center justify-center rounded-r-full bg-md-surface-low text-md-on-surface-variant hover:bg-md-error-container hover:text-md-on-error-container"
+                >
+                  <X className="h-3 w-3" aria-hidden="true" />
+                </button>
+              </div>
+            ))}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!newSubTag.trim()) return;
+                setSubscriptions((prev) => toggleSubscription(prev, newSubTag));
+                setNewSubTag('');
+              }}
+              className="inline-flex items-center gap-1"
+            >
+              <input
+                type="text"
+                value={newSubTag}
+                onChange={(e) => setNewSubTag(e.target.value)}
+                placeholder="Follow tag/artist…"
+                maxLength={64}
+                className="h-8 w-36 rounded-full border border-md-outline-variant bg-md-surface-low px-3 text-xs text-md-on-surface placeholder:text-md-outline focus:border-md-primary focus:outline-none"
+              />
+              <button
+                type="submit"
+                aria-label="Follow tag"
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-md-surface-high text-md-primary hover:bg-md-surface-highest"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </form>
           </div>
         )}
 
@@ -1750,6 +1942,20 @@ export default function App() {
                 </div>
               </div>
             )}
+
+          {showFollowingView && !isFollowingLoading && displayedPosts.length === 0 && (
+            <div className="mx-auto flex max-w-md flex-col items-center justify-center px-6 py-20 text-center">
+              <div className="flex h-14 w-14 items-center justify-center rounded-full bg-md-primary-container/40 text-md-primary">
+                <Rss className="h-6 w-6" aria-hidden="true" />
+              </div>
+              <h1 className="font-display mt-4 text-lg font-semibold text-md-on-surface">
+                No followed tags yet
+              </h1>
+              <p className="mt-1.5 text-sm text-md-on-surface-variant">
+                Follow artists or tags from the search bar or fullscreen tag drawer to build your personal feed.
+              </p>
+            </div>
+          )}
 
           {showFavouritesView && displayedPosts.length === 0 && (
             <div
@@ -1941,6 +2147,22 @@ export default function App() {
         tagsDrawerOpen={lightboxTagsOpen}
         onTagsDrawerOpenChange={setLightboxTagsOpen}
         highlightedTags={highlightedTags}
+        isArtistSubscribed={Boolean(
+          lightboxIndex !== null &&
+            displayedPosts[lightboxIndex] &&
+            (displayedPosts[lightboxIndex].author ||
+              displayedPosts[lightboxIndex].categorizedTags?.artists?.[0]) &&
+            subscriptions.some((s) => {
+              const post = displayedPosts[lightboxIndex];
+              const artistTag =
+                post.categorizedTags?.artists?.[0] ||
+                post.author!.trim().replace(/\s+/g, '_');
+              return s.tag.toLowerCase() === artistTag.toLowerCase();
+            })
+        )}
+        onToggleSubscribeTag={(tag) =>
+          setSubscriptions((prev) => toggleSubscription(prev, tag))
+        }
       />
 
       <TagActionMenu

@@ -6,6 +6,7 @@ import {
   Heart,
   Play,
   RefreshCw,
+  Rss,
   Search,
   Settings,
 } from 'lucide-react';
@@ -21,6 +22,9 @@ interface HeaderProps {
   showFavourites: boolean;
   favouritesCount: number;
   onToggleFavourites: () => void;
+  showFollowing?: boolean;
+  subscriptionsCount?: number;
+  onToggleFollowing?: () => void;
   isLoading: boolean;
   showSearchTrigger?: boolean;
   searchDrawerOpen?: boolean;
@@ -106,6 +110,9 @@ export function Header({
   showFavourites,
   favouritesCount,
   onToggleFavourites,
+  showFollowing = false,
+  subscriptionsCount = 0,
+  onToggleFollowing,
   isLoading,
   showSearchTrigger = false,
   searchDrawerOpen = false,
@@ -264,6 +271,7 @@ export function Header({
               type="button"
               onClick={() => {
                 if (showFavourites) onToggleFavourites();
+                if (showFollowing && onToggleFollowing) onToggleFollowing();
                 onSelectSource('all');
               }}
               className="font-display block truncate text-left text-base font-semibold tracking-tight text-md-on-surface hover:text-md-primary focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-md-primary transition-colors sm:text-xl"
@@ -273,7 +281,9 @@ export function Header({
             <p className="truncate text-[11px] leading-tight text-md-on-surface-variant">
               {showFavourites
                 ? `Favourites · ${currentSite.label}`
-                : `${currentSite.label} · ${currentSite.domain}`}
+                : showFollowing
+                  ? `Following · ${currentSite.label}`
+                  : `${currentSite.label} · ${currentSite.domain}`}
             </p>
           </div>
         </div>
@@ -301,6 +311,33 @@ export function Header({
                   aria-hidden="true"
                   className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-md-primary"
                 />
+              )}
+            </button>
+          )}
+
+          {onToggleFollowing && (
+            <button
+              type="button"
+              data-testid="following-toggle-button"
+              onClick={onToggleFollowing}
+              aria-pressed={showFollowing}
+              aria-label={
+                showFollowing
+                  ? 'Exit following feed'
+                  : `View following feed (${subscriptionsCount})`
+              }
+              className={`relative inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-md-primary sm:h-10 sm:px-3.5 ${
+                showFollowing
+                  ? 'border-md-primary/70 bg-md-primary-container text-md-on-primary-container'
+                  : 'border-md-outline-variant/60 bg-md-surface-container text-md-on-surface-variant hover:bg-md-surface-high hover:text-md-on-surface'
+              }`}
+            >
+              <Rss className="h-4 w-4" aria-hidden="true" />
+              <span className="hidden md:inline">Following</span>
+              {showFollowing && subscriptionsCount > 0 && (
+                <span className="font-mono text-[11px] tabular-nums">
+                  {subscriptionsCount}
+                </span>
               )}
             </button>
           )}

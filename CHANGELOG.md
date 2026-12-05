@@ -4,6 +4,11 @@ All notable changes and downloadable Android APK builds of **Kurobooru** are doc
 
 ---
 
+## v1.3.2 (versionCode 20)
+- **Subscription ("Following") Feed:** Follow favorite artists and tag queries from the search bar or fullscreen tag drawer, and browse a dedicated **Following** feed in the header.
+- **Unified Fullscreen Tag Dismissal & Seamless Preloading:** Tapping or swiping down anywhere on the screen while the tag sheet is open now closes only the tags (swiping down with tags closed exits fullscreen); visible feed/gallery images also preload their full-resolution versions on dwell and `pointerdown` for instant fullscreen transitions.
+- **Single-Line Compact Top Controls:** Condensed Sort, Media filter, Score filter, and Gallery/Feed view into one sleek horizontal row.
+
 ## v1.3.1 (versionCode 19)
 - **120fps Fullscreen Gestures & Responsiveness:** Removed full-screen `backdrop-blur-md` GPU thrashing, switched swipe-down dismiss to zero-rerender direct DOM transforms, deferred background scroll sync by 120ms so fullscreen swipes paint instantly, and moved Android cache-size measurement off the main thread.
 - **Major Image Rendering Speedup:** Added in-process Android `shouldInterceptRequest` `/api/image` interception (bypassing WebView's 6-socket HTTP/1.1 loopback bottleneck), a 96 MB OkHttp disk cache + 48 MB RAM LRU cache, 384 KB progressive streaming, and instant synchronous reveal for non-staged images.

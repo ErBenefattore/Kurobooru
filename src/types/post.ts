@@ -28,6 +28,12 @@ export interface FavouriteCollection {
   createdAt: number;
 }
 
+export interface TagSubscription {
+  id: string;
+  tag: string;
+  createdAt: number;
+}
+
 export type SortOrder =
   | 'recent'
   | 'score'

@@ -4,18 +4,21 @@ import type {
   FavouriteCollection,
   SavedSearch,
   SourceFilter,
+  TagSubscription,
 } from '../types/post';
 import type { FavouritePost } from './favourites';
 import { resolveDirectCdnImageUrl } from './authHeader';
 
-export const APP_VERSION = '1.3.1';
+export const APP_VERSION = '1.3.2';
 
 const SAVED_SEARCHES_KEY = 'kurobooru_saved_searches_v1';
 const RECENT_SEARCHES_KEY = 'kurobooru_recent_searches_v1';
 const COLLECTIONS_KEY = 'kurobooru_collections_v1';
+const SUBSCRIPTIONS_KEY = 'kurobooru_subscriptions_v1';
 const MAX_SAVED_SEARCHES = 40;
 const MAX_RECENT_SEARCHES = 15;
 const MAX_COLLECTIONS = 24;
+const MAX_SUBSCRIPTIONS = 40;
 
 export function loadSavedSearches(): SavedSearch[] {
   if (typeof window === 'undefined') return [];
@@ -168,6 +171,66 @@ export function deleteCollection(
   return items.filter((c) => c.id !== id);
 }
 
+export function loadSubscriptions(): TagSubscription[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(SUBSCRIPTIONS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is TagSubscription =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof item.id === 'string' &&
+          typeof item.tag === 'string'
+      )
+      .slice(0, MAX_SUBSCRIPTIONS);
+  } catch {
+    return [];
+  }
+}
+
+export function saveSubscriptions(items: TagSubscription[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      SUBSCRIPTIONS_KEY,
+      JSON.stringify(items.slice(0, MAX_SUBSCRIPTIONS))
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function toggleSubscription(
+  items: TagSubscription[],
+  rawTag: string
+): TagSubscription[] {
+  const trimmed = rawTag.trim();
+  if (!trimmed) return items;
+  const existing = items.find(
+    (s) => s.tag.toLowerCase() === trimmed.toLowerCase()
+  );
+  if (existing) {
+    return items.filter((s) => s.id !== existing.id);
+  }
+  const entry: TagSubscription = {
+    id: `sub_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    tag: trimmed,
+    createdAt: Date.now(),
+  };
+  return [entry, ...items].slice(0, MAX_SUBSCRIPTIONS);
+}
+
+export function removeSubscription(
+  items: TagSubscription[],
+  id: string
+): TagSubscription[] {
+  return items.filter((s) => s.id !== id);
+}
+
 export interface KurobooruBackupPayload {
   version: number;
   exportedAt: string;
@@ -176,6 +239,7 @@ export interface KurobooruBackupPayload {
   collections?: FavouriteCollection[];
   savedSearches?: SavedSearch[];
   recentSearches?: string[];
+  subscriptions?: TagSubscription[];
 }
 
 export function buildBackupPayload(data: {
@@ -184,6 +248,7 @@ export function buildBackupPayload(data: {
   collections: FavouriteCollection[];
   savedSearches: SavedSearch[];
   recentSearches: string[];
+  subscriptions?: TagSubscription[];
 }): KurobooruBackupPayload {
   return {
     version: 1,
@@ -227,6 +292,9 @@ export function parseBackupPayload(rawJson: string): KurobooruBackupPayload | nu
         : undefined,
       recentSearches: Array.isArray(parsed.recentSearches)
         ? (parsed.recentSearches as string[])
+        : undefined,
+      subscriptions: Array.isArray(parsed.subscriptions)
+        ? (parsed.subscriptions as TagSubscription[])
         : undefined,
     };
   } catch {
