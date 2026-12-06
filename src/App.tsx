@@ -48,6 +48,7 @@ import {
   filterPostsByRatings,
   filterPostsBySiteBlacklists,
   getEffectiveBlacklistForSource,
+  interleavePosts,
   parseTagQuery,
   removeTagFromQuery,
   serializeRatingFilter,
@@ -708,70 +709,164 @@ export default function App() {
       }
 
       try {
-        const params = new URLSearchParams({
-          source,
-          tags: query,
-          page: String(pageNum),
-          sort,
-          blockAi: '0',
-          ratings,
-        });
+        if (source === 'all') {
+          const allBoards: BoardSource[] = [
+            'danbooru',
+            'gelbooru',
+            'rule34',
+            'paheal',
+            'tbib',
+            'allthefallen',
+            'rule34video',
+          ];
+          const boardPostsMap = new Map<BoardSource, BoardPost[]>();
+          const boardStatusMap = new Map<BoardSource, SourceStatus>();
+          let hasPaintedInitial = false;
+          let paintTimer: number | null = null;
+          let lockedPrefix: BoardPost[] = [];
+          let lockedUids = new Set<string>();
 
-        const res = await fetch(`/api/posts?${params.toString()}`, {
-          signal: controller.signal,
-          headers: buildAuthHeaders(siteAuthRef.current),
-        });
-        if (!res.ok) {
-          throw new Error(`Server returned HTTP ${res.status}`);
-        }
-        const data = (await res.json()) as PostsResponse;
-        if (reqId !== requestIdRef.current) return;
+          const buildStatuses = (): SourceStatus[] =>
+            allBoards
+              .map((b) => boardStatusMap.get(b))
+              .filter((s): s is SourceStatus => Boolean(s));
 
-        setSourceStatuses(data.sourceStatuses || []);
-        setHasMore(Boolean(data.hasMore));
-        setPage(pageNum);
-
-        const cacheKey = `${source}|${query}|${sort}|${ratings}`;
-      if (!append) {
-        const cached = page1CacheRef.current.get(cacheKey);
-        if (cached && cached.expiresAt > Date.now()) {
-          setSourceStatuses(cached.sourceStatuses);
-          setHasMore(cached.hasMore);
-          setPage(1);
-          setPosts(cached.posts);
-          setExpandedTagPosts(new Set());
-          setIsLoading(false);
-          setIsLoadingMore(false);
-          setError(null);
-          return;
-        }
-      }
-
-      if (append) {
-          setPosts((prev) => {
-            const existing = new Set(prev.map((p) => p.uid));
-            const fresh = data.posts.filter((p) => !existing.has(p.uid));
-            return fresh.length > 0 ? [...prev, ...fresh] : prev;
-          });
-        } else {
-          setPosts(data.posts);
-          setExpandedTagPosts(new Set());
-          if (pageNum === 1 && data.posts.length > 0) {
-            if (page1CacheRef.current.size >= 24) {
-              const firstKey = page1CacheRef.current.keys().next().value;
-              if (firstKey) page1CacheRef.current.delete(firstKey);
+          const flushInitialPaint = () => {
+            if (paintTimer !== null) {
+              window.clearTimeout(paintTimer);
+              paintTimer = null;
             }
-            page1CacheRef.current.set(cacheKey, {
-              posts: data.posts,
-              hasMore: Boolean(data.hasMore),
-              sourceStatuses: data.sourceStatuses || [],
-              expiresAt: Date.now() + 120_000,
-            });
-          }
+            if (reqId !== requestIdRef.current || controller.signal.aborted) return;
 
-          // Silently retry transiently failed boards once (e.g. Gelbooru/TBIB hiccup) without wiping loaded posts
-          if (source === 'all') {
-            const transientFailed = (data.sourceStatuses || [])
+            const lists = allBoards.map((b) => boardPostsMap.get(b) || []);
+            const interleaved = interleavePosts(lists);
+
+            if (!hasPaintedInitial) {
+              hasPaintedInitial = true;
+              const prefixCount = Math.min(interleaved.length, 16);
+              lockedPrefix = interleaved.slice(0, prefixCount);
+              lockedUids = new Set(lockedPrefix.map((p) => p.uid));
+              setPosts(interleaved);
+              setExpandedTagPosts(new Set());
+              setSourceStatuses(buildStatuses());
+              setHasMore(interleaved.length > 0 && pageNum < 50);
+              setPage(pageNum);
+              setIsLoading(false);
+              return;
+            }
+
+            const tail = interleaved.filter((p) => !lockedUids.has(p.uid));
+            const nextPosts = [...lockedPrefix, ...tail];
+            setPosts(nextPosts);
+            setSourceStatuses(buildStatuses());
+            setHasMore(nextPosts.length > 0 && pageNum < 50);
+          };
+
+          await Promise.all(
+            allBoards.map(async (board) => {
+              try {
+                const params = new URLSearchParams({
+                  source: board,
+                  tags: query,
+                  page: String(pageNum),
+                  sort,
+                  blockAi: '0',
+                  ratings,
+                });
+                const res = await fetch(`/api/posts?${params.toString()}`, {
+                  signal: controller.signal,
+                  headers: buildAuthHeaders(siteAuthRef.current),
+                });
+                if (!res.ok) {
+                  throw new Error(`HTTP ${res.status}`);
+                }
+                const data = (await res.json()) as PostsResponse;
+                if (reqId !== requestIdRef.current || controller.signal.aborted) return;
+
+                const boardPosts = data.posts || [];
+                const status: SourceStatus = data.sourceStatuses?.[0] || {
+                  source: board,
+                  ok: true,
+                  count: boardPosts.length,
+                };
+                boardPostsMap.set(board, boardPosts);
+                boardStatusMap.set(board, status);
+
+                if (append) {
+                  if (boardPosts.length > 0) {
+                    setPosts((prev) => {
+                      const existing = new Set(prev.map((p) => p.uid));
+                      const fresh = boardPosts.filter((p) => !existing.has(p.uid));
+                      return fresh.length > 0 ? [...prev, ...fresh] : prev;
+                    });
+                  }
+                  setSourceStatuses(buildStatuses());
+                } else {
+                  if (!hasPaintedInitial) {
+                    if (boardPosts.length > 0 && paintTimer === null) {
+                      paintTimer = window.setTimeout(flushInitialPaint, 140);
+                    }
+                  } else {
+                    flushInitialPaint();
+                  }
+                }
+              } catch (err) {
+                if ((err as Error).name === 'AbortError') return;
+                if (reqId !== requestIdRef.current) return;
+                boardPostsMap.set(board, []);
+                boardStatusMap.set(board, {
+                  source: board,
+                  ok: false,
+                  count: 0,
+                  error: err instanceof Error ? err.message : 'Request failed',
+                });
+                if (hasPaintedInitial) {
+                  setSourceStatuses(buildStatuses());
+                }
+              }
+            })
+          );
+
+          if (paintTimer !== null) {
+            window.clearTimeout(paintTimer);
+            paintTimer = null;
+          }
+          if (reqId !== requestIdRef.current || controller.signal.aborted) return;
+
+          const finalStatuses = buildStatuses();
+          const finalLists = allBoards.map((b) => boardPostsMap.get(b) || []);
+          const finalInterleaved = interleavePosts(finalLists);
+
+          if (!append) {
+            if (!hasPaintedInitial) {
+              setPosts(finalInterleaved);
+              setExpandedTagPosts(new Set());
+              setSourceStatuses(finalStatuses);
+              setHasMore(finalInterleaved.length > 0 && pageNum < 50);
+              setPage(pageNum);
+            } else {
+              flushInitialPaint();
+            }
+
+            if (pageNum === 1 && finalInterleaved.length > 0 && sort !== 'random') {
+              if (page1CacheRef.current.size >= 24) {
+                const firstKey = page1CacheRef.current.keys().next().value;
+                if (firstKey) page1CacheRef.current.delete(firstKey);
+              }
+              page1CacheRef.current.set(cacheKey, {
+                posts: hasPaintedInitial
+                  ? [
+                      ...lockedPrefix,
+                      ...finalInterleaved.filter((p) => !lockedUids.has(p.uid)),
+                    ]
+                  : finalInterleaved,
+                hasMore: finalInterleaved.length > 0 && pageNum < 50,
+                sourceStatuses: finalStatuses,
+                expiresAt: Date.now() + 120_000,
+              });
+            }
+
+            const transientFailed = finalStatuses
               .filter((s) => !s.ok && !s.authRequired)
               .map((s) => s.source);
             if (transientFailed.length > 0) {
@@ -824,6 +919,56 @@ export default function App() {
                 );
               }, 1200);
             }
+          } else {
+            setHasMore(finalInterleaved.length > 0 && pageNum < 50);
+            setPage(pageNum);
+          }
+          return;
+        }
+
+        const params = new URLSearchParams({
+          source,
+          tags: query,
+          page: String(pageNum),
+          sort,
+          blockAi: '0',
+          ratings,
+        });
+
+        const res = await fetch(`/api/posts?${params.toString()}`, {
+          signal: controller.signal,
+          headers: buildAuthHeaders(siteAuthRef.current),
+        });
+        if (!res.ok) {
+          throw new Error(`Server returned HTTP ${res.status}`);
+        }
+        const data = (await res.json()) as PostsResponse;
+        if (reqId !== requestIdRef.current) return;
+
+        setSourceStatuses(data.sourceStatuses || []);
+        setHasMore(Boolean(data.hasMore));
+        setPage(pageNum);
+
+      if (append) {
+          setPosts((prev) => {
+            const existing = new Set(prev.map((p) => p.uid));
+            const fresh = data.posts.filter((p) => !existing.has(p.uid));
+            return fresh.length > 0 ? [...prev, ...fresh] : prev;
+          });
+        } else {
+          setPosts(data.posts);
+          setExpandedTagPosts(new Set());
+          if (pageNum === 1 && data.posts.length > 0) {
+            if (page1CacheRef.current.size >= 24) {
+              const firstKey = page1CacheRef.current.keys().next().value;
+              if (firstKey) page1CacheRef.current.delete(firstKey);
+            }
+            page1CacheRef.current.set(cacheKey, {
+              posts: data.posts,
+              hasMore: Boolean(data.hasMore),
+              sourceStatuses: data.sourceStatuses || [],
+              expiresAt: Date.now() + 120_000,
+            });
           }
         }
       } catch (err) {
@@ -884,36 +1029,14 @@ export default function App() {
     }
     const controller = new AbortController();
     setIsFollowingLoading(true);
-    void Promise.all(
-      tagsToFetch.map(async (tag) => {
-        try {
-          const params = new URLSearchParams({
-            source: activeSource,
-            tags: tag,
-            page: '1',
-            sort: sortOrder,
-            blockAi: '0',
-            ratings: ratingsParam,
-          });
-          const res = await fetch(`/api/posts?${params.toString()}`, {
-            signal: controller.signal,
-            headers: buildAuthHeaders(siteAuthRef.current),
-          });
-          if (!res.ok) return [] as BoardPost[];
-          const data = (await res.json()) as PostsResponse;
-          return data.posts || [];
-        } catch {
-          return [] as BoardPost[];
-        }
-      })
-    )
-      .then((lists) => {
-        if (controller.signal.aborted) return;
+    void (async () => {
+      const lists: BoardPost[][] = [];
+      const mergeLists = (allLists: BoardPost[][]): BoardPost[] => {
         const merged: BoardPost[] = [];
         const seen = new Set<string>();
-        const maxLen = Math.max(0, ...lists.map((l) => l.length));
+        const maxLen = Math.max(0, ...allLists.map((l) => l.length));
         for (let i = 0; i < maxLen; i++) {
-          for (const list of lists) {
+          for (const list of allLists) {
             const p = list[i];
             if (p && !seen.has(p.uid)) {
               seen.add(p.uid);
@@ -921,13 +1044,46 @@ export default function App() {
             }
           }
         }
-        setFollowingPosts(merged);
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) {
-          setIsFollowingLoading(false);
-        }
-      });
+        return merged;
+      };
+
+      const CONCURRENCY = 3;
+      for (let i = 0; i < tagsToFetch.length; i += CONCURRENCY) {
+        if (controller.signal.aborted) break;
+        const batch = tagsToFetch.slice(i, i + CONCURRENCY);
+        const batchResults = await Promise.all(
+          batch.map(async (tag) => {
+            try {
+              const params = new URLSearchParams({
+                source: activeSource,
+                tags: tag,
+                page: '1',
+                sort: sortOrder,
+                blockAi: '0',
+                ratings: ratingsParam,
+              });
+              const res = await fetch(`/api/posts?${params.toString()}`, {
+                signal: controller.signal,
+                headers: buildAuthHeaders(siteAuthRef.current),
+              });
+              if (!res.ok) return [] as BoardPost[];
+              const data = (await res.json()) as PostsResponse;
+              return data.posts || [];
+            } catch {
+              return [] as BoardPost[];
+            }
+          })
+        );
+        if (controller.signal.aborted) return;
+        lists.push(...batchResults);
+        setFollowingPosts(mergeLists(lists));
+        setIsFollowingLoading(false);
+      }
+    })().finally(() => {
+      if (!controller.signal.aborted) {
+        setIsFollowingLoading(false);
+      }
+    });
     return () => controller.abort();
   }, [
     showFollowingView,

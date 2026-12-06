@@ -7,6 +7,7 @@ import {
   extractRule34VideoQualities,
   isAllowedMediaUrl,
   isVideoPost,
+  mp4NeedsTailMoov,
   normalizeKeyPairCredentials,
   parseAllTheFallenPostsJson,
   parseDanbooruAutocompleteJson,
@@ -498,4 +499,94 @@ test('autocomplete parsers normalize all 5 board responses', () => {
       r34vKind: 'category',
     },
   ]);
+});
+
+function makeIsoBoxHeader(type: string, size: number): Uint8Array {
+  const buf = new Uint8Array(8);
+  buf[0] = (size >>> 24) & 0xff;
+  buf[1] = (size >>> 16) & 0xff;
+  buf[2] = (size >>> 8) & 0xff;
+  buf[3] = size & 0xff;
+  buf[4] = type.charCodeAt(0);
+  buf[5] = type.charCodeAt(1);
+  buf[6] = type.charCodeAt(2);
+  buf[7] = type.charCodeAt(3);
+  return buf;
+}
+
+test('mp4NeedsTailMoov detects faststart vs moov-at-tail MP4s', () => {
+  // Faststart: ftyp (24 bytes) + moov (64 bytes) + mdat (10000 bytes)
+  const faststartHead = new Uint8Array(256);
+  faststartHead.set(makeIsoBoxHeader('ftyp', 24), 0);
+  faststartHead.set(makeIsoBoxHeader('moov', 64), 24);
+  faststartHead.set(makeIsoBoxHeader('mdat', 10000), 88);
+  assert.equal(mp4NeedsTailMoov(faststartHead, 10088), false);
+
+  // Non-faststart: ftyp (24 bytes) + mdat extending past head
+  const tailMoovHead = new Uint8Array(256);
+  tailMoovHead.set(makeIsoBoxHeader('ftyp', 24), 0);
+  tailMoovHead.set(makeIsoBoxHeader('mdat', 500000), 24);
+  assert.equal(mp4NeedsTailMoov(tailMoovHead, 502000), true);
+
+  // 64-bit largesize == 1 mdat box extending past head
+  const largeHead = new Uint8Array(256);
+  largeHead.set(makeIsoBoxHeader('ftyp', 24), 0);
+  largeHead.set(makeIsoBoxHeader('mdat', 1), 24);
+  largeHead[32] = 0;
+  largeHead[33] = 0;
+  largeHead[34] = 0;
+  largeHead[35] = 0;
+  largeHead[36] = 0;
+  largeHead[37] = 0x10;
+  largeHead[38] = 0;
+  largeHead[39] = 0;
+  assert.equal(mp4NeedsTailMoov(largeHead, 2000000), true);
+
+  // Small complete file already within head
+  assert.equal(mp4NeedsTailMoov(tailMoovHead, 256), false);
+});
+
+test('parseDanbooruPostsJson selects sample video variant for previewVideoUrl while keeping original videoUrl', () => {
+  const posts = parseDanbooruPostsJson([
+    {
+      id: 999123,
+      file_ext: 'mp4',
+      file_url: 'https://cdn.donmai.us/original/ab/cd/abcd1234.mp4',
+      large_file_url: 'https://cdn.donmai.us/sample/ab/cd/sample-abcd1234.jpg',
+      preview_file_url: 'https://cdn.donmai.us/180x180/ab/cd/abcd1234.jpg',
+      tag_string_general: 'animated',
+      media_asset: {
+        variants: [
+          {
+            type: '720x720',
+            file_ext: 'jpg',
+            url: 'https://cdn.donmai.us/720x720/ab/cd/abcd1234.jpg',
+          },
+          {
+            type: 'sample',
+            file_ext: 'mp4',
+            url: 'https://cdn.donmai.us/sample/ab/cd/sample-abcd1234.mp4',
+          },
+          {
+            type: 'original',
+            file_ext: 'mp4',
+            url: 'https://cdn.donmai.us/original/ab/cd/abcd1234.mp4',
+          },
+        ],
+      },
+    },
+  ]);
+
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].mediaType, 'video');
+  assert.ok(
+    posts[0].videoUrl?.includes(
+      encodeURIComponent('https://cdn.donmai.us/original/ab/cd/abcd1234.mp4')
+    )
+  );
+  assert.ok(
+    posts[0].previewVideoUrl?.includes(
+      encodeURIComponent('https://cdn.donmai.us/sample/ab/cd/sample-abcd1234.mp4')
+    )
+  );
 });

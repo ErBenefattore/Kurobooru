@@ -48,6 +48,52 @@ export function buildAuthHeaders(
   return encoded ? { 'X-Board-Auth': encoded } : {};
 }
 
+export function toShardedProxyUrl(
+  url: string | null | undefined,
+  lane: 'api' | 'image' | 'video',
+  shardKey?: string
+): string {
+  if (!url) return '';
+  if (typeof window === 'undefined') return url;
+  const ports = (
+    window as {
+      __KUROBOORU_PROXY_PORTS__?: {
+        api?: number[];
+        image?: number[];
+        video?: number[];
+      };
+    }
+  ).__KUROBOORU_PROXY_PORTS__?.[lane];
+  if (!ports || ports.length === 0) return url;
+  if (!url.startsWith('/')) return url;
+
+  const key = shardKey || url;
+  let hash = 2166136261;
+  for (let i = 0; i < key.length; i++) {
+    hash ^= key.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const port = ports[(hash >>> 0) % ports.length];
+  return `http://127.0.0.1:${port}${url}`;
+}
+
+export function toShardedImageProxyUrl(url?: string | null): string {
+  if (!url) return '';
+  return url.startsWith('/api/image?') ? toShardedProxyUrl(url, 'image') : url;
+}
+
+export function toShardedVideoProxyUrl(url?: string | null): string {
+  if (!url) return '';
+  return url.startsWith('/api/video?') ? toShardedProxyUrl(url, 'video') : url;
+}
+
+export function toShardedApiProxyUrl(
+  pathAndQuery: string,
+  shardKey?: string
+): string {
+  return toShardedProxyUrl(pathAndQuery, 'api', shardKey);
+}
+
 /**
  * Extracts a direct CDN URL for boards that permit no-referrer hotlinking (Danbooru cdn.donmai.us
  * and TBIB tbib.org), letting the browser/WebView load images over native HTTP/2 & HTTP/3 without
@@ -111,7 +157,7 @@ function pumpImagePrefetchQueue(): void {
 
 export function prefetchImageUrl(url?: string | null): void {
   if (!url || typeof window === 'undefined') return;
-  const targetUrl = resolveDirectCdnImageUrl(url) || url;
+  const targetUrl = resolveDirectCdnImageUrl(url) || toShardedImageProxyUrl(url);
   if (prefetchedUrls.has(targetUrl)) return;
   if (prefetchedUrls.size >= MAX_PREFETCHED) {
     const first = prefetchedUrls.values().next().value;
@@ -125,10 +171,10 @@ export function prefetchImageUrl(url?: string | null): void {
   pumpImagePrefetchQueue();
 }
 
-// Concurrency-limited video pre-warmer (resolves redirects, buffers initial 768KB, & hydrates R34Video tag counts)
+// Concurrency-limited video pre-warmer (resolves redirects, buffers initial 384KB, & hydrates R34Video tag counts)
 const warmedVideoUrls = new Set<string>();
 const MAX_WARMED_VIDEOS = 120;
-const MAX_CONCURRENT_VIDEO_WARMS = 3;
+const MAX_CONCURRENT_VIDEO_WARMS = 2;
 let activeVideoWarms = 0;
 const videoWarmQueue: string[] = [];
 const activeWarmControllers = new Map<string, AbortController>();
@@ -183,7 +229,10 @@ function runWarmFetch(
   activeVideoWarms++;
   const controller = new AbortController();
   activeWarmControllers.set(scopedUrl, controller);
-  fetch(warmUrl, { priority, signal: controller.signal } as RequestInit)
+  fetch(toShardedApiProxyUrl(warmUrl, scopedUrl), {
+    priority,
+    signal: controller.signal,
+  } as RequestInit)
     .then(handleWarmResponse)
     .catch(() => undefined)
     .finally(() => {

@@ -9,7 +9,7 @@ import type {
 import type { FavouritePost } from './favourites';
 import { resolveDirectCdnImageUrl } from './authHeader';
 
-export const APP_VERSION = '1.3.3';
+export const APP_VERSION = '1.3.4';
 
 const SAVED_SEARCHES_KEY = 'kurobooru_saved_searches_v1';
 const RECENT_SEARCHES_KEY = 'kurobooru_recent_searches_v1';

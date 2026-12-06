@@ -148,6 +148,7 @@ class MainActivity : AppCompatActivity() {
             val candidate = LocalProxyServer(applicationContext, candidatePort, accentHex, webViewUserAgent)
             try {
                 candidate.start(60_000, false)
+                candidate.startWorkers()
                 proxyServer = candidate
                 serverPort = candidatePort
                 return
@@ -160,6 +161,7 @@ class MainActivity : AppCompatActivity() {
         }
         val fallback = LocalProxyServer(applicationContext, 0, accentHex, webViewUserAgent)
         fallback.start(60_000, false)
+        fallback.startWorkers()
         proxyServer = fallback
         serverPort = fallback.listeningPort
     }
@@ -206,10 +208,10 @@ class MainActivity : AppCompatActivity() {
                     request?.method == "GET" &&
                     uri != null &&
                     uri.host == "127.0.0.1" &&
-                    uri.port == serverPort &&
-                    uri.path == "/api/image"
+                    uri.path == "/api/image" &&
+                    proxyServer?.ownsPort(uri.port) == true
                 ) {
-                    proxyServer?.interceptImageRequest(uri)?.let { return it }
+                    proxyServer?.interceptMemoryCachedImage(uri)?.let { return it }
                 }
                 return super.shouldInterceptRequest(wv, request)
             }
@@ -220,7 +222,7 @@ class MainActivity : AppCompatActivity() {
             ): Boolean {
                 val uri = request?.url ?: return false
                 val host = uri.host ?: return false
-                if (host == "127.0.0.1" && uri.port == serverPort) {
+                if (host == "127.0.0.1" && proxyServer?.ownsPort(uri.port) == true) {
                     return false
                 }
                 // Open external board/post links in the user's browser

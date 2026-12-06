@@ -265,13 +265,9 @@ export function LightboxModal({
     }
   }, [tagsOpen, activeIndex, posts, onHydratePostTags]);
 
-  // Prefetch adjacent full-resolution images & warm current/adjacent video streams
+  // Prefetch adjacent full-resolution images & warm adjacent video streams
   useEffect(() => {
     if (activeIndex === null) return;
-    const current = posts[activeIndex];
-    if (current?.mediaType === 'video' && current.videoUrl) {
-      warmVideoStream(current.videoUrl, true, defaultVideoQuality);
-    }
     const neighbors = [activeIndex + 1, activeIndex + 2, activeIndex - 1];
     for (const idx of neighbors) {
       const neighbor = posts[idx];
@@ -758,6 +754,9 @@ export function LightboxModal({
                 fallbackSrc={post.previewUrl}
                 placeholderSrc={post.previewUrl}
                 alt={post.title}
+                aspectRatio={
+                  post.width && post.height ? post.width / post.height : null
+                }
                 immediate
                 priority
                 loadingMinHeightClass=""

@@ -9,16 +9,23 @@ import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response as OkResponse
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.FilterInputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.SequenceInputStream
+import java.net.Socket
 import java.net.URI
 import java.security.MessageDigest
 import java.util.concurrent.Callable
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 
 class LocalProxyServer(
@@ -36,10 +43,10 @@ class LocalProxyServer(
     private val okHttp = OkHttpClient.Builder()
         .cache(imageDiskCache)
         .dispatcher(Dispatcher().apply {
-            maxRequests = 80
-            maxRequestsPerHost = 20
+            maxRequests = 96
+            maxRequestsPerHost = 24
         })
-        .connectionPool(ConnectionPool(20, 5, TimeUnit.MINUTES))
+        .connectionPool(ConnectionPool(32, 5, TimeUnit.MINUTES))
         .retryOnConnectionFailure(true)
         .followRedirects(false)
         .followSslRedirects(false)
@@ -48,19 +55,71 @@ class LocalProxyServer(
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
-    private val videoOkHttp = OkHttpClient.Builder()
+    // Share okHttp's ConnectionPool and HTTP/2 TLS sessions for instant video handshakes
+    private val videoOkHttp = okHttp.newBuilder()
+        .cache(null)
         .dispatcher(Dispatcher().apply {
-            maxRequests = 32
-            maxRequestsPerHost = 12
+            maxRequests = 40
+            maxRequestsPerHost = 16
         })
-        .connectionPool(ConnectionPool(12, 5, TimeUnit.MINUTES))
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .connectTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
         .build()
 
     private val probeExecutor = Executors.newCachedThreadPool()
+
+    private val workerServers = CopyOnWriteArrayList<NanoHTTPD>()
+    @Volatile private var apiWorkerPorts: List<Int> = emptyList()
+    @Volatile private var imageWorkerPorts: List<Int> = emptyList()
+    @Volatile private var videoWorkerPorts: List<Int> = emptyList()
+
+    private inner class LaneWorkerServer : NanoHTTPD("127.0.0.1", 0) {
+        override fun createClientHandler(finalSocket: Socket, inputStream: InputStream): ClientHandler {
+            try {
+                finalSocket.tcpNoDelay = true
+                finalSocket.sendBufferSize = 256 * 1024
+            } catch (_: Exception) {
+            }
+            return super.createClientHandler(finalSocket, inputStream)
+        }
+
+        override fun serve(session: IHTTPSession): Response = this@LocalProxyServer.serve(session)
+    }
+
+    fun startWorkers() {
+        if (workerServers.isNotEmpty()) return
+        fun spawn(count: Int): List<Int> {
+            val ports = mutableListOf<Int>()
+            repeat(count) {
+                try {
+                    val w = LaneWorkerServer()
+                    w.start(60_000, false)
+                    workerServers.add(w)
+                    if (w.listeningPort > 0) ports.add(w.listeningPort)
+                } catch (_: Exception) {
+                }
+            }
+            return ports
+        }
+        apiWorkerPorts = spawn(2)
+        imageWorkerPorts = spawn(4)
+        videoWorkerPorts = spawn(2)
+    }
+
+    fun ownsPort(port: Int): Boolean =
+        port == listeningPort ||
+            port in apiWorkerPorts ||
+            port in imageWorkerPorts ||
+            port in videoWorkerPorts
+
+    override fun createClientHandler(finalSocket: Socket, inputStream: InputStream): ClientHandler {
+        try {
+            finalSocket.tcpNoDelay = true
+            finalSocket.sendBufferSize = 256 * 1024
+        } catch (_: Exception) {
+        }
+        return super.createClientHandler(finalSocket, inputStream)
+    }
 
     private data class CachedUrl(val url: String, val expiresAt: Long)
     private val resolvedCache = ConcurrentHashMap<String, CachedUrl>()
@@ -79,14 +138,33 @@ class LocalProxyServer(
         val expiresAt: Long,
     )
 
-    // 24 MB memory-bounded LRU cache for 768 KB pre-warmed video head chunks
+    // 24 MB memory-bounded LRU cache for 384 KB pre-warmed video head chunks
     private val videoHeadCache = object : LruCache<String, CachedVideoHead>(24 * 1024 * 1024) {
         override fun sizeOf(key: String, value: CachedVideoHead): Int = value.bytes.size
     }
-    private val headChunkBytes = 768 * 1024
+    private val headChunkBytes = 384 * 1024
+
+    private data class CachedVideoTail(
+        val tailStart: Long,
+        val bytes: ByteArray,
+        val contentType: String,
+        val totalSize: Long,
+        val expiresAt: Long,
+    )
+    // 12 MB memory-bounded LRU cache for 256 KB moov-at-tail chunks
+    private val videoTailCache = object : LruCache<String, CachedVideoTail>(12 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: CachedVideoTail): Int = value.bytes.size
+    }
+    private val tailChunkBytes = 256 * 1024
+
+    private val inFlightImageResolve = ConcurrentHashMap<String, CompletableFuture<String?>>()
+    private val inFlightQualities = ConcurrentHashMap<String, CompletableFuture<List<UrlSafety.VideoQualityVariant>?>>()
+    private val inFlightVideoResolve = ConcurrentHashMap<String, CompletableFuture<String?>>()
+    private val inFlightVideoWarm = ConcurrentHashMap<String, CompletableFuture<Boolean>>()
 
     fun clearCaches() {
         videoHeadCache.evictAll()
+        videoTailCache.evictAll()
         imageCache.evictAll()
         resolvedCache.clear()
         redirectCache.clear()
@@ -113,22 +191,47 @@ class LocalProxyServer(
     private val contentRangeTotalRe = Regex("""bytes\s+\d+-\d+/(\d+)""", RegexOption.IGNORE_CASE)
     private val r34vPageRe = Regex("""^https://rule34video\.com/video/\d+/""", RegexOption.IGNORE_CASE)
 
+    private fun addCorsHeaders(resp: Response): Response {
+        resp.addHeader("Access-Control-Allow-Origin", "*")
+        resp.addHeader("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
+        resp.addHeader("Access-Control-Allow-Headers", "Range, Content-Type, X-Board-Auth, If-None-Match")
+        resp.addHeader(
+            "Access-Control-Expose-Headers",
+            "Content-Length, Content-Range, Accept-Ranges, ETag, X-Relay-Status, X-Relay-Headers"
+        )
+        return resp
+    }
+
     override fun serve(session: IHTTPSession): Response {
+        if (session.method == Method.OPTIONS) {
+            val resp = newFixedLengthResponse(Response.Status.NO_CONTENT, "text/plain", "")
+            resp.addHeader("Access-Control-Max-Age", "86400")
+            return addCorsHeaders(resp)
+        }
         val uri = session.uri ?: "/"
-        return try {
+        val resp = try {
             when {
                 uri == "/__relay" -> handleRelay(session)
                 uri == "/api/image" -> handleImage(session)
                 uri == "/api/video-warm" -> handleVideoWarm(session)
+                uri == "/api/video-qualities" -> handleVideoQualities(session)
                 uri == "/api/video" -> handleVideo(session)
                 else -> handleStaticAsset(uri)
             }
         } catch (t: Throwable) {
             jsonError(502, t.message ?: "Proxy error")
         }
+        return addCorsHeaders(resp)
     }
 
     override fun stop() {
+        for (w in workerServers) {
+            try {
+                w.stop()
+            } catch (_: Exception) {
+            }
+        }
+        workerServers.clear()
         super.stop()
         probeExecutor.shutdownNow()
         okHttp.dispatcher.executorService.shutdown()
@@ -262,129 +365,30 @@ class LocalProxyServer(
         }
     }
 
-    fun interceptImageRequest(uri: android.net.Uri): android.webkit.WebResourceResponse? {
+    // Strictly memory-only lookup on AwContentsIoThread: never block on network, probing, or disk I/O
+    fun interceptMemoryCachedImage(uri: android.net.Uri): android.webkit.WebResourceResponse? {
         val rawUrl = uri.getQueryParameter("url")?.trim() ?: return null
         val source = uri.getQueryParameter("source")?.trim()?.lowercase() ?: return null
         val rawMode = uri.getQueryParameter("mode")?.trim()?.lowercase()?.ifEmpty { "preview" } ?: "preview"
-        val fallback = uri.getQueryParameter("fallback")?.trim()?.ifEmpty { null }
 
         if (source !in UrlSafety.VALID_BOARD_SOURCES) return null
         val mode = if (rawMode in setOf("preview", "full", "thumb")) rawMode else "preview"
         if (!UrlSafety.isAllowedMediaUrl(rawUrl, source)) return null
-        if (fallback != null && !UrlSafety.isAllowedMediaUrl(fallback, source)) return null
 
         val cacheKey = "$source:$mode:$rawUrl"
-        val now = System.currentTimeMillis()
         val cached = imageCache.get(cacheKey)
-        if (cached != null && cached.expiresAt > now) {
+        if (cached != null && cached.expiresAt > System.currentTimeMillis()) {
             return android.webkit.WebResourceResponse(
                 cached.contentType,
                 null,
                 200,
                 "OK",
-                mapOf("Cache-Control" to "public, max-age=86400, immutable"),
+                mapOf(
+                    "Cache-Control" to "public, max-age=86400, immutable",
+                    "Access-Control-Allow-Origin" to "*"
+                ),
                 ByteArrayInputStream(cached.bytes)
             )
-        }
-
-        val candidates = mutableListOf<String>()
-        val resolvedCached = getResolvedCache(cacheKey)
-        if (resolvedCached != null) {
-            candidates.add(resolvedCached)
-        } else if ((source == "rule34" || source == "gelbooru") && rawUrl.contains("/thumbnails/") && mode != "thumb") {
-            val derived = UrlSafety.deriveBooruHighResCandidates(rawUrl, mode)
-            val highResCandidates = if (derived.size > 1) derived.dropLast(1) else emptyList()
-            val winner = probeFirstValid(highResCandidates) { probeImageCandidate(it, source) }
-            if (winner != null) candidates.add(winner)
-            candidates.add(rawUrl)
-        } else {
-            candidates.add(rawUrl)
-        }
-        if (fallback != null && fallback !in candidates) {
-            candidates.add(fallback)
-        }
-
-        for (candidate in candidates) {
-            var currentUrl = candidate
-            for (hop in 0 until 3) {
-                if (!UrlSafety.isAllowedMediaUrl(currentUrl, source)) break
-                val reqBuilder = Request.Builder()
-                    .url(currentUrl)
-                    .get()
-                    .header("User-Agent", effectiveUserAgent(source))
-                    .header("Referer", UrlSafety.refererFor(source))
-                    .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
-                if (source == "allthefallen") {
-                    browserCookieFor(currentUrl)?.let { reqBuilder.header("Cookie", it) }
-                }
-                val okResp = try {
-                    okHttp.newCall(reqBuilder.build()).execute()
-                } catch (_: Exception) {
-                    break
-                }
-                if (okResp.code in 300..399) {
-                    val loc = okResp.header("Location")
-                    okResp.close()
-                    if (loc.isNullOrBlank()) break
-                    currentUrl = resolveRelativeUrl(currentUrl, loc) ?: break
-                    continue
-                }
-                val ct = (okResp.header("Content-Type") ?: "").lowercase()
-                if (!okResp.isSuccessful || !ct.startsWith("image/")) {
-                    okResp.close()
-                    break
-                }
-                val cl = okResp.header("Content-Length")?.toLongOrNull() ?: -1L
-                if (cl > 25L * 1024 * 1024) {
-                    okResp.close()
-                    break
-                }
-                val body = okResp.body
-                if (body == null) {
-                    okResp.close()
-                    break
-                }
-                val mime = okResp.header("Content-Type") ?: "image/jpeg"
-                val shouldStream = (mode == "full" && (cl < 0L || cl > 384L * 1024)) || cl > 384L * 1024
-                if (shouldStream) {
-                    setResolvedCache(cacheKey, candidate)
-                    val stream = ClosingInputStream(body.byteStream(), okResp)
-                    return android.webkit.WebResourceResponse(
-                        mime,
-                        null,
-                        200,
-                        "OK",
-                        mapOf("Cache-Control" to "public, max-age=86400, immutable"),
-                        stream
-                    )
-                }
-                val bytes = try {
-                    okResp.use { it.body?.bytes() }
-                } catch (_: Exception) {
-                    null
-                } ?: break
-                if (bytes.isEmpty() || bytes.size > 20 * 1024 * 1024) break
-
-                val etag = "\"${sha1Short("$currentUrl:${bytes.size}")}\""
-                val img = CachedImage(
-                    bytes = bytes,
-                    contentType = mime,
-                    etag = etag,
-                    expiresAt = System.currentTimeMillis() + 15 * 60 * 1000L
-                )
-                if (bytes.size <= 2 * 1024 * 1024) {
-                    imageCache.put(cacheKey, img)
-                }
-                setResolvedCache(cacheKey, candidate)
-                return android.webkit.WebResourceResponse(
-                    mime,
-                    null,
-                    200,
-                    "OK",
-                    mapOf("Cache-Control" to "public, max-age=86400, immutable"),
-                    ByteArrayInputStream(bytes)
-                )
-            }
         }
         return null
     }
@@ -426,9 +430,7 @@ class LocalProxyServer(
         if (resolvedCached != null) {
             candidates.add(resolvedCached)
         } else if ((source == "rule34" || source == "gelbooru") && rawUrl.contains("/thumbnails/") && mode != "thumb") {
-            val derived = UrlSafety.deriveBooruHighResCandidates(rawUrl, mode)
-            val highResCandidates = if (derived.size > 1) derived.dropLast(1) else emptyList()
-            val winner = probeFirstValid(highResCandidates) { probeImageCandidate(it, source) }
+            val winner = resolveHighResCandidateDedup(cacheKey, rawUrl, source, mode)
             if (winner != null) candidates.add(winner)
             candidates.add(rawUrl)
         } else {
@@ -448,6 +450,43 @@ class LocalProxyServer(
         }
 
         return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "")
+    }
+
+    private fun resolveHighResCandidateDedup(
+        cacheKey: String,
+        rawUrl: String,
+        source: String,
+        mode: String,
+    ): String? {
+        val existing = inFlightImageResolve[cacheKey]
+        if (existing != null) {
+            return try {
+                existing.get(6, TimeUnit.SECONDS)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val created = CompletableFuture<String?>()
+        val raced = inFlightImageResolve.putIfAbsent(cacheKey, created)
+        if (raced != null) {
+            return try {
+                raced.get(6, TimeUnit.SECONDS)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        return try {
+            val derived = UrlSafety.deriveBooruHighResCandidates(rawUrl, mode)
+            val highResCandidates = if (derived.size > 1) derived.dropLast(1) else emptyList()
+            val winner = probeFirstValid(highResCandidates) { probeImageCandidate(it, source) }
+            created.complete(winner)
+            winner
+        } catch (t: Throwable) {
+            created.complete(null)
+            null
+        } finally {
+            inFlightImageResolve.remove(cacheKey, created)
+        }
     }
 
     private fun openImageResponse(
@@ -500,44 +539,29 @@ class LocalProxyServer(
             }
             val mime = okResp.header("Content-Type") ?: "image/jpeg"
 
-            // Stream full-size or large (>384KB) images directly to WebView for instant progressive paint
-            val shouldStream = (mode == "full" && (cl < 0L || cl > 384L * 1024)) || cl > 384L * 1024
-            if (shouldStream) {
-                val stream = ClosingInputStream(body.byteStream(), okResp)
-                val resp = if (cl >= 0L) {
-                    newFixedLengthResponse(Response.Status.OK, mime, stream, cl)
-                } else {
-                    newChunkedResponse(Response.Status.OK, mime, stream)
+            // Stream all images immediately to WebView for 0ms progressive paint while caching <= 1.5 MB on EOF
+            val stream = TeeCachingInputStream(
+                delegate = body.byteStream(),
+                response = okResp,
+                maxCacheBytes = 1536 * 1024,
+                onComplete = { bytes ->
+                    val etag = "\"${sha1Short("$currentUrl:${bytes.size}")}\""
+                    val img = CachedImage(
+                        bytes = bytes,
+                        contentType = mime,
+                        etag = etag,
+                        expiresAt = System.currentTimeMillis() + 15 * 60 * 1000L
+                    )
+                    imageCache.put(cacheKey, img)
                 }
-                resp.addHeader("Cache-Control", "public, max-age=86400, immutable")
-                return resp
-            }
-
-            // Small preview/thumbnail: buffer and keep in LRU memory cache
-            val bytes = try {
-                okResp.use { it.body?.bytes() }
-            } catch (_: Exception) {
-                null
-            } ?: return null
-            if (bytes.isEmpty() || bytes.size > 20 * 1024 * 1024) return null
-
-            val etag = "\"${sha1Short("$currentUrl:${bytes.size}")}\""
-            val img = CachedImage(
-                bytes = bytes,
-                contentType = mime,
-                etag = etag,
-                expiresAt = System.currentTimeMillis() + 15 * 60 * 1000L
             )
-            if (bytes.size <= 2 * 1024 * 1024) {
-                imageCache.put(cacheKey, img)
+            val resp = if (cl >= 0L) {
+                newFixedLengthResponse(Response.Status.OK, mime, stream, cl)
+            } else {
+                newChunkedResponse(Response.Status.OK, mime, stream)
             }
-            if (session.headers["if-none-match"] == etag) {
-                val r = newFixedLengthResponse(Response.Status.NOT_MODIFIED, img.contentType, "")
-                r.addHeader("ETag", etag)
-                r.addHeader("Cache-Control", "public, max-age=86400, immutable")
-                return r
-            }
-            return buildImageResponse(img)
+            resp.addHeader("Cache-Control", "public, max-age=86400, immutable")
+            return resp
         }
         return null
     }
@@ -636,6 +660,16 @@ class LocalProxyServer(
         return hit
     }
 
+    private fun getVideoTailCache(source: String, url: String): CachedVideoTail? {
+        val key = "$source:$url"
+        val hit = videoTailCache.get(key) ?: return null
+        if (hit.expiresAt <= System.currentTimeMillis()) {
+            videoTailCache.remove(key)
+            return null
+        }
+        return hit
+    }
+
     private fun openVideoUpstream(
         resolvedUrl: String,
         source: String,
@@ -695,48 +729,150 @@ class LocalProxyServer(
         return null
     }
 
+    private fun warmVideoTail(resolvedUrl: String, source: String, totalSize: Long, contentType: String) {
+        if (getVideoTailCache(source, resolvedUrl) != null) return
+        val tailStart = maxOf(headChunkBytes.toLong(), totalSize - tailChunkBytes.toLong())
+        if (tailStart >= totalSize) return
+        val pair = openVideoUpstream(resolvedUrl, source, "bytes=$tailStart-${totalSize - 1}") ?: return
+        val (okResp, _) = pair
+        okResp.use { res ->
+            if (res.code != 206) return
+            val cr = (res.header("Content-Range") ?: "").lowercase()
+            if (!cr.startsWith("bytes $tailStart-")) return
+            val bytes = try {
+                res.body?.bytes()
+            } catch (_: Exception) {
+                null
+            } ?: return
+            if (bytes.isEmpty() || bytes.size > tailChunkBytes + 4096) return
+            videoTailCache.put(
+                "$source:$resolvedUrl",
+                CachedVideoTail(
+                    tailStart = tailStart,
+                    bytes = bytes,
+                    contentType = contentType,
+                    totalSize = totalSize,
+                    expiresAt = System.currentTimeMillis() + 8 * 60 * 1000L
+                )
+            )
+        }
+    }
+
     private fun warmVideoHead(resolvedUrl: String, source: String): Boolean {
         if (getVideoHeadCache(source, resolvedUrl) != null) return true
-        val pair = openVideoUpstream(resolvedUrl, source, "bytes=0-${headChunkBytes - 1}") ?: return false
-        val (okResp, finalUrl) = pair
-        okResp.use { res ->
-            if (!res.isSuccessful && res.code != 206) return false
-            val ctRaw = (res.header("Content-Type") ?: "").lowercase()
-            if (!ctRaw.startsWith("video/") && ctRaw != "application/octet-stream") return false
-            val finalMime = when {
-                ctRaw.startsWith("video/") -> ctRaw
-                finalUrl.lowercase().contains(".webm") -> "video/webm"
-                else -> "video/mp4"
+        val warmKey = "$source:$resolvedUrl"
+        val existing = inFlightVideoWarm[warmKey]
+        if (existing != null) {
+            return try {
+                existing.get(10, TimeUnit.SECONDS)
+            } catch (_: Exception) {
+                false
             }
-            val totalSize = extractTotalFromContentRange(
-                res.header("Content-Range"),
-                res.code,
-                res.header("Content-Length")?.toLongOrNull()
-            )
-            val bodyStream = res.body?.byteStream() ?: return false
-            val buf = ByteArray(headChunkBytes)
-            var offset = 0
-            while (offset < headChunkBytes) {
-                val n = bodyStream.read(buf, offset, headChunkBytes - offset)
-                if (n <= 0) break
-                offset += n
+        }
+        val created = CompletableFuture<Boolean>()
+        val raced = inFlightVideoWarm.putIfAbsent(warmKey, created)
+        if (raced != null) {
+            return try {
+                raced.get(10, TimeUnit.SECONDS)
+            } catch (_: Exception) {
+                false
             }
-            if (offset <= 0) return false
-            // If server ignored Range (200 OK) and file is larger than our cap, don't cache partial without totalSize
-            val bytes = if (offset == buf.size) buf else buf.copyOf(offset)
-            if (res.code == 206 || (totalSize != null && offset.toLong() == totalSize)) {
-                videoHeadCache.put(
-                    "$source:$resolvedUrl",
-                    CachedVideoHead(
-                        bytes = bytes,
-                        contentType = finalMime,
-                        totalSize = totalSize,
-                        expiresAt = System.currentTimeMillis() + 8 * 60 * 1000L
+        }
+        return try {
+            val pair = openVideoUpstream(resolvedUrl, source, "bytes=0-${headChunkBytes - 1}")
+            if (pair == null) {
+                created.complete(false)
+                return false
+            }
+            val (okResp, finalUrl) = pair
+            val ok = okResp.use { res ->
+                if (!res.isSuccessful && res.code != 206) return@use false
+                val ctRaw = (res.header("Content-Type") ?: "").lowercase()
+                if (!ctRaw.startsWith("video/") && ctRaw != "application/octet-stream") return@use false
+                val finalMime = when {
+                    ctRaw.startsWith("video/") -> ctRaw
+                    finalUrl.lowercase().contains(".webm") -> "video/webm"
+                    else -> "video/mp4"
+                }
+                val totalSize = extractTotalFromContentRange(
+                    res.header("Content-Range"),
+                    res.code,
+                    res.header("Content-Length")?.toLongOrNull()
+                )
+                val bodyStream = res.body?.byteStream() ?: return@use false
+                val buf = ByteArray(headChunkBytes)
+                var offset = 0
+                while (offset < headChunkBytes) {
+                    val n = bodyStream.read(buf, offset, headChunkBytes - offset)
+                    if (n <= 0) break
+                    offset += n
+                }
+                if (offset <= 0) return@use false
+                val bytes = if (offset == buf.size) buf else buf.copyOf(offset)
+                if (res.code == 206 || (totalSize != null && offset.toLong() == totalSize)) {
+                    videoHeadCache.put(
+                        warmKey,
+                        CachedVideoHead(
+                            bytes = bytes,
+                            contentType = finalMime,
+                            totalSize = totalSize,
+                            expiresAt = System.currentTimeMillis() + 8 * 60 * 1000L
+                        )
                     )
+                    if (finalMime == "video/mp4" && totalSize != null && UrlSafety.mp4NeedsTailMoov(bytes, totalSize)) {
+                        warmVideoTail(resolvedUrl, source, totalSize, finalMime)
+                    }
+                }
+                true
+            }
+            created.complete(ok)
+            ok
+        } catch (_: Throwable) {
+            created.complete(false)
+            false
+        } finally {
+            inFlightVideoWarm.remove(warmKey, created)
+        }
+    }
+
+    private fun handleVideoQualities(session: IHTTPSession): Response {
+        val rawUrl = param(session, "url")
+        val source = param(session, "source").lowercase()
+        if (source !in UrlSafety.VALID_BOARD_SOURCES) return jsonError(400, "Invalid source")
+        if (!UrlSafety.isAllowedMediaUrl(rawUrl, source)) return jsonError(400, "Disallowed video URL")
+
+        val jsonObj = JSONObject()
+        val arr = JSONArray()
+        var defaultQuality: Any = JSONObject.NULL
+
+        if (source == "rule34video" && r34vPageRe.containsMatchIn(rawUrl)) {
+            val variants = getOrFetchRule34VideoQualities(rawUrl) ?: emptyList()
+            for (v in variants) {
+                arr.put(
+                    JSONObject()
+                        .put("id", v.id)
+                        .put("label", v.label)
+                        .put("height", v.height)
                 )
             }
-            return true
+            if (variants.isNotEmpty()) {
+                defaultQuality = variants.first().id
+            }
+        } else {
+            arr.put(
+                JSONObject()
+                    .put("id", "original")
+                    .put("label", "Original")
+                    .put("height", 0)
+            )
+            defaultQuality = "original"
         }
+
+        jsonObj.put("qualities", arr)
+        jsonObj.put("defaultQuality", defaultQuality)
+        val resp = newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", jsonObj.toString())
+        resp.addHeader("Cache-Control", "private, max-age=300")
+        return resp
     }
 
     private fun handleVideoWarm(session: IHTTPSession): Response {
@@ -815,35 +951,55 @@ class LocalProxyServer(
                 } else {
                     totalSize - 1L
                 }
-                val tailPair = openVideoUpstream(resolvedUrl, source, "bytes=$headLen-$effectiveEnd")
-                if (tailPair != null) {
-                    val (tailResp, _) = tailPair
-                    val tailRange = (tailResp.header("Content-Range") ?: "").lowercase()
-                    val tailBody = tailResp.body
-                    if (tailResp.code == 206 && tailRange.startsWith("bytes $headLen-") && tailBody != null) {
-                        val startIdx = parsedRange.start.toInt()
-                        val headSliceLen = (headLen - parsedRange.start).toInt()
-                        val totalOutLen = effectiveEnd - parsedRange.start + 1L
-                        val stitched = SequenceInputStream(
-                            ByteArrayInputStream(cachedHead.bytes, startIdx, headSliceLen),
-                            ClosingInputStream(tailBody.byteStream(), tailResp)
-                        )
-                        val status = if (isPartial) Response.Status.PARTIAL_CONTENT else Response.Status.OK
-                        val resp = newFixedLengthResponse(
-                            status,
-                            cachedHead.contentType,
-                            stitched,
-                            totalOutLen
-                        )
-                        resp.addHeader("Accept-Ranges", "bytes")
-                        if (isPartial) {
-                            resp.addHeader("Content-Range", "bytes ${parsedRange.start}-$effectiveEnd/$totalSize")
-                        }
-                        resp.addHeader("Cache-Control", "public, max-age=1800")
-                        return resp
-                    } else {
-                        tailResp.close()
-                    }
+                val startIdx = parsedRange.start.toInt()
+                val headSliceLen = (headLen - parsedRange.start).toInt()
+                val totalOutLen = effectiveEnd - parsedRange.start + 1L
+                val tailFuture = probeExecutor.submit(Callable {
+                    openVideoUpstream(resolvedUrl, source, "bytes=$headLen-$effectiveEnd")
+                })
+                val stitched = SequenceInputStream(
+                    ByteArrayInputStream(cachedHead.bytes, startIdx, headSliceLen),
+                    DeferredTailInputStream(tailFuture, headLen, source, resolvedUrl)
+                )
+                val status = if (isPartial) Response.Status.PARTIAL_CONTENT else Response.Status.OK
+                val resp = newFixedLengthResponse(
+                    status,
+                    cachedHead.contentType,
+                    stitched,
+                    totalOutLen
+                )
+                resp.addHeader("Accept-Ranges", "bytes")
+                if (isPartial) {
+                    resp.addHeader("Content-Range", "bytes ${parsedRange.start}-$effectiveEnd/$totalSize")
+                }
+                resp.addHeader("Cache-Control", "public, max-age=1800")
+                return resp
+            }
+        }
+
+        // Fast path 2: serve moov-at-tail probes immediately from 256 KB tail cache
+        if (parsedRange != null && rangeHeader != null) {
+            val cachedTail = getVideoTailCache(source, resolvedUrl)
+            if (
+                cachedTail != null &&
+                parsedRange.start >= cachedTail.tailStart &&
+                parsedRange.start < cachedTail.totalSize &&
+                (parsedRange.end == null || parsedRange.end < cachedTail.totalSize)
+            ) {
+                val effectiveEnd = parsedRange.end ?: (cachedTail.totalSize - 1L)
+                val startIdx = (parsedRange.start - cachedTail.tailStart).toInt()
+                val sliceLen = (effectiveEnd - parsedRange.start + 1L).toInt()
+                if (startIdx >= 0 && sliceLen > 0 && startIdx + sliceLen <= cachedTail.bytes.size) {
+                    val resp = newFixedLengthResponse(
+                        Response.Status.PARTIAL_CONTENT,
+                        cachedTail.contentType,
+                        ByteArrayInputStream(cachedTail.bytes, startIdx, sliceLen),
+                        sliceLen.toLong()
+                    )
+                    resp.addHeader("Accept-Ranges", "bytes")
+                    resp.addHeader("Content-Range", "bytes ${parsedRange.start}-$effectiveEnd/${cachedTail.totalSize}")
+                    resp.addHeader("Cache-Control", "public, max-age=1800")
+                    return resp
                 }
             }
         }
@@ -876,9 +1032,48 @@ class LocalProxyServer(
             return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "")
         }
 
-        val wrappedStream = ClosingInputStream(body.byteStream(), okResp)
         val status = if (okResp.code == 206) Response.Status.PARTIAL_CONTENT else Response.Status.OK
         val contentLength = okResp.header("Content-Length")?.toLongOrNull()
+        val totalSize = extractTotalFromContentRange(
+            okResp.header("Content-Range"),
+            okResp.code,
+            contentLength
+        )
+
+        val shouldTeeHead =
+            parsedRange?.start == 0L &&
+                (parsedRange.end == null || parsedRange.end >= headChunkBytes - 1L) &&
+                getVideoHeadCache(source, resolvedUrl) == null
+
+        val wrappedStream: InputStream = if (shouldTeeHead) {
+            HeadTeeInputStream(
+                delegate = body.byteStream(),
+                response = okResp,
+                maxHeadBytes = headChunkBytes,
+                totalSize = totalSize,
+                onHeadCaptured = { headBytes ->
+                    videoHeadCache.put(
+                        "$source:$resolvedUrl",
+                        CachedVideoHead(
+                            bytes = headBytes,
+                            contentType = finalMime,
+                            totalSize = totalSize,
+                            expiresAt = System.currentTimeMillis() + 8 * 60 * 1000L
+                        )
+                    )
+                    if (finalMime == "video/mp4" && totalSize != null && UrlSafety.mp4NeedsTailMoov(headBytes, totalSize)) {
+                        probeExecutor.submit {
+                            try {
+                                warmVideoTail(resolvedUrl, source, totalSize, finalMime)
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                }
+            )
+        } else {
+            ClosingInputStream(body.byteStream(), okResp)
+        }
 
         val resp = if (contentLength != null && contentLength >= 0L) {
             newFixedLengthResponse(status, finalMime, wrappedStream, contentLength)
@@ -892,21 +1087,50 @@ class LocalProxyServer(
         return resp
     }
 
+    private fun getOrFetchRule34VideoQualities(pageUrl: String): List<UrlSafety.VideoQualityVariant>? {
+        val now = System.currentTimeMillis()
+        val cachedQualities = videoQualitiesCache[pageUrl]
+        if (cachedQualities != null && cachedQualities.expiresAt > now) {
+            return cachedQualities.variants
+        }
+        val existing = inFlightQualities[pageUrl]
+        if (existing != null) {
+            return try {
+                existing.get(10, TimeUnit.SECONDS)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val created = CompletableFuture<List<UrlSafety.VideoQualityVariant>?>()
+        val raced = inFlightQualities.putIfAbsent(pageUrl, created)
+        if (raced != null) {
+            return try {
+                raced.get(10, TimeUnit.SECONDS)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        return try {
+            val fetched = fetchRule34VideoQualities(pageUrl)?.also { list ->
+                if (videoQualitiesCache.size > 600) videoQualitiesCache.clear()
+                videoQualitiesCache[pageUrl] = CachedQualities(list, System.currentTimeMillis() + 15 * 60 * 1000L)
+            }
+            created.complete(fetched)
+            fetched
+        } catch (_: Throwable) {
+            created.complete(null)
+            null
+        } finally {
+            inFlightQualities.remove(pageUrl, created)
+        }
+    }
+
     private fun resolveVideoMediaUrl(rawUrl: String, source: String, quality: String = "max"): String? {
         if (!UrlSafety.isAllowedMediaUrl(rawUrl, source)) return null
         val normQuality = quality.trim().lowercase().ifEmpty { "max" }
 
         if (source == "rule34video" && r34vPageRe.containsMatchIn(rawUrl)) {
-            val now = System.currentTimeMillis()
-            val cachedQualities = videoQualitiesCache[rawUrl]
-            val variants = if (cachedQualities != null && cachedQualities.expiresAt > now) {
-                cachedQualities.variants
-            } else {
-                fetchRule34VideoQualities(rawUrl)?.also { list ->
-                    if (videoQualitiesCache.size > 600) videoQualitiesCache.clear()
-                    videoQualitiesCache[rawUrl] = CachedQualities(list, now + 15 * 60 * 1000L)
-                }
-            }
+            val variants = getOrFetchRule34VideoQualities(rawUrl)
             return variants?.let { UrlSafety.pickRule34VideoQuality(it, normQuality) }
         }
 
@@ -925,19 +1149,41 @@ class LocalProxyServer(
             return rawUrl
         }
 
-        val candidates = UrlSafety.deriveBooruVideoCandidates(rawUrl, source)
-        if (candidates.size == 1) {
-            setResolvedCache(cacheKey, candidates[0])
-            return candidates[0]
-        }
-        if (candidates.size > 1) {
-            val winner = probeFirstValid(candidates) { probeVideoCandidate(it, source) }
-            if (winner != null) {
-                setResolvedCache(cacheKey, winner)
-                return winner
+        val existing = inFlightVideoResolve[cacheKey]
+        if (existing != null) {
+            return try {
+                existing.get(8, TimeUnit.SECONDS)
+            } catch (_: Exception) {
+                null
             }
         }
-        return null
+        val created = CompletableFuture<String?>()
+        val raced = inFlightVideoResolve.putIfAbsent(cacheKey, created)
+        if (raced != null) {
+            return try {
+                raced.get(8, TimeUnit.SECONDS)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        return try {
+            val candidates = UrlSafety.deriveBooruVideoCandidates(rawUrl, source)
+            val winner = when {
+                candidates.size == 1 -> candidates[0]
+                candidates.size > 1 -> probeFirstValid(candidates) { probeVideoCandidate(it, source) }
+                else -> null
+            }
+            if (winner != null) {
+                setResolvedCache(cacheKey, winner)
+            }
+            created.complete(winner)
+            winner
+        } catch (_: Throwable) {
+            created.complete(null)
+            null
+        } finally {
+            inFlightVideoResolve.remove(cacheKey, created)
+        }
     }
 
     private fun fetchRule34VideoQualities(pageUrl: String): List<UrlSafety.VideoQualityVariant>? {
@@ -1025,7 +1271,12 @@ class LocalProxyServer(
         } else {
             ""
         }
-        val bootScript = "<script>window.__KUROBOORU_ANDROID__=true;$accentSnippet</script>"
+        val portsJson = JSONObject()
+            .put("api", JSONArray(apiWorkerPorts))
+            .put("image", JSONArray(imageWorkerPorts))
+            .put("video", JSONArray(videoWorkerPorts))
+            .toString()
+        val bootScript = "<script>window.__KUROBOORU_ANDROID__=true;window.__KUROBOORU_PROXY_PORTS__=$portsJson;$accentSnippet</script>"
         val injected = if (rawHtml.contains("<head>")) {
             rawHtml.replaceFirst("<head>", "<head>\n    $bootScript")
         } else {
@@ -1033,6 +1284,7 @@ class LocalProxyServer(
         }
         val resp = newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", injected)
         resp.addHeader("Cache-Control", "no-store")
+        resp.addHeader("Referrer-Policy", "no-referrer")
         return resp
     }
 
@@ -1162,6 +1414,198 @@ class LocalProxyServer(
                 super.close()
             } finally {
                 response.close()
+            }
+        }
+    }
+
+    private class TeeCachingInputStream(
+        delegate: InputStream,
+        private val response: OkResponse,
+        private val maxCacheBytes: Int,
+        private val onComplete: (ByteArray) -> Unit,
+    ) : FilterInputStream(delegate) {
+        private var buffer: ByteArrayOutputStream? = ByteArrayOutputStream(32 * 1024)
+        private var overflowed = false
+        private var completed = false
+
+        override fun read(): Int {
+            val b = super.read()
+            if (b == -1) {
+                finishEof()
+            } else if (!overflowed) {
+                val buf = buffer
+                if (buf != null) {
+                    if (buf.size() + 1 > maxCacheBytes) {
+                        overflowed = true
+                        buffer = null
+                    } else {
+                        buf.write(b)
+                    }
+                }
+            }
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = super.read(b, off, len)
+            if (n == -1) {
+                finishEof()
+            } else if (n > 0 && !overflowed) {
+                val buf = buffer
+                if (buf != null) {
+                    if (buf.size() + n > maxCacheBytes) {
+                        overflowed = true
+                        buffer = null
+                    } else {
+                        buf.write(b, off, n)
+                    }
+                }
+            }
+            return n
+        }
+
+        private fun finishEof() {
+            if (completed || overflowed) return
+            completed = true
+            val buf = buffer
+            buffer = null
+            if (buf != null && buf.size() > 0) {
+                try {
+                    onComplete(buf.toByteArray())
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        override fun close() {
+            buffer = null
+            try {
+                super.close()
+            } finally {
+                response.close()
+            }
+        }
+    }
+
+    private class HeadTeeInputStream(
+        delegate: InputStream,
+        private val response: OkResponse,
+        private val maxHeadBytes: Int,
+        private val totalSize: Long?,
+        private val onHeadCaptured: (ByteArray) -> Unit,
+    ) : FilterInputStream(delegate) {
+        private var headBuf: ByteArrayOutputStream? = ByteArrayOutputStream(minOf(maxHeadBytes, 64 * 1024))
+        private var captured = false
+
+        private fun captureIfReady(eof: Boolean) {
+            if (captured) return
+            val buf = headBuf ?: return
+            val fullHead = buf.size() >= maxHeadBytes
+            val completeSmall = eof && totalSize != null && buf.size().toLong() == totalSize
+            if (fullHead || completeSmall) {
+                captured = true
+                headBuf = null
+                try {
+                    onHeadCaptured(buf.toByteArray())
+                } catch (_: Exception) {
+                }
+            } else if (eof) {
+                headBuf = null
+            }
+        }
+
+        override fun read(): Int {
+            val b = super.read()
+            if (b == -1) {
+                captureIfReady(true)
+            } else if (!captured) {
+                val buf = headBuf
+                if (buf != null && buf.size() < maxHeadBytes) {
+                    buf.write(b)
+                    captureIfReady(false)
+                }
+            }
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = super.read(b, off, len)
+            if (n == -1) {
+                captureIfReady(true)
+            } else if (n > 0 && !captured) {
+                val buf = headBuf
+                if (buf != null) {
+                    val remaining = maxHeadBytes - buf.size()
+                    if (remaining > 0) {
+                        buf.write(b, off, minOf(n, remaining))
+                        captureIfReady(false)
+                    }
+                }
+            }
+            return n
+        }
+
+        override fun close() {
+            headBuf = null
+            try {
+                super.close()
+            } finally {
+                response.close()
+            }
+        }
+    }
+
+    private inner class DeferredTailInputStream(
+        private val tailFuture: Future<Pair<OkResponse, String>?>,
+        private val headLen: Long,
+        private val source: String,
+        private val resolvedUrl: String,
+    ) : InputStream() {
+        private var tailResp: OkResponse? = null
+        private var tailStream: InputStream? = null
+        private var initialized = false
+        private var closed = false
+
+        private fun ensureStream(): InputStream {
+            if (closed) throw IOException("Stream closed")
+            tailStream?.let { return it }
+            if (initialized) throw IOException("Tail stream unavailable")
+            initialized = true
+            val pair = try {
+                tailFuture.get(15, TimeUnit.SECONDS)
+            } catch (e: Exception) {
+                throw IOException("Tail upstream failed", e)
+            } ?: throw IOException("Tail upstream returned null")
+
+            val (resp, _) = pair
+            val tailRange = (resp.header("Content-Range") ?: "").lowercase()
+            val body = resp.body
+            if (resp.code != 206 || !tailRange.startsWith("bytes $headLen-") || body == null) {
+                resp.close()
+                videoHeadCache.remove("$source:$resolvedUrl")
+                throw IOException("Invalid tail 206 response")
+            }
+            tailResp = resp
+            val s = body.byteStream()
+            tailStream = s
+            return s
+        }
+
+        override fun read(): Int = ensureStream().read()
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int = ensureStream().read(b, off, len)
+
+        override fun close() {
+            if (closed) return
+            closed = true
+            tailFuture.cancel(true)
+            try {
+                tailStream?.close()
+            } catch (_: Exception) {
+            }
+            try {
+                tailResp?.close()
+            } catch (_: Exception) {
             }
         }
     }

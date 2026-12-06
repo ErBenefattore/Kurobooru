@@ -4,6 +4,12 @@ All notable changes and downloadable Android APK builds of **Kurobooru** are doc
 
 ---
 
+## v1.3.4 (versionCode 22)
+- **Eliminated WebView IO Thread Serialization:** Made Android `shouldInterceptRequest` strictly memory-only (0ms) so `/api/image`, `/api/video`, and `/__relay` requests never serialize behind blocking network or probe calls on Chromium's internal IO thread.
+- **Multi-Lane Sharded Loopback Proxy & `TCP_NODELAY`:** Added dedicated sharded `127.0.0.1` worker ports for API, image, and video lanes (eliminating HTTP/1.1 6-socket head-of-line blocking), enabled `TCP_NODELAY`, and shared OkHttp's HTTP/2 TLS connection pool with `videoOkHttp`.
+- **Instant Video Playback & `moov`-at-Tail Caching:** Added 0ms `DeferredTailInputStream` stitching for pre-warmed 384 KB video heads, 256 KB `moov`-at-tail caching for non-faststart MP4s, on-the-fly cold head caching, in-flight deduplication across Kotlin & JS, and Danbooru `sample` video variant selection for inline scroll previews.
+- **Progressive Multi-Board Feed Loading & Bandwidth Protection:** Fanned out `All` board loads in parallel with 140ms fast-board coalescing (rendering posts in ~300–400ms without waiting for the slowest board), removed passive 180ms dwell full-res PNG prefetching while scrolling, and made Google Fonts non-render-blocking.
+
 ## v1.3.3 (versionCode 21)
 - **Dropdown Media & Score Filters:** Converted the Media (`All / Images / Videos / GIFs`) and Score (`Any / 25+ / 50+ / 100+`) pills into clean Material 3 dropdown menus.
 - **Fullscreen Polish:** Single-tapping anywhere outside the tag sheet now closes the tags with haptic feedback; swipe-only navigation between posts (removed tap-left/right); double-tap toggles zoom on/off cleanly.

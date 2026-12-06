@@ -76,6 +76,7 @@ import {
   deriveBooruVideoCandidates,
   extractRule34VideoQualities,
   isAllowedMediaUrl,
+  mp4NeedsTailMoov,
   normalizeKeyPairCredentials,
   parseAllTheFallenAutocompleteJson,
   parseAllTheFallenPostsJson,
@@ -1090,7 +1091,7 @@ async function fetchRule34Posts(
     apiUrl.searchParams.set('tags', queryParts.join(' '));
   }
 
-  return withRule34Pace(350, async () => {
+  return withRule34Pace(120, async () => {
     const res = await upstreamFetch(apiUrl.toString(), {
       headers: {
         'User-Agent': BROWSER_UA,
@@ -1741,7 +1742,7 @@ export async function fetchBoardPosts(
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         reject(new Error(`${srcName} timed out`));
-      }, 6800);
+      }, 4200);
       promise.then(
         (val) => {
           clearTimeout(timer);
@@ -2813,7 +2814,8 @@ export async function fetchTagSuggestions(
 
 // ── Video Streaming Proxy (Redirect Cache + 768KB Head-Chunk Pre-Warm Buffer) ──
 
-export const VIDEO_HEAD_CHUNK_BYTES = 768 * 1024;
+export const VIDEO_HEAD_CHUNK_BYTES = 384 * 1024;
+export const VIDEO_TAIL_CHUNK_BYTES = 256 * 1024;
 const MAX_VIDEO_HEAD_CACHE_BYTES = 48 * 1024 * 1024; // 48 MB
 const MAX_VIDEO_HEAD_CACHE_ENTRIES = 64;
 const VIDEO_HEAD_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -2919,6 +2921,74 @@ export function setCachedVideoHead(
   videoHeadCacheTotalBytes += entry.bytes.byteLength;
 }
 
+export interface CachedVideoTailEntry {
+  tailStart: number;
+  bytes: Uint8Array;
+  contentType: string;
+  totalSize: number;
+  expiresAt: number;
+}
+const videoTailCache = new Map<string, CachedVideoTailEntry>();
+const MAX_VIDEO_TAIL_CACHE_BYTES = 12 * 1024 * 1024;
+let videoTailCacheTotalBytes = 0;
+
+export function getCachedVideoTail(
+  resolvedUrl: string,
+  source: BoardSource
+): CachedVideoTailEntry | null {
+  const key = `${source}:${resolvedUrl}`;
+  const hit = videoTailCache.get(key);
+  if (!hit) return null;
+  if (hit.expiresAt <= Date.now()) {
+    videoTailCacheTotalBytes = Math.max(
+      0,
+      videoTailCacheTotalBytes - hit.bytes.byteLength
+    );
+    videoTailCache.delete(key);
+    return null;
+  }
+  return hit;
+}
+
+function setCachedVideoTail(
+  resolvedUrl: string,
+  source: BoardSource,
+  entry: Omit<CachedVideoTailEntry, 'expiresAt'>
+): void {
+  if (entry.bytes.byteLength === 0 || entry.bytes.byteLength > VIDEO_TAIL_CHUNK_BYTES + 4096) {
+    return;
+  }
+  const key = `${source}:${resolvedUrl}`;
+  const existing = videoTailCache.get(key);
+  if (existing) {
+    videoTailCacheTotalBytes = Math.max(
+      0,
+      videoTailCacheTotalBytes - existing.bytes.byteLength
+    );
+    videoTailCache.delete(key);
+  }
+  while (
+    videoTailCache.size >= 40 ||
+    videoTailCacheTotalBytes + entry.bytes.byteLength > MAX_VIDEO_TAIL_CACHE_BYTES
+  ) {
+    const oldestKey = videoTailCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = videoTailCache.get(oldestKey);
+    if (oldest) {
+      videoTailCacheTotalBytes = Math.max(
+        0,
+        videoTailCacheTotalBytes - oldest.bytes.byteLength
+      );
+    }
+    videoTailCache.delete(oldestKey);
+  }
+  videoTailCache.set(key, {
+    ...entry,
+    expiresAt: Date.now() + VIDEO_HEAD_CACHE_TTL_MS,
+  });
+  videoTailCacheTotalBytes += entry.bytes.byteLength;
+}
+
 export function evictCachedVideoHead(resolvedUrl: string, source: BoardSource): void {
   const key = `${source}:${resolvedUrl}`;
   const existing = videoHeadCache.get(key);
@@ -2928,6 +2998,14 @@ export function evictCachedVideoHead(resolvedUrl: string, source: BoardSource): 
       videoHeadCacheTotalBytes - existing.bytes.byteLength
     );
     videoHeadCache.delete(key);
+  }
+  const existingTail = videoTailCache.get(key);
+  if (existingTail) {
+    videoTailCacheTotalBytes = Math.max(
+      0,
+      videoTailCacheTotalBytes - existingTail.bytes.byteLength
+    );
+    videoTailCache.delete(key);
   }
   deleteVideoRedirectCache(source, resolvedUrl);
 }
@@ -3289,6 +3367,51 @@ export async function warmVideoMedia(
             totalSize,
             finalUrl,
           });
+          if (
+            contentType === 'video/mp4' &&
+            totalSize !== null &&
+            mp4NeedsTailMoov(bytes, totalSize) &&
+            !getCachedVideoTail(resolvedUrl, source)
+          ) {
+            const tailStart = Math.max(
+              bytes.byteLength,
+              totalSize - VIDEO_TAIL_CHUNK_BYTES
+            );
+            if (tailStart < totalSize) {
+              try {
+                const tailRes = await safeFetchVideoStream(
+                  resolvedUrl,
+                  source,
+                  `bytes=${tailStart}-${totalSize - 1}`,
+                  controller.signal
+                );
+                const tailCr = (
+                  tailRes?.response.headers.get('content-range') || ''
+                ).toLowerCase();
+                if (
+                  tailRes &&
+                  tailRes.response.status === 206 &&
+                  tailCr.startsWith(`bytes ${tailStart}-`)
+                ) {
+                  const tailBytes = new Uint8Array(
+                    await tailRes.response.arrayBuffer()
+                  );
+                  if (tailBytes.byteLength > 0) {
+                    setCachedVideoTail(resolvedUrl, source, {
+                      tailStart,
+                      bytes: tailBytes,
+                      contentType,
+                      totalSize,
+                    });
+                  }
+                } else {
+                  tailRes?.response.body?.cancel?.().catch(() => undefined);
+                }
+              } catch {
+                // Tail warm is best-effort
+              }
+            }
+          }
           return true;
         }
         return false;

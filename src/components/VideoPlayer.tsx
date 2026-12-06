@@ -28,6 +28,9 @@ import type {
 } from '../types/post';
 import {
   resolveDirectCdnImageUrl,
+  toShardedApiProxyUrl,
+  toShardedImageProxyUrl,
+  toShardedVideoProxyUrl,
   withVideoQuality,
 } from '../utils/authHeader';
 import { triggerHaptic } from '../utils/haptics';
@@ -82,7 +85,7 @@ let scrollListenersInstalled = false;
 function onGlobalViewportChange(): void {
   if (isDesktopHoverPlaybackMode()) return;
   preferredTouchInlineId = null;
-  scheduleReconcileInlineSlots(false, 180);
+  scheduleReconcileInlineSlots(false, 90);
 }
 
 function syncGlobalScrollListeners(): void {
@@ -197,6 +200,7 @@ interface InlineScrollVideoProps {
   pausedByOverlay?: boolean;
   priority?: boolean;
   onWarmVideo?: (urgent?: boolean) => void;
+  onWarmFullscreenVideo?: () => void;
   onOpenFullscreen: () => void;
   className?: string;
   maxHeightClass?: string;
@@ -212,6 +216,7 @@ export function InlineScrollVideo({
   pausedByOverlay = false,
   priority = false,
   onWarmVideo,
+  onWarmFullscreenVideo,
   onOpenFullscreen,
   className = '',
   maxHeightClass = 'max-h-[76vh]',
@@ -230,16 +235,17 @@ export function InlineScrollVideo({
       if (u && !list.includes(u)) list.push(u);
     };
     pushUnique(resolveDirectCdnImageUrl(poster));
-    pushUnique(poster);
+    pushUnique(toShardedImageProxyUrl(poster));
     pushUnique(resolveDirectCdnImageUrl(fallbackPoster));
-    pushUnique(fallbackPoster);
+    pushUnique(toShardedImageProxyUrl(fallbackPoster));
     return list;
   }, [poster, fallbackPoster]);
 
   const fastThumbSrc = useMemo(
     () =>
       fallbackPoster
-        ? resolveDirectCdnImageUrl(fallbackPoster) || fallbackPoster
+        ? resolveDirectCdnImageUrl(fallbackPoster) ||
+          toShardedImageProxyUrl(fallbackPoster)
         : '',
     [fallbackPoster]
   );
@@ -322,7 +328,7 @@ export function InlineScrollVideo({
           warmObserver.disconnect();
         }
       },
-      { rootMargin: '250px 0px', threshold: 0.01 }
+      { rootMargin: '650px 0px', threshold: 0.01 }
     );
     visibilityObserver.observe(node);
     warmObserver.observe(node);
@@ -352,7 +358,11 @@ export function InlineScrollVideo({
       notify: setIsSlotActive,
     });
     syncGlobalScrollListeners();
-    scheduleReconcileInlineSlots(isHovered || pausedByOverlay, 160);
+    const shouldReconcileNow =
+      isHovered ||
+      pausedByOverlay ||
+      (isVisible && currentActiveInlineId === null);
+    scheduleReconcileInlineSlots(shouldReconcileNow, 120);
 
     return () => {
       if (hoverLeaveTimerRef.current !== null) {
@@ -489,6 +499,9 @@ export function InlineScrollVideo({
           revealAudioIconTemporarily();
         }
       }}
+      onPointerDown={() => {
+        onWarmFullscreenVideo?.();
+      }}
       onTouchStart={() => {
         preferredTouchInlineId = slotIdRef.current;
         if (shouldStream) {
@@ -553,7 +566,7 @@ export function InlineScrollVideo({
         <video
           key={activeSrc}
           ref={videoRef}
-          src={activeSrc}
+          src={toShardedVideoProxyUrl(activeSrc)}
           autoPlay
           muted={isMuted}
           loop
@@ -848,7 +861,7 @@ export function VideoPlayer({
   const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
 
   const effectiveSrc = useMemo(
-    () => withVideoQuality(src, selectedQuality),
+    () => toShardedVideoProxyUrl(withVideoQuality(src, selectedQuality)),
     [src, selectedQuality]
   );
 
@@ -871,9 +884,9 @@ export function VideoPlayer({
       if (u && !list.includes(u)) list.push(u);
     };
     pushUnique(resolveDirectCdnImageUrl(poster));
-    pushUnique(poster);
+    pushUnique(toShardedImageProxyUrl(poster));
     pushUnique(resolveDirectCdnImageUrl(fallbackPoster));
-    pushUnique(fallbackPoster);
+    pushUnique(toShardedImageProxyUrl(fallbackPoster));
     return list;
   }, [poster, fallbackPoster]);
   const [posterIdx, setPosterIdx] = useState(0);
@@ -924,15 +937,15 @@ export function VideoPlayer({
     setPosterIdx(0);
   }, [src, autoPlay, defaultQuality, poster, fallbackPoster]);
 
-  // Fetch available stream resolutions for the quality selector
+  // Fetch available stream resolutions for the quality selector (only Rule34Video has multi-resolution streams)
   useEffect(() => {
-    if (!src.startsWith('/api/video?')) {
+    if (!src.startsWith('/api/video?') || !src.includes('source=rule34video')) {
       setAvailableQualities([{ id: 'original', label: 'Original', height: 0 }]);
       return;
     }
     const controller = new AbortController();
-    const qualitiesUrl = src.replace(/^\/api\/video\?/, '/api/video-qualities?');
-    fetch(qualitiesUrl, { signal: controller.signal })
+    const qualitiesPath = src.replace(/^\/api\/video\?/, '/api/video-qualities?');
+    fetch(toShardedApiProxyUrl(qualitiesPath, src), { signal: controller.signal })
       .then((r) => (r.ok ? (r.json() as Promise<VideoQualitiesResponse>) : null))
       .then((data) => {
         if (!controller.signal.aborted && Array.isArray(data?.qualities)) {
@@ -1009,7 +1022,7 @@ export function VideoPlayer({
     if (autoPlay) {
       startPlayback();
     }
-  }, [autoPlay, src, startPlayback]);
+  }, [autoPlay, effectiveSrc, startPlayback]);
 
   const handleTogglePlay = useCallback(async () => {
     bumpControls();
@@ -1384,6 +1397,11 @@ export function VideoPlayer({
                 ref={posterImgRef}
                 src={posterSrc}
                 alt=""
+                crossOrigin={
+                  posterSrc.startsWith('http://127.0.0.1:')
+                    ? 'anonymous'
+                    : undefined
+                }
                 referrerPolicy="no-referrer"
                 onLoad={(e) => {
                   tryDetectBlackBars(e.currentTarget);
@@ -1451,6 +1469,12 @@ export function VideoPlayer({
             <video
               ref={videoRef}
               src={effectiveSrc}
+              crossOrigin={
+                effectiveSrc.startsWith('http://127.0.0.1:')
+                  ? 'anonymous'
+                  : undefined
+              }
+              autoPlay={autoPlay}
               loop
               playsInline
               preload="auto"

@@ -57,7 +57,7 @@ object UrlSafety {
     )
     private val DEC_ENTITY_RE = Regex("""&#(\d+);""")
 
-    data class VideoQualityVariant(val id: String, val height: Int, val url: String)
+    data class VideoQualityVariant(val id: String, val label: String, val height: Int, val url: String)
 
     fun isAllowedMediaUrl(rawUrl: String?, source: String? = null): Boolean {
         if (rawUrl.isNullOrBlank() || rawUrl.length > 2048) return false
@@ -159,15 +159,30 @@ object UrlSafety {
     private fun inferVideoHeight(url: String, hint: String?): Int {
         val combined = "${hint ?: ""} $url".lowercase()
         return when {
-            Regex("""(?:2160p?|4k)""").containsMatchIn(combined) -> 2160
+            Regex("""(?:2160p?|4k|uhd)""").containsMatchIn(combined) -> 2160
             Regex("""(?:1440p?|2k)""").containsMatchIn(combined) -> 1440
             Regex("""1080p?""").containsMatchIn(combined) -> 1080
             Regex("""720p?""").containsMatchIn(combined) -> 720
             Regex("""480p?""").containsMatchIn(combined) -> 480
             Regex("""360p?""").containsMatchIn(combined) -> 360
             Regex("""240p?""").containsMatchIn(combined) -> 240
-            else -> 0
+            else -> {
+                val generic = Regex("""(?:_|/|\b)(\d{3,4})p(?:\b|_|\.)""").find(combined)
+                val h = generic?.groupValues?.get(1)?.toIntOrNull()
+                if (h != null && h in 144..4320) h else 0
+            }
         }
+    }
+
+    private fun formatQualityLabel(height: Int, fallbackLabel: String?): Pair<String, String> = when {
+        height >= 2160 -> "2160p" to "2160p 4K"
+        height >= 1440 -> "1440p" to "1440p"
+        height >= 1080 -> "1080p" to "1080p"
+        height >= 720 -> "720p" to "720p"
+        height >= 480 -> "480p" to "480p"
+        height >= 360 -> "360p" to "360p"
+        height > 0 -> "${height}p" to "${height}p"
+        else -> "original" to (fallbackLabel?.trim()?.ifEmpty { null } ?: "Original")
     }
 
     fun extractRule34VideoQualities(html: String): List<VideoQualityVariant> {
@@ -183,12 +198,56 @@ object UrlSafety {
             val key = match.groupValues[1].lowercase()
             val cleaned = decodeHtmlEntities(match.groupValues[2]).trim()
             if (!isAllowedMediaUrl(cleaned, "rule34video") || !seenUrls.add(cleaned)) continue
-            val height = inferVideoHeight(cleaned, textLabels[key])
-            val id = if (height > 0) "${height}p" else "original"
+            val hint = textLabels[key]
+            val height = inferVideoHeight(cleaned, hint)
+            val (id, label) = formatQualityLabel(height, hint)
             if (!seenIds.add(id)) continue
-            variants.add(VideoQualityVariant(id, height, cleaned))
+            variants.add(VideoQualityVariant(id, label, height, cleaned))
         }
         return variants.sortedByDescending { it.height }
+    }
+
+    fun mp4NeedsTailMoov(head: ByteArray, totalSize: Long?): Boolean {
+        if (totalSize == null || totalSize <= head.size.toLong() || head.size < 16) return false
+        // Check for 'ftyp' box at offset 4..7
+        if (head[4] != 'f'.code.toByte() || head[5] != 't'.code.toByte() ||
+            head[6] != 'y'.code.toByte() || head[7] != 'p'.code.toByte()
+        ) {
+            return false
+        }
+        var offset = 0L
+        var sawMdatExtendingPastHead = false
+        while (offset + 8L <= head.size.toLong()) {
+            val i = offset.toInt()
+            val size32 = ((head[i].toLong() and 0xFF) shl 24) or
+                ((head[i + 1].toLong() and 0xFF) shl 16) or
+                ((head[i + 2].toLong() and 0xFF) shl 8) or
+                (head[i + 3].toLong() and 0xFF)
+            val isMoov = head[i + 4] == 'm'.code.toByte() && head[i + 5] == 'o'.code.toByte() &&
+                head[i + 6] == 'o'.code.toByte() && head[i + 7] == 'v'.code.toByte()
+            if (isMoov) return false
+
+            val boxSize: Long = when (size32) {
+                0L -> totalSize - offset
+                1L -> {
+                    if (offset + 16L > head.size.toLong()) break
+                    var s = 0L
+                    for (b in 8 until 16) {
+                        s = (s shl 8) or (head[i + b].toLong() and 0xFF)
+                    }
+                    s
+                }
+                else -> size32
+            }
+            if (boxSize < 8L) break
+            val isMdat = head[i + 4] == 'm'.code.toByte() && head[i + 5] == 'd'.code.toByte() &&
+                head[i + 6] == 'a'.code.toByte() && head[i + 7] == 't'.code.toByte()
+            if (isMdat && offset + boxSize > head.size.toLong()) {
+                sawMdatExtendingPastHead = true
+            }
+            offset += boxSize
+        }
+        return sawMdatExtendingPastHead
     }
 
     fun pickRule34VideoQuality(

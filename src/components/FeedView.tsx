@@ -254,6 +254,11 @@ export const FeedView = memo(function FeedView({
                   onWarmVideo={(urgent) => {
                     warmVideoStream(post.videoUrl, urgent, inlineVideoQuality);
                   }}
+                  onWarmFullscreenVideo={
+                    inlineVideoQuality !== videoQuality
+                      ? () => warmVideoStream(post.videoUrl, true, videoQuality)
+                      : undefined
+                  }
                   onOpenFullscreen={() => onOpenLightbox(index)}
                 />
               ) : (

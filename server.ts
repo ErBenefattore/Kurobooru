@@ -18,6 +18,7 @@ import {
   fetchVideoQualities,
   getCachedPostTagsForVideoUrl,
   getCachedVideoHead,
+  getCachedVideoTail,
   getServerAuthStatus,
   openProxiedImage,
   resolveVideoMediaUrl,
@@ -521,6 +522,40 @@ async function startServer() {
           if (!res.writableEnded) res.end();
         }
         return;
+      }
+    }
+
+    if (parsedRange && rangeHeader) {
+      const cachedTail = getCachedVideoTail(resolvedUrl, rawSource);
+      if (
+        cachedTail &&
+        parsedRange.start >= cachedTail.tailStart &&
+        parsedRange.start < cachedTail.totalSize &&
+        (parsedRange.end === undefined || parsedRange.end < cachedTail.totalSize)
+      ) {
+        const effectiveEnd = parsedRange.end ?? cachedTail.totalSize - 1;
+        const startIdx = parsedRange.start - cachedTail.tailStart;
+        const sliceLen = effectiveEnd - parsedRange.start + 1;
+        if (
+          startIdx >= 0 &&
+          sliceLen > 0 &&
+          startIdx + sliceLen <= cachedTail.bytes.byteLength
+        ) {
+          const slice = Buffer.from(
+            cachedTail.bytes.subarray(startIdx, startIdx + sliceLen)
+          );
+          res.status(206);
+          res.setHeader('Content-Type', cachedTail.contentType);
+          res.setHeader('Accept-Ranges', 'bytes');
+          res.setHeader('Content-Length', String(slice.length));
+          res.setHeader(
+            'Content-Range',
+            `bytes ${parsedRange.start}-${effectiveEnd}/${cachedTail.totalSize}`
+          );
+          res.setHeader('Cache-Control', 'public, max-age=1800');
+          res.end(slice);
+          return;
+        }
       }
     }
 

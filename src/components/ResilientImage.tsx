@@ -1,10 +1,13 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ImageOff, RefreshCw } from 'lucide-react';
-import { resolveDirectCdnImageUrl } from '../utils/authHeader';
+import {
+  resolveDirectCdnImageUrl,
+  toShardedImageProxyUrl,
+} from '../utils/authHeader';
 
 // Limit simultaneous multi-MB full-size upgrades so fast previews, videos, and /api/posts
 // are never starved behind concurrent 15 MB PNG downloads on HTTP/1.1 localhost proxies.
-const MAX_CONCURRENT_FULL_UPGRADES = 3;
+const MAX_CONCURRENT_FULL_UPGRADES = 4;
 let activeFullUpgrades = 0;
 const fullUpgradeQueue: Array<() => void> = [];
 
@@ -83,10 +86,10 @@ export const ResilientImage = memo(function ResilientImage({
       if (u && !list.includes(u)) list.push(u);
     };
     pushUnique(resolveDirectCdnImageUrl(src));
-    pushUnique(src);
+    pushUnique(toShardedImageProxyUrl(src));
     if (fallbackSrc) {
       pushUnique(resolveDirectCdnImageUrl(fallbackSrc));
-      pushUnique(fallbackSrc);
+      pushUnique(toShardedImageProxyUrl(fallbackSrc));
     }
     return list;
   }, [src, fallbackSrc]);
@@ -96,12 +99,14 @@ export const ResilientImage = memo(function ResilientImage({
     if (!placeholderSrc) return list;
     const direct = resolveDirectCdnImageUrl(placeholderSrc);
     if (direct && !list.includes(direct)) list.push(direct);
-    if (!list.includes(placeholderSrc)) list.push(placeholderSrc);
+    const sharded = toShardedImageProxyUrl(placeholderSrc);
+    if (sharded && !list.includes(sharded)) list.push(sharded);
     return list;
   }, [placeholderSrc]);
 
   const containerRef = useRef<HTMLSpanElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const placeholderImgRef = useRef<HTMLImageElement | null>(null);
   const prefetchTimerRef = useRef<number | null>(null);
   const releaseSlotRef = useRef<(() => void) | null>(null);
   const loadGenRef = useRef(0);
@@ -138,7 +143,8 @@ export const ResilientImage = memo(function ResilientImage({
     setPlaceholderIdx(0);
     setFailed(false);
     setRetryCount(0);
-    setPlaceholderLoaded(false);
+    const pImg = placeholderImgRef.current;
+    setPlaceholderLoaded(Boolean(pImg && pImg.complete && pImg.naturalWidth > 0));
     setPlaceholderFailed(false);
     setPlaceholderDismissed(false);
     const firstPlaceholder = placeholderCandidates[0];
@@ -220,36 +226,6 @@ export const ResilientImage = memo(function ResilientImage({
     };
   }, []);
 
-  // Automatically preload full-resolution image for fullscreen when card dwells in viewport
-  useEffect(() => {
-    if (!loaded || !onPrefetch) return;
-    const node = containerRef.current;
-    if (!node || typeof IntersectionObserver === 'undefined') return;
-    let dwellTimer: number | null = null;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries[0]?.isIntersecting) {
-          if (dwellTimer === null) {
-            dwellTimer = window.setTimeout(() => {
-              dwellTimer = null;
-              onPrefetch();
-              observer.disconnect();
-            }, 180);
-          }
-        } else if (dwellTimer !== null) {
-          window.clearTimeout(dwellTimer);
-          dwellTimer = null;
-        }
-      },
-      { threshold: 0.25 }
-    );
-    observer.observe(node);
-    return () => {
-      if (dwellTimer !== null) window.clearTimeout(dwellTimer);
-      observer.disconnect();
-    };
-  }, [loaded, onPrefetch]);
-
   const releaseUpgradeSlot = () => {
     releaseSlotRef.current?.();
     releaseSlotRef.current = null;
@@ -297,7 +273,7 @@ export const ResilientImage = memo(function ResilientImage({
     prefetchTimerRef.current = window.setTimeout(() => {
       prefetchTimerRef.current = null;
       onPrefetch();
-    }, 160);
+    }, 90);
   };
 
   const cancelPrefetch = () => {
@@ -368,11 +344,12 @@ export const ResilientImage = memo(function ResilientImage({
     >
       {showPlaceholder && (
         <img
+          ref={placeholderImgRef}
           src={resolvedPlaceholder}
           alt=""
           loading={priority ? 'eager' : 'lazy'}
           fetchPriority={priority ? 'high' : 'auto'}
-          decoding="async"
+          decoding={immediate ? 'sync' : 'async'}
           referrerPolicy="no-referrer"
           aria-hidden="true"
           onLoad={() => setPlaceholderLoaded(true)}
@@ -406,7 +383,7 @@ export const ResilientImage = memo(function ResilientImage({
           alt={loaded ? alt : ''}
           loading={priority ? 'eager' : 'lazy'}
           fetchPriority={priority ? 'high' : needsStagedUpgrade ? 'low' : 'auto'}
-          decoding={priority ? 'sync' : 'async'}
+          decoding={priority && !immediate ? 'sync' : 'async'}
           referrerPolicy="no-referrer"
           onLoad={handleLoad}
           onError={handleError}

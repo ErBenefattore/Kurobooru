@@ -141,7 +141,7 @@ export const GalleryView = memo(function GalleryView({
             const imageSrc = pauseGif
               ? post.thumbUrl
               : isCompactMobile
-                ? columnCount >= 3 && !post.isAnimatedGif
+                ? (columnCount >= 3 || post.source === 'paheal') && !post.isAnimatedGif
                   ? post.thumbUrl
                   : post.previewUrl
                 : fullSizeImages
@@ -179,6 +179,11 @@ export const GalleryView = memo(function GalleryView({
                     onWarmVideo={(urgent) => {
                       warmVideoStream(post.videoUrl, urgent, inlineVideoQuality);
                     }}
+                    onWarmFullscreenVideo={
+                      inlineVideoQuality !== videoQuality
+                        ? () => warmVideoStream(post.videoUrl, true, videoQuality)
+                        : undefined
+                    }
                     onOpenFullscreen={() => onOpenLightbox(index)}
                   />
                 ) : (

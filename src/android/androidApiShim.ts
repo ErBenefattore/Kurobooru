@@ -9,17 +9,22 @@ import {
   fetchBoardPosts,
   fetchPostCategorizedTags,
   fetchTagSuggestions,
-  fetchVideoQualities,
   getServerAuthStatus,
   setUpstreamFetch,
 } from '../server/boardClients';
 import { isAllowedMediaUrl } from '../server/urlSafety';
+import { toShardedApiProxyUrl } from '../utils/authHeader';
 import { parseRatingFilterParam } from '../utils/tagQuery';
 
 declare global {
   interface Window {
     __KUROBOORU_ANDROID__?: boolean;
     __KUROBOORU_ANDROID_ACCENT__?: string;
+    __KUROBOORU_PROXY_PORTS__?: {
+      api?: number[];
+      image?: number[];
+      video?: number[];
+    };
     __kurobooruHandleBack?: () => boolean;
     __kurobooruOnSiteVerified?: (siteId: string, cookie: string) => void;
     __kurobooruOnDeviceUnlocked?: (ok: boolean) => void;
@@ -210,9 +215,9 @@ export function installAndroidApiShim(): void {
     const headers = normalizeHeadersRecord(init?.headers);
     const redirect = init?.redirect || 'follow';
 
-    const relayRes = await rawFetch('/__relay', {
+    const relayRes = await rawFetch(toShardedApiProxyUrl('/__relay', targetUrl), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
       body: JSON.stringify({
         url: targetUrl,
         method,
@@ -376,17 +381,10 @@ export function installAndroidApiShim(): void {
     }
 
     if (pathname === '/api/video-qualities') {
-      const rawUrl = (parsed.searchParams.get('url') || '').trim();
-      const rawSource = (parsed.searchParams.get('source') || '').toLowerCase() as BoardSource;
-      if (!VALID_BOARD_SOURCES.has(rawSource) || !isAllowedMediaUrl(rawUrl, rawSource)) {
-        return jsonResponse({ qualities: [], defaultQuality: null }, 400);
-      }
-      try {
-        const data = await fetchVideoQualities(rawUrl, rawSource);
-        return jsonResponse(data);
-      } catch {
-        return jsonResponse({ qualities: [], defaultQuality: null });
-      }
+      return rawFetch(
+        toShardedApiProxyUrl(parsed.pathname + parsed.search, parsed.search),
+        init
+      );
     }
 
     return rawFetch(input, init);

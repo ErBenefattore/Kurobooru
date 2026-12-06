@@ -275,6 +275,68 @@ export function buildProxyVideoUrl(
   return `/api/video?${params.toString()}`;
 }
 
+export function mp4NeedsTailMoov(
+  head: Uint8Array,
+  totalSize: number | null
+): boolean {
+  if (totalSize === null || totalSize <= head.byteLength || head.byteLength < 16) {
+    return false;
+  }
+  // Check for 'ftyp' box at offset 4..7
+  if (
+    head[4] !== 0x66 || // f
+    head[5] !== 0x74 || // t
+    head[6] !== 0x79 || // y
+    head[7] !== 0x70 // p
+  ) {
+    return false;
+  }
+  let offset = 0;
+  let sawMdatExtendingPastHead = false;
+  while (offset + 8 <= head.byteLength) {
+    const size32 =
+      ((head[offset] << 24) >>> 0) |
+      (head[offset + 1] << 16) |
+      (head[offset + 2] << 8) |
+      head[offset + 3];
+    const isMoov =
+      head[offset + 4] === 0x6d && // m
+      head[offset + 5] === 0x6f && // o
+      head[offset + 6] === 0x6f && // o
+      head[offset + 7] === 0x76; // v
+    if (isMoov) return false;
+
+    let boxSize = size32;
+    if (size32 === 0) {
+      boxSize = totalSize - offset;
+    } else if (size32 === 1) {
+      if (offset + 16 > head.byteLength) break;
+      const hi =
+        ((head[offset + 8] << 24) >>> 0) |
+        (head[offset + 9] << 16) |
+        (head[offset + 10] << 8) |
+        head[offset + 11];
+      const lo =
+        ((head[offset + 12] << 24) >>> 0) |
+        (head[offset + 13] << 16) |
+        (head[offset + 14] << 8) |
+        head[offset + 15];
+      boxSize = hi * 4294967296 + lo;
+    }
+    if (boxSize < 8) break;
+    const isMdat =
+      head[offset + 4] === 0x6d && // m
+      head[offset + 5] === 0x64 && // d
+      head[offset + 6] === 0x61 && // a
+      head[offset + 7] === 0x74; // t
+    if (isMdat && offset + boxSize > head.byteLength) {
+      sawMdatExtendingPastHead = true;
+    }
+    offset += boxSize;
+  }
+  return sawMdatExtendingPastHead;
+}
+
 export function deriveRule34VideoHighResPoster(thumbUrl: string): string {
   // Rule34Video cards serve 336x189/1.jpg, while /preview.jpg in the parent video folder is crisp HD (~500KB)
   const match = thumbUrl.match(
@@ -458,6 +520,35 @@ function pickDanbooruFamilyPreviewImage(
   return fallbackPreview;
 }
 
+function pickDanbooruFamilyPreviewVideo(
+  item: DanbooruApiItem,
+  fullVideoUrl: string,
+  source: 'danbooru' | 'allthefallen'
+): string {
+  const variants = item.media_asset?.variants;
+  if (Array.isArray(variants) && variants.length > 0) {
+    const videoVariants = variants.filter(
+      (v) =>
+        v.url &&
+        v.file_ext &&
+        /^(?:mp4|webm)$/i.test(v.file_ext) &&
+        v.type !== 'original' &&
+        isAllowedMediaUrl(v.url, source)
+    );
+    const preferred =
+      videoVariants.find(
+        (v) => v.type === 'sample' && /\.mp4(?:\?|$)/i.test(v.url || '')
+      ) ||
+      videoVariants.find((v) => v.type === 'sample') ||
+      videoVariants.find((v) => /\.mp4(?:\?|$)/i.test(v.url || '')) ||
+      videoVariants[0];
+    if (preferred?.url) {
+      return preferred.url;
+    }
+  }
+  return fullVideoUrl;
+}
+
 function parseDanbooruFamilyPostsJson(
   data: unknown,
   source: 'danbooru' | 'allthefallen',
@@ -524,6 +615,15 @@ function parseDanbooruFamilyPostsJson(
       video && isAllowedMediaUrl(full, source)
         ? buildProxyVideoUrl(full, source, id)
         : null;
+    const previewVideoRaw = video
+      ? pickDanbooruFamilyPreviewVideo(item, full, source)
+      : '';
+    const previewVideoProxyUrl =
+      video && previewVideoRaw && isAllowedMediaUrl(previewVideoRaw, source)
+        ? previewVideoRaw === full
+          ? videoSourceUrl
+          : buildProxyVideoUrl(previewVideoRaw, source, id)
+        : videoSourceUrl;
 
     const videoPosterRaw = video
       ? pickDanbooruFamilyHighResPoster(item, thumb, source)
@@ -566,7 +666,7 @@ function parseDanbooruFamilyPostsJson(
       fullUrl: fullProxyUrl,
       thumbUrl: buildProxyImageUrl(thumb, source, 'thumb'),
       videoUrl: videoSourceUrl,
-      previewVideoUrl: videoSourceUrl,
+      previewVideoUrl: previewVideoProxyUrl,
       postUrl: `${basePostUrl}${encodeURIComponent(id)}`,
       width: typeof item.image_width === 'number' ? item.image_width : null,
       height: typeof item.image_height === 'number' ? item.image_height : null,
