@@ -4,6 +4,11 @@ All notable changes and downloadable Android APK builds of **Kurobooru** are doc
 
 ---
 
+## v1.3.5 (versionCode 23)
+- Fullscreen hold-to-2× gives one haptic pulse when fast-forward starts.
+- Media filters apply alongside tag searches. Gelbooru video results include WebM uploads, and Rule34Video checks required and excluded tags against each video's tags.
+- Video preloading starts earlier, prioritizes playback requests, and retries failed warmups.
+
 ## v1.3.4 (versionCode 22)
 - **Eliminated WebView IO Thread Serialization:** Made Android `shouldInterceptRequest` strictly memory-only (0ms) so `/api/image`, `/api/video`, and `/__relay` requests never serialize behind blocking network or probe calls on Chromium's internal IO thread.
 - **Multi-Lane Sharded Loopback Proxy & `TCP_NODELAY`:** Added dedicated sharded `127.0.0.1` worker ports for API, image, and video lanes (eliminating HTTP/1.1 6-socket head-of-line blocking), enabled `TCP_NODELAY`, and shared OkHttp's HTTP/2 TLS connection pool with `videoOkHttp`.
