@@ -105,7 +105,27 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        webView = WebView(this).apply {
+        webView = object : WebView(this) {
+            override fun performHapticFeedback(feedbackConstant: Int): Boolean {
+                if (
+                    feedbackConstant == HapticFeedbackConstants.LONG_PRESS ||
+                    feedbackConstant == HapticFeedbackConstants.CONTEXT_CLICK
+                ) {
+                    return false
+                }
+                return super.performHapticFeedback(feedbackConstant)
+            }
+
+            override fun performHapticFeedback(feedbackConstant: Int, flags: Int): Boolean {
+                if (
+                    feedbackConstant == HapticFeedbackConstants.LONG_PRESS ||
+                    feedbackConstant == HapticFeedbackConstants.CONTEXT_CLICK
+                ) {
+                    return false
+                }
+                return super.performHapticFeedback(feedbackConstant, flags)
+            }
+        }.apply {
             setBackgroundColor(Color.parseColor("#0D1510"))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,

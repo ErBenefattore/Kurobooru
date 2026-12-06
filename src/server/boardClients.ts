@@ -49,6 +49,7 @@ import type {
   BoardPost,
   BoardSource,
   CategorizedTags,
+  MediaFilter,
   PostsResponse,
   PostTagsResponse,
   RatingFilterSettings,
@@ -72,12 +73,15 @@ import {
 import {
   categorizeTagsFromTypeMap,
   classifyFlatTags,
+  decomposeBooruQualifiedTag,
   deriveBooruHighResCandidates,
   deriveBooruVideoCandidates,
   extractRule34VideoQualities,
   isAllowedMediaUrl,
+  matchesMediaFilter,
   mp4NeedsTailMoov,
   normalizeKeyPairCredentials,
+  normalizeRule34VideoTagKey,
   parseAllTheFallenAutocompleteJson,
   parseAllTheFallenPostsJson,
   parseBooruTagTypesXmlToMap,
@@ -293,6 +297,12 @@ function resolveTbibAuth(client?: SiteCredentials): {
   return getServerTbibCreds();
 }
 
+let lastKnownAtfCreds: {
+  username?: string;
+  apiKey?: string;
+  authToken?: string;
+} | null = null;
+
 function resolveAllTheFallenAuth(client?: SiteCredentials): {
   username?: string;
   apiKey?: string;
@@ -302,9 +312,10 @@ function resolveAllTheFallenAuth(client?: SiteCredentials): {
   const apiKey = client?.apiKey?.trim() || undefined;
   const authToken = client?.authToken?.trim() || undefined;
   if ((username && apiKey) || authToken) {
-    return { username, apiKey, authToken };
+    lastKnownAtfCreds = { username, apiKey, authToken };
+    return lastKnownAtfCreds;
   }
-  return getServerAllTheFallenCreds();
+  return getServerAllTheFallenCreds() || lastKnownAtfCreds;
 }
 
 function resolveRule34VideoAuth(
@@ -902,12 +913,140 @@ function buildGelbooruRatingTokens(
   return tokens;
 }
 
+const BROAD_BOORU_TAGS = new Set([
+  '1girl',
+  '1boy',
+  'solo',
+  '2girls',
+  'multiple_girls',
+  'breasts',
+  'large_breasts',
+  'medium_breasts',
+  'small_breasts',
+  'ass',
+  'highres',
+  'absurdres',
+  'looking_at_viewer',
+  'blush',
+  'smile',
+  'open_mouth',
+  'long_hair',
+  'short_hair',
+  'animated',
+  'video',
+  'mp4',
+  'webm',
+  'gif',
+  'animated_gif',
+  'sound',
+  'has_audio',
+  'censored',
+  'uncensored',
+]);
+
+function appendUniqueQueryTokens(
+  queryParts: string[],
+  existingTokens: Array<{ tag: string; excluded: boolean }>,
+  additions: string[]
+): void {
+  const seen = new Set<string>();
+  for (const t of existingTokens) {
+    seen.add(t.tag.toLowerCase());
+  }
+  for (const p of queryParts) {
+    seen.add(p.replace(/^-/, '').toLowerCase());
+  }
+  for (const item of additions) {
+    const key = item.replace(/^-/, '').toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      queryParts.push(item);
+    }
+  }
+}
+
+function buildDanbooruMediaMeta(mediaFilter: MediaFilter): string | null {
+  if (mediaFilter === 'video') return 'filetype:mp4,webm';
+  if (mediaFilter === 'gif') return 'filetype:gif';
+  if (mediaFilter === 'image') return '-filetype:mp4,webm,gif';
+  return null;
+}
+
+function selectPrioritizedDanbooruTokens(
+  includedTokens: Array<{ tag: string; excluded: boolean }>,
+  count: number
+): Array<{ tag: string; excluded: boolean }> {
+  if (count <= 0) return [];
+  if (includedTokens.length <= count) return includedTokens;
+
+  const scored = includedTokens.map((tok, idx) => {
+    const lower = tok.tag.toLowerCase();
+    let priority = 10;
+    if (/^.+_\([^()]+\)$/.test(lower)) priority += 30;
+    if (!BROAD_BOORU_TAGS.has(lower)) priority += 20;
+    if (lower.includes(':')) priority -= 15;
+    // Slight preference for later/narrower tags when tied
+    priority += idx * 0.1;
+    return { tok, priority };
+  });
+  scored.sort((a, b) => b.priority - a.priority);
+  return scored.slice(0, count).map((s) => s.tok);
+}
+
+function postMatchesDanbooruIncludedToken(
+  post: BoardPost,
+  reqLower: string,
+  postTagSet: ReadonlySet<string>
+): boolean {
+  if (postTagSet.has(reqLower)) return true;
+  if (reqLower === 'video' || reqLower === 'mp4' || reqLower === 'webm') {
+    return post.mediaType === 'video';
+  }
+  if (reqLower === 'gif' || reqLower === 'animated_gif') {
+    return Boolean(post.isAnimatedGif);
+  }
+  if (reqLower === 'animated') {
+    return post.mediaType === 'video' || Boolean(post.isAnimatedGif);
+  }
+  if (reqLower.startsWith('pool:')) {
+    const poolId = reqLower.slice(5);
+    return Boolean(poolId && post.poolIds?.includes(poolId));
+  }
+  if (reqLower.startsWith('parent:')) {
+    const parentId = reqLower.slice(7);
+    return Boolean(parentId && (post.parentId === parentId || post.id === parentId));
+  }
+  if (
+    reqLower.startsWith('rating:') ||
+    reqLower.startsWith('order:') ||
+    reqLower.startsWith('sort:') ||
+    reqLower.startsWith('filetype:') ||
+    reqLower.startsWith('file_ext:') ||
+    reqLower.startsWith('status:')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function applyClientDanbooruSort(posts: BoardPost[], sort: SortOrder): BoardPost[] {
+  if (posts.length <= 1) return posts;
+  if (sort === 'score' || sort === 'popular' || sort === 'views') {
+    return [...posts].sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+  }
+  if (sort === 'oldest') {
+    return [...posts].sort((a, b) => Number(a.id) - Number(b.id));
+  }
+  return posts;
+}
+
 async function fetchDanbooruPosts(
   rawTags: string,
   page: number,
   sort: SortOrder,
   clientCreds?: SiteCredentials,
-  ratingFilter?: RatingFilterSettings
+  ratingFilter?: RatingFilterSettings,
+  mediaFilter: MediaFilter = 'all'
 ): Promise<BoardPost[]> {
   const tokens = parseTagQuery(rawTags);
   const auth = resolveDanbooruAuth(clientCreds);
@@ -925,37 +1064,28 @@ async function fetchDanbooruPosts(
   const ratingMeta = !hasRatingMetaToken(tokens)
     ? buildDanbooruRatingMeta(ratingFilter)
     : null;
-  const metaReserve = (orderMeta ? 1 : 0) + (ratingMeta ? 1 : 0);
-
-  const serverQueryParts: string[] = [];
-  const tagSlots =
-    metaReserve > 0 && includedTokens.length < maxServerTags
-      ? Math.max(1, maxServerTags - metaReserve)
-      : maxServerTags;
-
-  for (const t of includedTokens) {
-    if (serverQueryParts.length < tagSlots) {
-      serverQueryParts.push(t.tag);
-    }
-  }
-  if (ratingMeta && serverQueryParts.length < maxServerTags) {
-    serverQueryParts.push(ratingMeta);
-  }
-  if (orderMeta && serverQueryParts.length < maxServerTags) {
-    serverQueryParts.push(orderMeta);
-  }
+  const hasExplicitFiletype = tokens.some((t) =>
+    /^(?:filetype|file_ext):/i.test(t.tag)
+  );
+  const mediaMeta = !hasExplicitFiletype
+    ? buildDanbooruMediaMeta(mediaFilter)
+    : null;
+  const chosenIncluded = includedTokens.slice(0, maxServerTags);
+  const serverQueryParts = chosenIncluded.map((t) => t.tag);
+  // Danbooru treats rating and filetype as free metatags.
+  const sentOrderMeta = Boolean(orderMeta && serverQueryParts.length < maxServerTags);
+  if (sentOrderMeta && orderMeta) serverQueryParts.push(orderMeta);
   for (const t of excludedTokens) {
-    if (serverQueryParts.length < maxServerTags) {
-      serverQueryParts.push(`-${t.tag}`);
-    }
+    if (serverQueryParts.length < maxServerTags) serverQueryParts.push(`-${t.tag}`);
   }
+  if (mediaMeta) serverQueryParts.push(mediaMeta);
+  if (ratingMeta) serverQueryParts.push(ratingMeta);
 
-  const apiUrl = new URL('https://danbooru.donmai.us/posts.json');
-  apiUrl.searchParams.set('limit', '30');
-  apiUrl.searchParams.set('page', String(page));
-  if (serverQueryParts.length > 0) {
-    apiUrl.searchParams.set('tags', serverQueryParts.join(' '));
-  }
+  const needsClientFiltering =
+    chosenIncluded.length < includedTokens.length ||
+    (mediaFilter !== 'all' && !mediaMeta) ||
+    (!sentOrderMeta && Boolean(orderMeta));
+  const fetchLimit = needsClientFiltering ? '100' : '30';
 
   const headers: Record<string, string> = {
     'User-Agent': DANBOORU_UA,
@@ -967,59 +1097,78 @@ async function fetchDanbooruPosts(
     )}`;
   }
 
-  const res = await upstreamFetch(apiUrl.toString(), {
-    headers,
-    signal: AbortSignal.timeout(9000),
-  });
+  const runDanbooruQuery = async (
+    queryParts: string[],
+    limitStr: string
+  ): Promise<BoardPost[]> => {
+    const apiUrl = new URL('https://danbooru.donmai.us/posts.json');
+    apiUrl.searchParams.set('limit', limitStr);
+    apiUrl.searchParams.set('page', String(page));
+    if (queryParts.length > 0) {
+      apiUrl.searchParams.set('tags', queryParts.join(' '));
+    }
 
-  if (res.status === 401 || res.status === 403) {
-    throw new Error(
-      'danbooru.donmai.us rejected credentials — check your Danbooru username & API key in Settings → Accounts'
-    );
-  }
-  if (!res.ok) {
-    throw new Error(`danbooru.donmai.us returned HTTP ${res.status}`);
-  }
-
-  const json = await res.json();
-  let posts = parseDanbooruPostsJson(json);
-
-  if (includedTokens.length > tagSlots) {
-    const extraRequired = includedTokens
-      .slice(tagSlots)
-      .map((t) => t.tag.toLowerCase());
-    posts = posts.filter((post) => {
-      const postTagSet = new Set(post.tags.map((t) => t.toLowerCase()));
-      return extraRequired.every((req) => postTagSet.has(req));
+    const res = await upstreamFetch(apiUrl.toString(), {
+      headers,
+      signal: AbortSignal.timeout(9000),
     });
-  }
 
-  return filterPostsByExcludedTags(posts, tokens).slice(0, 30);
+    if (res.status === 401 || res.status === 403) {
+      throw new Error(
+        'danbooru.donmai.us rejected credentials — check your Danbooru username & API key in Settings → Accounts'
+      );
+    }
+    if (!res.ok) {
+      throw new Error(`danbooru.donmai.us returned HTTP ${res.status}`);
+    }
+
+    const json = await res.json();
+    return parseDanbooruPostsJson(json);
+  };
+
+  const verifyPosts = (rawPosts: BoardPost[]): BoardPost[] => {
+    let list = rawPosts.filter((p) => matchesMediaFilter(p, mediaFilter));
+    if (includedTokens.length > 0) {
+      const chosenSet = new Set(chosenIncluded.map((t) => t.tag.toLowerCase()));
+      const extraRequired = includedTokens
+        .map((t) => t.tag.toLowerCase())
+        .filter((req) => !chosenSet.has(req));
+      if (extraRequired.length > 0) {
+        list = list.filter((post) => {
+          const postTagSet = new Set(post.tags.map((t) => t.toLowerCase()));
+          return extraRequired.every((req) =>
+            postMatchesDanbooruIncludedToken(post, req, postTagSet)
+          );
+        });
+      }
+    }
+    list = filterPostsByRatings(filterPostsByExcludedTags(list, tokens), ratingFilter);
+    if (!sentOrderMeta && orderMeta && sort !== 'random') {
+      list = applyClientDanbooruSort(list, sort);
+    }
+    return list;
+  };
+
+  return verifyPosts(await runDanbooruQuery(serverQueryParts, fetchLimit));
 }
 
 async function fetchPahealPosts(
   rawTags: string,
   page: number,
   sort: SortOrder,
-  clientCreds?: SiteCredentials
+  clientCreds?: SiteCredentials,
+  mediaFilter: MediaFilter = 'all'
 ): Promise<BoardPost[]> {
   const tokens = parseTagQuery(rawTags);
   const auth = resolvePahealAuth(clientCreds);
-  const queryParts = tokens.map((t) => (t.excluded ? `-${t.tag}` : t.tag));
+  const baseQueryParts = tokens.map((t) => (t.excluded ? `-${t.tag}` : t.tag));
 
   if (sort === 'score' || sort === 'popular' || sort === 'views') {
-    queryParts.push('order=score');
+    baseQueryParts.push('order=score');
   } else if (sort === 'oldest') {
-    queryParts.push('order=id_asc');
+    baseQueryParts.push('order=id_asc');
   } else if (sort === 'random') {
-    queryParts.push('order=random');
-  }
-
-  const apiUrl = new URL('https://rule34.paheal.net/api/danbooru/find_posts');
-  apiUrl.searchParams.set('limit', '30');
-  apiUrl.searchParams.set('page', String(page));
-  if (queryParts.length > 0) {
-    apiUrl.searchParams.set('tags', queryParts.join(' '));
+    baseQueryParts.push('order=random');
   }
 
   const headers: Record<string, string> = {
@@ -1032,18 +1181,66 @@ async function fetchPahealPosts(
     headers.Cookie = cookie;
   }
 
-  const res = await upstreamFetch(apiUrl.toString(), {
-    headers,
-    signal: AbortSignal.timeout(9500),
-  });
+  const runPahealQuery = async (
+    extraParts: string[],
+    limit: number
+  ): Promise<BoardPost[]> => {
+    const queryParts = [...baseQueryParts];
+    for (const extToken of extraParts) {
+      if (
+        !queryParts.some(
+          (p) => p.toLowerCase() === extToken.toLowerCase() || /^ext=/i.test(p)
+        )
+      ) {
+        queryParts.push(extToken);
+      }
+    }
+    const apiUrl = new URL('https://rule34.paheal.net/api/danbooru/find_posts');
+    apiUrl.searchParams.set('limit', String(limit));
+    apiUrl.searchParams.set('page', String(page));
+    if (queryParts.length > 0) {
+      apiUrl.searchParams.set('tags', queryParts.join(' '));
+    }
 
-  if (!res.ok) {
-    throw new Error(`rule34.paheal.net returned HTTP ${res.status}`);
+    const res = await upstreamFetch(apiUrl.toString(), {
+      headers,
+      signal: AbortSignal.timeout(9500),
+    });
+
+    if (!res.ok) {
+      throw new Error(`rule34.paheal.net returned HTTP ${res.status}`);
+    }
+
+    const xml = await res.text();
+    return parsePahealXml(xml);
+  };
+
+  let posts: BoardPost[];
+  if (mediaFilter === 'video') {
+    const [mp4Posts, webmPosts] = await Promise.all([
+      runPahealQuery(['ext=mp4'], 30),
+      runPahealQuery(['ext=webm'], 20).catch(() => [] as BoardPost[]),
+    ]);
+    const combined = interleavePosts([mp4Posts, webmPosts]);
+    if (sort === 'recent') {
+      combined.sort((a, b) => Number(b.id) - Number(a.id));
+    } else if (sort === 'oldest') {
+      combined.sort((a, b) => Number(a.id) - Number(b.id));
+    } else if (sort === 'score' || sort === 'popular' || sort === 'views') {
+      combined.sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+    }
+    posts = combined;
+  } else if (mediaFilter === 'gif') {
+    posts = await runPahealQuery(['ext=gif'], 40);
+  } else if (mediaFilter === 'image') {
+    posts = await runPahealQuery([], 50);
+  } else {
+    posts = await runPahealQuery([], 30);
   }
 
-  const xml = await res.text();
-  const posts = parsePahealXml(xml);
-  return filterPostsByExcludedTags(posts, tokens).slice(0, 30);
+  return filterPostsByExcludedTags(posts, tokens)
+    .filter((p) => matchesMediaFilter(p, mediaFilter))
+    .slice(0, 30);
 }
 
 async function fetchRule34Posts(
@@ -1051,7 +1248,8 @@ async function fetchRule34Posts(
   page: number,
   sort: SortOrder,
   clientCreds?: SiteCredentials,
-  ratingFilter?: RatingFilterSettings
+  ratingFilter?: RatingFilterSettings,
+  mediaFilter: MediaFilter = 'all'
 ): Promise<BoardPost[]> {
   const creds = resolveRule34Auth(clientCreds);
 
@@ -1065,6 +1263,20 @@ async function fetchRule34Posts(
 
   const tokens = parseTagQuery(rawTags);
   const queryParts = tokens.map((t) => (t.excluded ? `-${t.tag}` : t.tag));
+
+  if (mediaFilter === 'video') {
+    appendUniqueQueryTokens(queryParts, tokens, ['video', '-gif', '-animated_gif']);
+  } else if (mediaFilter === 'gif') {
+    appendUniqueQueryTokens(queryParts, tokens, ['gif', '-video', '-webm', '-mp4']);
+  } else if (mediaFilter === 'image') {
+    appendUniqueQueryTokens(queryParts, tokens, [
+      '-video',
+      '-gif',
+      '-animated_gif',
+      '-webm',
+      '-mp4',
+    ]);
+  }
 
   if (!hasRatingMetaToken(tokens)) {
     queryParts.push(...buildGelbooruRatingTokens(ratingFilter));
@@ -1083,7 +1295,7 @@ async function fetchRule34Posts(
   apiUrl.searchParams.set('s', 'post');
   apiUrl.searchParams.set('q', 'index');
   apiUrl.searchParams.set('json', '1');
-  apiUrl.searchParams.set('limit', '30');
+  apiUrl.searchParams.set('limit', mediaFilter === 'all' ? '30' : '45');
   apiUrl.searchParams.set('pid', String(Math.max(0, page - 1)));
   apiUrl.searchParams.set('api_key', creds.apiKey);
   apiUrl.searchParams.set('user_id', creds.userId);
@@ -1133,7 +1345,9 @@ async function fetchRule34Posts(
     }
 
     const posts = parseRule34XxxJson(parsedJson);
-    const filtered = filterPostsByExcludedTags(posts, tokens).slice(0, 30);
+    const filtered = filterPostsByExcludedTags(posts, tokens)
+      .filter((p) => matchesMediaFilter(p, mediaFilter))
+      .slice(0, 30);
     return enrichBooruPostsTagCategoriesFast(filtered);
   });
 }
@@ -1143,12 +1357,26 @@ async function fetchGelbooruPosts(
   page: number,
   sort: SortOrder,
   clientCreds?: SiteCredentials,
-  ratingFilter?: RatingFilterSettings
+  ratingFilter?: RatingFilterSettings,
+  mediaFilter: MediaFilter = 'all'
 ): Promise<BoardPost[]> {
   const creds = resolveGelbooruAuth(clientCreds);
 
   const tokens = parseTagQuery(rawTags);
   const queryParts = tokens.map((t) => (t.excluded ? `-${t.tag}` : t.tag));
+
+  if (mediaFilter === 'video') {
+    queryParts.push('{video ~ webm ~ mp4}');
+  } else if (mediaFilter === 'gif') {
+    queryParts.push('{animated_gif ~ gif}');
+  } else if (mediaFilter === 'image') {
+    appendUniqueQueryTokens(queryParts, tokens, [
+      '-video',
+      '-animated_gif',
+      '-webm',
+      '-mp4',
+    ]);
+  }
 
   if (!hasRatingMetaToken(tokens)) {
     queryParts.push(...buildGelbooruNativeRatingTokens(ratingFilter));
@@ -1167,7 +1395,7 @@ async function fetchGelbooruPosts(
   apiUrl.searchParams.set('s', 'post');
   apiUrl.searchParams.set('q', 'index');
   apiUrl.searchParams.set('json', '1');
-  apiUrl.searchParams.set('limit', '30');
+  apiUrl.searchParams.set('limit', mediaFilter === 'all' ? '30' : '45');
   apiUrl.searchParams.set('pid', String(Math.max(0, page - 1)));
   if (creds) {
     apiUrl.searchParams.set('api_key', creds.apiKey);
@@ -1235,7 +1463,8 @@ async function fetchGelbooruPosts(
         }
 
         const posts = parseGelbooruJson(parsedJson);
-        const filtered = filterPostsByExcludedTags(posts, tokens).slice(0, 30);
+        const filtered = filterPostsByExcludedTags(posts, tokens)
+          .filter((p) => matchesMediaFilter(p, mediaFilter));
         return enrichBooruPostsTagCategoriesFast(filtered);
       } catch (err) {
         const typed = err as Error & { authRequired?: boolean };
@@ -1255,37 +1484,27 @@ async function fetchTbibPosts(
   page: number,
   sort: SortOrder,
   clientCreds?: SiteCredentials,
-  ratingFilter?: RatingFilterSettings
+  ratingFilter?: RatingFilterSettings,
+  mediaFilter: MediaFilter = 'all'
 ): Promise<BoardPost[]> {
   const tokens = parseTagQuery(rawTags);
   const creds = resolveTbibAuth(clientCreds);
-  const queryParts = tokens.map((t) => (t.excluded ? `-${t.tag}` : t.tag));
 
-  if (!hasRatingMetaToken(tokens)) {
-    queryParts.push(...buildGelbooruRatingTokens(ratingFilter));
-  }
-
-  if (sort === 'score' || sort === 'popular' || sort === 'views') {
-    queryParts.push('sort:score:desc');
-  } else if (sort === 'oldest') {
-    queryParts.push('sort:id:asc');
-  } else if (sort === 'random') {
-    queryParts.push('sort:random');
-  }
-
-  const apiUrl = new URL('https://tbib.org/index.php');
-  apiUrl.searchParams.set('page', 'dapi');
-  apiUrl.searchParams.set('s', 'post');
-  apiUrl.searchParams.set('q', 'index');
-  apiUrl.searchParams.set('limit', '30');
-  apiUrl.searchParams.set('pid', String(Math.max(0, page - 1)));
-  if (creds?.apiKey && creds?.userId) {
-    apiUrl.searchParams.set('api_key', creds.apiKey);
-    apiUrl.searchParams.set('user_id', creds.userId);
-  }
-  if (queryParts.length > 0) {
-    apiUrl.searchParams.set('tags', queryParts.join(' '));
-  }
+  const buildTbibParts = (mediaTokens: string[]): string[] => {
+    const queryParts = tokens.map((t) => (t.excluded ? `-${t.tag}` : t.tag));
+    appendUniqueQueryTokens(queryParts, tokens, mediaTokens);
+    if (!hasRatingMetaToken(tokens)) {
+      queryParts.push(...buildGelbooruRatingTokens(ratingFilter));
+    }
+    if (sort === 'score' || sort === 'popular' || sort === 'views') {
+      queryParts.push('sort:score:desc');
+    } else if (sort === 'oldest') {
+      queryParts.push('sort:id:asc');
+    } else if (sort === 'random') {
+      queryParts.push('sort:random');
+    }
+    return queryParts;
+  };
 
   const headers: Record<string, string> = {
     'User-Agent': BROWSER_UA,
@@ -1297,37 +1516,76 @@ async function fetchTbibPosts(
     headers.Cookie = cookie;
   }
 
-  let res: Response | null = null;
-  let lastError: unknown = null;
-  for (const timeoutMs of [5500, 7500]) {
-    try {
-      const attempt = await upstreamFetch(apiUrl.toString(), {
-        headers,
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      res = attempt;
-      break;
-    } catch (err) {
-      lastError = err;
+  const runTbibQuery = async (queryParts: string[]): Promise<BoardPost[]> => {
+    const apiUrl = new URL('https://tbib.org/index.php');
+    apiUrl.searchParams.set('page', 'dapi');
+    apiUrl.searchParams.set('s', 'post');
+    apiUrl.searchParams.set('q', 'index');
+    apiUrl.searchParams.set('limit', mediaFilter === 'all' ? '30' : '50');
+    apiUrl.searchParams.set('pid', String(Math.max(0, page - 1)));
+    if (creds?.apiKey && creds?.userId) {
+      apiUrl.searchParams.set('api_key', creds.apiKey);
+      apiUrl.searchParams.set('user_id', creds.userId);
     }
+    if (queryParts.length > 0) {
+      apiUrl.searchParams.set('tags', queryParts.join(' '));
+    }
+
+    let res: Response | null = null;
+    let lastError: unknown = null;
+    for (const timeoutMs of [5500, 7500]) {
+      try {
+        const attempt = await upstreamFetch(apiUrl.toString(), {
+          headers,
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        res = attempt;
+        break;
+      } catch (err) {
+        lastError = err;
+      }
+    }
+
+    if (!res) {
+      throw lastError instanceof Error
+        ? lastError
+        : new Error('tbib.org request timed out');
+    }
+
+    if (!res.ok) {
+      throw new Error(`tbib.org API returned HTTP ${res.status}`);
+    }
+
+    const xml = (await res.text()).trim();
+    if (!xml) return [];
+    return parseTbibXml(xml);
+  };
+
+  const primaryMediaTokens =
+    mediaFilter === 'video'
+      ? ['video', '-animated_gif', '-gif']
+      : mediaFilter === 'gif'
+        ? ['animated_gif', '-video', '-webm', '-mp4']
+        : mediaFilter === 'image'
+          ? ['-video', '-webm', '-mp4', '-animated_gif', '-gif']
+          : [];
+
+  let posts = await runTbibQuery(buildTbibParts(primaryMediaTokens));
+  let filtered = filterPostsByExcludedTags(posts, tokens).filter((p) =>
+    matchesMediaFilter(p, mediaFilter)
+  );
+
+  // Some TBIB uploads use `gif` instead of `animated_gif`
+  if (mediaFilter === 'gif' && filtered.length === 0) {
+    const fallbackPosts = await runTbibQuery(
+      buildTbibParts(['gif', '-video', '-webm', '-mp4'])
+    ).catch(() => [] as BoardPost[]);
+    filtered = filterPostsByExcludedTags(fallbackPosts, tokens).filter((p) =>
+      matchesMediaFilter(p, mediaFilter)
+    );
   }
 
-  if (!res) {
-    throw lastError instanceof Error
-      ? lastError
-      : new Error('tbib.org request timed out');
-  }
-
-  if (!res.ok) {
-    throw new Error(`tbib.org API returned HTTP ${res.status}`);
-  }
-
-  const xml = (await res.text()).trim();
-  if (!xml) return [];
-
-  const posts = parseTbibXml(xml);
-  const filtered = filterPostsByExcludedTags(posts, tokens).slice(0, 30);
-  return enrichBooruPostsTagCategoriesFast(filtered);
+  return enrichBooruPostsTagCategoriesFast(filtered.slice(0, 30));
 }
 
 async function fetchAllTheFallenPosts(
@@ -1335,7 +1593,8 @@ async function fetchAllTheFallenPosts(
   page: number,
   sort: SortOrder,
   clientCreds?: SiteCredentials,
-  ratingFilter?: RatingFilterSettings
+  ratingFilter?: RatingFilterSettings,
+  mediaFilter: MediaFilter = 'all'
 ): Promise<BoardPost[]> {
   const tokens = parseTagQuery(rawTags);
   const auth = resolveAllTheFallenAuth(clientCreds);
@@ -1353,41 +1612,73 @@ async function fetchAllTheFallenPosts(
   const ratingMeta = !hasRatingMetaToken(tokens)
     ? buildDanbooruRatingMeta(ratingFilter)
     : null;
-  const metaReserve = (orderMeta ? 1 : 0) + (ratingMeta ? 1 : 0);
+  const hasExplicitFiletype = tokens.some((t) =>
+    /^(?:filetype|file_ext):/i.test(t.tag)
+  );
+  const mediaMeta = !hasExplicitFiletype
+    ? buildDanbooruMediaMeta(mediaFilter)
+    : null;
+  const isRareMediaFilter = mediaFilter === 'video' || mediaFilter === 'gif';
 
   const serverQueryParts: string[] = [];
-  const tagSlots =
-    metaReserve > 0 && includedTokens.length < maxServerTags
-      ? Math.max(1, maxServerTags - metaReserve)
-      : maxServerTags;
+  let sentOrderMeta = false;
+  let chosenIncluded: Array<{ tag: string; excluded: boolean }>;
 
-  for (const t of includedTokens) {
-    if (serverQueryParts.length < tagSlots) {
+  if (isRareMediaFilter && mediaMeta) {
+    const availableForTags = Math.max(0, maxServerTags - 1);
+    chosenIncluded = selectPrioritizedDanbooruTokens(
+      includedTokens,
+      availableForTags
+    );
+    for (const t of chosenIncluded) {
       serverQueryParts.push(t.tag);
     }
-  }
-  if (ratingMeta && serverQueryParts.length < maxServerTags) {
-    serverQueryParts.push(ratingMeta);
-  }
-  if (orderMeta && serverQueryParts.length < maxServerTags) {
-    serverQueryParts.push(orderMeta);
-  }
-  for (const t of excludedTokens) {
-    if (serverQueryParts.length < maxServerTags) {
-      serverQueryParts.push(`-${t.tag}`);
+    serverQueryParts.push(mediaMeta);
+    if (orderMeta && serverQueryParts.length < maxServerTags) {
+      serverQueryParts.push(orderMeta);
+      sentOrderMeta = true;
+    }
+    if (ratingMeta && serverQueryParts.length < maxServerTags) {
+      serverQueryParts.push(ratingMeta);
+    }
+    for (const t of excludedTokens) {
+      if (serverQueryParts.length < maxServerTags) {
+        serverQueryParts.push(`-${t.tag}`);
+      }
+    }
+  } else {
+    const metaReserve =
+      (orderMeta ? 1 : 0) + (ratingMeta ? 1 : 0) + (mediaMeta ? 1 : 0);
+    const tagSlots =
+      metaReserve > 0 && includedTokens.length < maxServerTags
+        ? Math.max(1, maxServerTags - metaReserve)
+        : maxServerTags;
+    chosenIncluded = includedTokens.slice(0, tagSlots);
+    for (const t of chosenIncluded) {
+      serverQueryParts.push(t.tag);
+    }
+    if (mediaMeta && serverQueryParts.length < maxServerTags) {
+      serverQueryParts.push(mediaMeta);
+    }
+    if (ratingMeta && serverQueryParts.length < maxServerTags) {
+      serverQueryParts.push(ratingMeta);
+    }
+    if (orderMeta && serverQueryParts.length < maxServerTags) {
+      serverQueryParts.push(orderMeta);
+      sentOrderMeta = true;
+    }
+    for (const t of excludedTokens) {
+      if (serverQueryParts.length < maxServerTags) {
+        serverQueryParts.push(`-${t.tag}`);
+      }
     }
   }
 
-  const apiUrl = new URL('https://booru.allthefallen.moe/posts.json');
-  apiUrl.searchParams.set('limit', '30');
-  apiUrl.searchParams.set('page', String(page));
-  if (serverQueryParts.length > 0) {
-    apiUrl.searchParams.set('tags', serverQueryParts.join(' '));
-  }
-  if (auth?.username && auth?.apiKey) {
-    apiUrl.searchParams.set('login', auth.username);
-    apiUrl.searchParams.set('api_key', auth.apiKey);
-  }
+  const needsClientFiltering =
+    chosenIncluded.length < includedTokens.length ||
+    mediaFilter !== 'all' ||
+    (!sentOrderMeta && Boolean(orderMeta));
+  const fetchLimit = needsClientFiltering ? '100' : '30';
 
   const headers: Record<string, string> = {
     'User-Agent': BROWSER_UA,
@@ -1404,65 +1695,131 @@ async function fetchAllTheFallenPosts(
     headers.Cookie = cookie;
   }
 
-  const res = await upstreamFetch(apiUrl.toString(), {
-    headers,
-    signal: AbortSignal.timeout(9500),
-  });
+  const runAtfQuery = async (
+    queryParts: string[],
+    limitStr: string
+  ): Promise<BoardPost[]> => {
+    const apiUrl = new URL('https://booru.allthefallen.moe/posts.json');
+    apiUrl.searchParams.set('limit', limitStr);
+    apiUrl.searchParams.set('page', String(page));
+    if (queryParts.length > 0) {
+      apiUrl.searchParams.set('tags', queryParts.join(' '));
+    }
+    if (auth?.username && auth?.apiKey) {
+      apiUrl.searchParams.set('login', auth.username);
+      apiUrl.searchParams.set('api_key', auth.apiKey);
+    }
 
-  if (res.status === 401 || res.status === 403) {
-    const err = new Error(
-      'booru.allthefallen.moe rejected credentials or requires verification — check your Username, API Key, or verify in browser under Settings → Accounts.'
-    ) as Error & { authRequired?: boolean };
-    err.authRequired = true;
-    throw err;
-  }
-
-  const bodyText = (await res.text()).trim();
-  const contentType = (res.headers.get('content-type') || '').toLowerCase();
-  if (
-    !contentType.includes('application/json') &&
-    (bodyText.startsWith('<!DOCTYPE') ||
-      bodyText.startsWith('<html') ||
-      bodyText.includes('Verification'))
-  ) {
-    const err = new Error(
-      'booru.allthefallen.moe requires browser verification before API access — tap "Verify in browser" (or paste your Cookie) in Settings → Accounts.'
-    ) as Error & { authRequired?: boolean };
-    err.authRequired = true;
-    throw err;
-  }
-
-  if (!res.ok) {
-    throw new Error(`booru.allthefallen.moe returned HTTP ${res.status}`);
-  }
-
-  let json: unknown;
-  try {
-    json = JSON.parse(bodyText);
-  } catch {
-    throw new Error('booru.allthefallen.moe returned an unexpected response');
-  }
-
-  let posts = parseAllTheFallenPostsJson(json);
-
-  if (includedTokens.length > tagSlots) {
-    const extraRequired = includedTokens
-      .slice(tagSlots)
-      .map((t) => t.tag.toLowerCase());
-    posts = posts.filter((post) => {
-      const postTagSet = new Set(post.tags.map((t) => t.toLowerCase()));
-      return extraRequired.every((req) => postTagSet.has(req));
+    const res = await upstreamFetch(apiUrl.toString(), {
+      headers,
+      signal: AbortSignal.timeout(9500),
     });
+
+    if (res.status === 401 || res.status === 403) {
+      const err = new Error(
+        'booru.allthefallen.moe rejected credentials or requires verification — check your Username, API Key, or verify in browser under Settings → Accounts.'
+      ) as Error & { authRequired?: boolean };
+      err.authRequired = true;
+      throw err;
+    }
+
+    const bodyText = (await res.text()).trim();
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (
+      !contentType.includes('application/json') &&
+      (bodyText.startsWith('<!DOCTYPE') ||
+        bodyText.startsWith('<html') ||
+        bodyText.includes('Verification'))
+    ) {
+      const err = new Error(
+        'booru.allthefallen.moe requires browser verification before API access — tap "Verify in browser" (or paste your Cookie) in Settings → Accounts.'
+      ) as Error & { authRequired?: boolean };
+      err.authRequired = true;
+      throw err;
+    }
+
+    if (!res.ok) {
+      throw new Error(`booru.allthefallen.moe returned HTTP ${res.status}`);
+    }
+
+    let json: unknown;
+    try {
+      json = JSON.parse(bodyText);
+    } catch {
+      throw new Error('booru.allthefallen.moe returned an unexpected response');
+    }
+
+    return parseAllTheFallenPostsJson(json);
+  };
+
+  const verifyPosts = (rawPosts: BoardPost[]): BoardPost[] => {
+    let list = rawPosts.filter((p) => matchesMediaFilter(p, mediaFilter));
+    if (includedTokens.length > 0) {
+      const chosenSet = new Set(chosenIncluded.map((t) => t.tag.toLowerCase()));
+      const extraRequired = includedTokens
+        .map((t) => t.tag.toLowerCase())
+        .filter((req) => !chosenSet.has(req));
+      if (extraRequired.length > 0) {
+        list = list.filter((post) => {
+          const postTagSet = new Set(post.tags.map((t) => t.toLowerCase()));
+          return extraRequired.every((req) =>
+            postMatchesDanbooruIncludedToken(post, req, postTagSet)
+          );
+        });
+      }
+    }
+    list = filterPostsByRatings(filterPostsByExcludedTags(list, tokens), ratingFilter);
+    if (!sentOrderMeta && orderMeta && sort !== 'random') {
+      list = applyClientDanbooruSort(list, sort);
+    }
+    return list;
+  };
+
+  const primaryRaw = await runAtfQuery(serverQueryParts, fetchLimit);
+  let verified = verifyPosts(primaryRaw);
+
+  if (
+    verified.length === 0 &&
+    primaryRaw.length >= 40 &&
+    isRareMediaFilter &&
+    includedTokens.length >= 2 &&
+    chosenIncluded.length < includedTokens.length
+  ) {
+    const fallbackTags = includedTokens.slice(0, maxServerTags).map((t) => t.tag);
+    const fallbackRaw = await runAtfQuery(fallbackTags, '100');
+    const fallbackSet = new Set(fallbackTags.map((t) => t.toLowerCase()));
+    const remainingReq = includedTokens
+      .map((t) => t.tag.toLowerCase())
+      .filter((req) => !fallbackSet.has(req));
+    verified = fallbackRaw.filter((post) => {
+      if (!matchesMediaFilter(post, mediaFilter)) return false;
+      if (remainingReq.length === 0) return true;
+      const postTagSet = new Set(post.tags.map((t) => t.toLowerCase()));
+      return remainingReq.every((req) =>
+        postMatchesDanbooruIncludedToken(post, req, postTagSet)
+      );
+    });
+    verified = filterPostsByRatings(
+      filterPostsByExcludedTags(verified, tokens),
+      ratingFilter
+    );
+    if (orderMeta && sort !== 'random') {
+      verified = applyClientDanbooruSort(verified, sort);
+    }
   }
 
-  return filterPostsByExcludedTags(posts, tokens).slice(0, 30);
+  return verified.slice(0, 30);
 }
 
-// ── Rule34Video Real Tag / Category / Artist ID Resolution ──
+// ── Rule34Video Real Tag / Category / Artist ID Resolution (Strict Exact Match) ──
+
+const R34V_INHERENT_META_TAGS = new Set([
+  'video',
+]);
 
 const r34vIdCache = new Map<
   string,
-  { id: string; kind: 'tag' | 'category' | 'model'; expiresAt: number }
+  { id: string; kind: 'tag' | 'category' | 'model'; tag: string; expiresAt: number }
 >();
 
 async function queryRule34VideoAutocompleteEndpoint(
@@ -1483,21 +1840,22 @@ async function queryRule34VideoAutocompleteEndpoint(
         Accept: 'application/json,text/plain,*/*',
         'X-Requested-With': 'XMLHttpRequest',
       },
-      signal: AbortSignal.timeout(2400),
+      signal: AbortSignal.timeout(2600),
     });
     if (!res.ok) return [];
     const json = await res.json();
     const parsed = parseRule34VideoAutocompleteJson(json, kind);
     for (const item of parsed) {
       if (item.r34vId) {
-        const normKey = item.tag.toLowerCase().replace(/\s+/g, '_');
-        const entry = {
-          id: item.r34vId,
-          kind,
-          expiresAt: Date.now() + 30 * 60 * 1000,
-        };
-        r34vIdCache.set(normKey, entry);
-        r34vIdCache.set(item.tag.toLowerCase(), entry);
+        const normKey = normalizeRule34VideoTagKey(item.tag);
+        if (normKey) {
+          r34vIdCache.set(`${kind}:${normKey}`, {
+            id: item.r34vId,
+            kind,
+            tag: normKey,
+            expiresAt: Date.now() + 30 * 60 * 1000,
+          });
+        }
       }
     }
     return parsed;
@@ -1506,43 +1864,79 @@ async function queryRule34VideoAutocompleteEndpoint(
   }
 }
 
-async function resolveRule34VideoTagId(
-  tag: string
-): Promise<{ id: string; kind: 'tag' | 'category' | 'model' } | null> {
-  const key = tag.trim().toLowerCase().replace(/\s+/g, '_');
-  const cached = r34vIdCache.get(key) || r34vIdCache.get(tag.trim().toLowerCase());
-  if (cached && cached.expiresAt > Date.now()) {
-    return { id: cached.id, kind: cached.kind };
+async function resolveRule34VideoExactSingleId(
+  rawTerm: string
+): Promise<{ id: string; kind: 'tag' | 'category' | 'model'; tag: string } | null> {
+  const normKey = normalizeRule34VideoTagKey(rawTerm);
+  if (!normKey) return null;
+
+  for (const kind of ['model', 'category', 'tag'] as const) {
+    const hit = r34vIdCache.get(`${kind}:${normKey}`);
+    if (hit && hit.expiresAt > Date.now()) {
+      return hit;
+    }
   }
 
-  const spaced = key.replace(/_/g, ' ');
   const [tagsRes, catsRes, modelsRes] = await Promise.all([
-    queryRule34VideoAutocompleteEndpoint('tags_json.php', 'tag', spaced),
+    queryRule34VideoAutocompleteEndpoint('tags_json.php', 'tag', normKey),
     queryRule34VideoAutocompleteEndpoint(
       'categories_json.php',
       'category',
-      spaced
+      normKey
     ),
-    queryRule34VideoAutocompleteEndpoint('models_json.php', 'model', spaced),
+    queryRule34VideoAutocompleteEndpoint('models_json.php', 'model', normKey),
   ]);
 
-  const all = [...tagsRes, ...catsRes, ...modelsRes];
-  const exact = all.find(
-    (i) =>
-      i.tag.toLowerCase().replace(/\s+/g, '_') === key && Boolean(i.r34vId)
+  const exactMatches = [...tagsRes, ...catsRes, ...modelsRes].filter(
+    (item) =>
+      Boolean(item.r34vId && item.r34vKind) &&
+      normalizeRule34VideoTagKey(item.tag) === normKey
   );
-  if (exact && exact.r34vId && exact.r34vKind) {
-    return { id: exact.r34vId, kind: exact.r34vKind };
+  if (exactMatches.length === 0) {
+    return null;
   }
 
-  const best = all
-    .filter((i) => Boolean(i.r34vId))
-    .sort((a, b) => b.count - a.count)[0];
-  if (best && best.r34vId && best.r34vKind) {
-    return { id: best.r34vId, kind: best.r34vKind };
+  exactMatches.sort((a, b) => b.count - a.count);
+  const winner = exactMatches[0];
+  return winner?.r34vId && winner.r34vKind
+    ? { id: winner.r34vId, kind: winner.r34vKind, tag: normKey }
+    : null;
+}
+
+async function resolveRule34VideoTokenIds(
+  rawTag: string
+): Promise<
+  | { status: 'inherent' }
+  | {
+      status: 'resolved';
+      items: Array<{ id: string; kind: 'tag' | 'category' | 'model'; tag: string }>;
+    }
+  | { status: 'unmatched' }
+> {
+  const cleanLower = rawTag.trim().toLowerCase();
+  if (!cleanLower) return { status: 'inherent' };
+  if (R34V_INHERENT_META_TAGS.has(cleanLower)) {
+    return { status: 'inherent' };
   }
 
-  return null;
+  const direct = await resolveRule34VideoExactSingleId(rawTag);
+  if (direct) {
+    return { status: 'resolved', items: [direct] };
+  }
+
+  // Decompose booru-style `character_(series_or_artist)` into exact R34Video character + series/artist IDs
+  const decomposed = decomposeBooruQualifiedTag(rawTag);
+  if (decomposed) {
+    const [baseHit, qualHit] = await Promise.all([
+      resolveRule34VideoExactSingleId(decomposed.base),
+      resolveRule34VideoExactSingleId(decomposed.qualifier),
+    ]);
+    if (baseHit && qualHit) {
+      return { status: 'resolved', items: [baseHit, qualHit] };
+    }
+  }
+
+  return { status: 'unmatched' };
 }
 
 function getRule34VideoSortParam(sort: SortOrder): string {
@@ -1556,15 +1950,47 @@ async function fetchRule34VideoPosts(
   rawTags: string,
   page: number,
   sort: SortOrder,
-  clientCreds?: SiteCredentials
-): Promise<BoardPost[]> {
+  clientAuth?: BoardAuthMap,
+  mediaFilter: MediaFilter = 'all'
+): Promise<{ posts: BoardPost[]; hasMore: boolean }> {
+  if (mediaFilter === 'image' || mediaFilter === 'gif') {
+    return { posts: [], hasMore: false };
+  }
+
   const tokens = parseTagQuery(rawTags);
-  const auth = resolveRule34VideoAuth(clientCreds);
+  const auth = resolveRule34VideoAuth(clientAuth?.rule34video);
   const included = tokens.filter((t) => !t.excluded);
+  const excluded = tokens.filter((t) => t.excluded);
+  if (excluded.some((t) => R34V_INHERENT_META_TAGS.has(t.tag.toLowerCase()))) {
+    return { posts: [], hasMore: false };
+  }
   const sortParam = getRule34VideoSortParam(sort);
 
   let targetUrl: string;
-  if (included.length === 0) {
+  const resolvedOutcomes = await Promise.all(
+    included.map((t) => resolveRule34VideoTokenIds(t.tag))
+  );
+
+  // Never fall back to fuzzy substring tags or full-text OR searches that return videos missing searched tags
+  if (resolvedOutcomes.some((o) => o.status === 'unmatched')) {
+    return { posts: [], hasMore: false };
+  }
+
+  const tagIds = new Set<string>();
+  const categoryIds = new Set<string>();
+  const modelIds = new Set<string>();
+  const requiredTags = new Set<string>();
+  for (const outcome of resolvedOutcomes) {
+    if (outcome.status !== 'resolved') continue;
+    for (const hit of outcome.items) {
+      requiredTags.add(hit.tag);
+      if (hit.kind === 'tag') tagIds.add(hit.id);
+      else if (hit.kind === 'category') categoryIds.add(hit.id);
+      else modelIds.add(hit.id);
+    }
+  }
+
+  if (tagIds.size === 0 && categoryIds.size === 0 && modelIds.size === 0) {
     const basePath =
       sort === 'score'
         ? 'top-rated'
@@ -1581,59 +2007,28 @@ async function fetchRule34VideoPosts(
       }`;
     }
   } else {
-    const resolved = await Promise.all(
-      included.slice(0, 6).map((t) => resolveRule34VideoTagId(t.tag))
-    );
-    const tagIds: string[] = [];
-    const categoryIds: string[] = [];
-    const modelIds: string[] = [];
-    const fallbackWords: string[] = [];
-
-    included.slice(0, 6).forEach((tok, idx) => {
-      const hit = resolved[idx];
-      if (!hit) {
-        fallbackWords.push(tok.tag.replace(/_/g, ' '));
-      } else if (hit.kind === 'tag') {
-        tagIds.push(hit.id);
-      } else if (hit.kind === 'category') {
-        categoryIds.push(hit.id);
-      } else {
-        modelIds.push(hit.id);
-      }
-    });
-
-    if (tagIds.length > 0 || categoryIds.length > 0 || modelIds.length > 0) {
-      const url = new URL('https://rule34video.com/search/');
-      if (tagIds.length > 0) {
-        url.searchParams.set('tag_ids', `all,${tagIds.join(',')}`);
-      }
-      if (categoryIds.length > 0) {
-        url.searchParams.set('category_ids', `all,${categoryIds.join(',')}`);
-      }
-      if (modelIds.length > 0) {
-        url.searchParams.set('model_ids', modelIds.join(','));
-      }
-      if (fallbackWords.length > 0) {
-        url.searchParams.set('q', fallbackWords.join(' '));
-      }
-      url.searchParams.set('sort_by', sortParam);
-      if (page > 1) {
-        url.searchParams.set('from_videos', String(page));
-      }
-      targetUrl = url.toString();
-    } else {
-      const slug = included
-        .map((t) => t.tag.replace(/_/g, ' '))
-        .join(' ')
-        .trim()
-        .toLowerCase()
-        .replace(/\s+/g, '-');
-      const encoded = encodeURIComponent(slug);
-      targetUrl =
-        page > 1
-          ? `https://rule34video.com/search/${encoded}/${page}/?sort_by=${sortParam}`
-          : `https://rule34video.com/search/${encoded}/?sort_by=${sortParam}`;
+    const url = new URL('https://rule34video.com/search/');
+    if (tagIds.size > 0) {
+      url.searchParams.set('tag_ids', `all,${Array.from(tagIds).join(',')}`);
     }
+    if (categoryIds.size > 0) {
+      url.searchParams.set(
+        'category_ids',
+        `all,${Array.from(categoryIds).join(',')}`
+      );
+    }
+    if (modelIds.size > 0) {
+      const mList = Array.from(modelIds);
+      url.searchParams.set(
+        'model_ids',
+        mList.length > 1 ? `all,${mList.join(',')}` : mList[0]
+      );
+    }
+    url.searchParams.set('sort_by', sortParam);
+    if (page > 1) {
+      url.searchParams.set('from_videos', String(page));
+    }
+    targetUrl = url.toString();
   }
 
   const headers: Record<string, string> = {
@@ -1653,30 +2048,45 @@ async function fetchRule34VideoPosts(
   });
 
   if (res.status === 404) {
-    return [];
+    return { posts: [], hasMore: false };
   }
   if (!res.ok) {
     throw new Error(`rule34video.com returned HTTP ${res.status}`);
   }
 
   const html = await res.text();
-  const posts = parseRule34VideoListHtml(html).map((post) => {
-    const cachedTags = postTagsCache.get(post.uid);
-    if (cachedTags && cachedTags.expiresAt > Date.now()) {
-      return {
+  const candidates = parseRule34VideoListHtml(html);
+  const excludedTags = excluded.map((t) => normalizeRule34VideoTagKey(t.tag));
+  const verifyTags = requiredTags.size > 0 || excludedTags.length > 0;
+  const posts: BoardPost[] = [];
+  for (let offset = 0; offset < candidates.length; offset += 6) {
+    const batch = await Promise.all(candidates.slice(offset, offset + 6).map(async (post) => {
+      const cached = postTagsCache.get(post.uid);
+      const detail = cached && cached.expiresAt > Date.now()
+        ? cached.data
+        : verifyTags
+          ? await fetchAndCacheRule34VideoDetail(post.postUrl, post.id, clientAuth)
+          : null;
+      if (verifyTags) {
+        if (!detail?.tags.length) return null;
+        const tags = new Set(detail.tags.map(normalizeRule34VideoTagKey));
+        if ([...requiredTags].some((tag) => !tags.has(tag)) ||
+            excludedTags.some((tag) => tags.has(tag))) return null;
+      }
+      return detail ? {
         ...post,
-        tags: cachedTags.data.tags,
-        categorizedTags: cachedTags.data.categorizedTags,
-        author: cachedTags.data.author || post.author,
+        tags: detail.tags,
+        categorizedTags: detail.categorizedTags,
+        author: detail.author || post.author,
         tagsLoaded: true,
-      };
-    }
-    return post;
-  });
+      } : post;
+    }));
+    posts.push(...batch.filter((post): post is BoardPost => post !== null));
+  }
   if (sort === 'oldest') {
     posts.reverse();
   }
-  return filterPostsByExcludedTags(posts, tokens).slice(0, 24);
+  return { posts: posts.slice(0, 24), hasMore: candidates.length > 0 };
 }
 
 // ── Main Multi-Board Fetch ──
@@ -1708,11 +2118,24 @@ export async function fetchBoardPosts(
   sort: SortOrder = 'recent',
   blockAi = false,
   clientAuth?: BoardAuthMap,
-  ratingFilter: RatingFilterSettings = ALL_RATINGS_ENABLED
+  ratingFilter: RatingFilterSettings = ALL_RATINGS_ENABLED,
+  mediaFilter: MediaFilter = 'all'
 ): Promise<PostsResponse> {
+  if (
+    source === 'rule34video' &&
+    (mediaFilter === 'image' || mediaFilter === 'gif')
+  ) {
+    return {
+      posts: [],
+      page,
+      hasMore: false,
+      sourceStatuses: [{ source: 'rule34video', ok: true, count: 0 }],
+    };
+  }
+
   const authKey = authFingerprint(clientAuth);
   const ratingsKey = serializeRatingFilter(ratingFilter);
-  const cacheKey = `${source}|${rawTags.trim().toLowerCase()}|${page}|${sort}|${ratingsKey}|${authKey}`;
+  const cacheKey = `${source}|${rawTags.trim().toLowerCase()}|${page}|${sort}|${ratingsKey}|${mediaFilter}|${authKey}`;
 
   if (sort !== 'random') {
     const cached = postsCache.get(cacheKey);
@@ -1723,15 +2146,23 @@ export async function fetchBoardPosts(
 
   const targetSources: BoardSource[] =
     source === 'all'
-      ? [
-          'danbooru',
-          'paheal',
-          'rule34',
-          'gelbooru',
-          'tbib',
-          'allthefallen',
-          'rule34video',
-        ]
+      ? (
+          [
+            'danbooru',
+            'paheal',
+            'rule34',
+            'gelbooru',
+            'tbib',
+            'allthefallen',
+            'rule34video',
+          ] as BoardSource[]
+        ).filter(
+          (s) =>
+            !(
+              s === 'rule34video' &&
+              (mediaFilter === 'image' || mediaFilter === 'gif')
+            )
+        )
       : [source];
 
   const withAllSitesDeadline = <T,>(
@@ -1742,7 +2173,7 @@ export async function fetchBoardPosts(
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         reject(new Error(`${srcName} timed out`));
-      }, 4200);
+      }, 4800);
       promise.then(
         (val) => {
           clearTimeout(timer);
@@ -1763,11 +2194,13 @@ export async function fetchBoardPosts(
       ): Promise<{
         source: BoardSource;
         posts: BoardPost[];
+        hasMore?: boolean;
         error?: string;
         authRequired?: boolean;
       }> => {
         try {
           let posts: BoardPost[];
+          let hasMore = false;
           if (src === 'danbooru') {
             posts = await withAllSitesDeadline(
               fetchDanbooruPosts(
@@ -1775,13 +2208,20 @@ export async function fetchBoardPosts(
                 page,
                 sort,
                 clientAuth?.danbooru,
-                ratingFilter
+                ratingFilter,
+                mediaFilter
               ),
               src
             );
           } else if (src === 'paheal') {
             posts = await withAllSitesDeadline(
-              fetchPahealPosts(rawTags, page, sort, clientAuth?.paheal),
+              fetchPahealPosts(
+                rawTags,
+                page,
+                sort,
+                clientAuth?.paheal,
+                mediaFilter
+              ),
               src
             );
           } else if (src === 'gelbooru') {
@@ -1791,7 +2231,8 @@ export async function fetchBoardPosts(
                 page,
                 sort,
                 clientAuth?.gelbooru,
-                ratingFilter
+                ratingFilter,
+                mediaFilter
               ),
               src
             );
@@ -1802,7 +2243,8 @@ export async function fetchBoardPosts(
                 page,
                 sort,
                 clientAuth?.tbib,
-                ratingFilter
+                ratingFilter,
+                mediaFilter
               ),
               src
             );
@@ -1813,20 +2255,22 @@ export async function fetchBoardPosts(
                 page,
                 sort,
                 clientAuth?.allthefallen,
-                ratingFilter
+                ratingFilter,
+                mediaFilter
               ),
               src
             );
           } else if (src === 'rule34video') {
-            posts = await withAllSitesDeadline(
+            ({ posts, hasMore } = await withAllSitesDeadline(
               fetchRule34VideoPosts(
                 rawTags,
                 page,
                 sort,
-                clientAuth?.rule34video
+                clientAuth,
+                mediaFilter
               ),
               src
-            );
+            ));
           } else {
             posts = await withAllSitesDeadline(
               fetchRule34Posts(
@@ -1834,14 +2278,20 @@ export async function fetchBoardPosts(
                 page,
                 sort,
                 clientAuth?.rule34,
-                ratingFilter
+                ratingFilter,
+                mediaFilter
               ),
               src
             );
           }
+          const mediaAndRatingFiltered = filterPostsByRatings(
+            posts,
+            ratingFilter
+          ).filter((p) => matchesMediaFilter(p, mediaFilter));
           return {
             source: src,
-            posts: filterPostsByRatings(posts, ratingFilter),
+            posts: mediaAndRatingFiltered,
+            hasMore: ratingFilter.explicit && hasMore,
           };
         } catch (err) {
           const typed = err as Error & { authRequired?: boolean };
@@ -1873,7 +2323,7 @@ export async function fetchBoardPosts(
   const response: PostsResponse = {
     posts: mergedPosts,
     page,
-    hasMore: mergedPosts.length > 0 && page < 50,
+    hasMore: page < 50 && (mergedPosts.length > 0 || results.some((r) => r.hasMore)),
     sourceStatuses,
   };
 

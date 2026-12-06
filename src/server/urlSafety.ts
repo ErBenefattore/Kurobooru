@@ -2,6 +2,7 @@ import type {
   BoardPost,
   BoardSource,
   CategorizedTags,
+  MediaFilter,
   TagCategory,
 } from '../types/post';
 
@@ -226,6 +227,13 @@ export function isVideoPost(tags: string[], urlOrFilename?: string): boolean {
   if (urlOrFilename && /\.(?:mp4|webm|m4v)(?:\?|\/|$)/i.test(urlOrFilename)) {
     return true;
   }
+  if (
+    urlOrFilename &&
+    isImageExtensionUrl(urlOrFilename) &&
+    !urlOrFilename.includes('/thumbnails/')
+  ) {
+    return false;
+  }
   return tags.some((tag) => VIDEO_HINT_TAGS.has(tag.trim().toLowerCase()));
 }
 
@@ -237,10 +245,61 @@ export function isGifPost(tags: string[], urlOrFilename?: string): boolean {
   if (urlOrFilename && /\.gif(?:\?|\/|$)/i.test(urlOrFilename)) {
     return true;
   }
+  if (
+    urlOrFilename &&
+    /\.(?:jpe?g|png|webp|avif|mp4|webm|m4v)(?:\?|\/|$)/i.test(urlOrFilename) &&
+    !urlOrFilename.includes('/thumbnails/')
+  ) {
+    return false;
+  }
   return tags.some((tag) => {
     const lower = tag.trim().toLowerCase();
     return lower === 'animated_gif' || lower === 'gif';
   });
+}
+
+const VALID_MEDIA_FILTERS = new Set<MediaFilter>([
+  'all',
+  'image',
+  'video',
+  'gif',
+]);
+
+export function parseMediaFilterParam(raw?: string | null): MediaFilter {
+  const cleaned = (raw || 'all').trim().toLowerCase() as MediaFilter;
+  return VALID_MEDIA_FILTERS.has(cleaned) ? cleaned : 'all';
+}
+
+export function matchesMediaFilter(
+  post: Pick<BoardPost, 'mediaType' | 'isAnimatedGif'>,
+  mediaFilter: MediaFilter = 'all'
+): boolean {
+  if (mediaFilter === 'all') return true;
+  if (mediaFilter === 'video') return post.mediaType === 'video';
+  if (mediaFilter === 'gif') {
+    return post.mediaType === 'image' && Boolean(post.isAnimatedGif);
+  }
+  return post.mediaType === 'image' && !post.isAnimatedGif;
+}
+
+export function normalizeRule34VideoTagKey(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[:'’.,!?/\\]+/g, ' ')
+    .replace(/[_\-\s]+/g, ' ')
+    .trim();
+}
+
+export function decomposeBooruQualifiedTag(
+  rawTag: string
+): { base: string; qualifier: string } | null {
+  const match = rawTag.trim().match(/^(.+?)_\(([^()]+)\)$/);
+  if (!match) return null;
+  const base = match[1].trim();
+  const qualifier = match[2].trim();
+  if (!base || !qualifier) return null;
+  return { base, qualifier };
 }
 
 export function buildProxyImageUrl(
@@ -376,7 +435,7 @@ export function deriveBooruVideoCandidates(
   rawUrl: string,
   source: BoardSource
 ): string[] {
-  if (/\.(?:mp4|webm)(?:\?|\/|$)/i.test(rawUrl)) {
+  if (/\.(?:mp4|webm|m4v)(?:[?#]|\/|$)/i.test(rawUrl)) {
     return [rawUrl];
   }
 
@@ -403,6 +462,7 @@ export function deriveBooruVideoCandidates(
   if (source === 'gelbooru') {
     return [
       `https://video-cdn3.gelbooru.com/images/${dir1}/${dir2}/${hash}.mp4`,
+      `https://video-cdn3.gelbooru.com/images/${dir1}/${dir2}/${hash}.webm`,
       `${origin}/images/${dir1}/${dir2}/${hash}.mp4`,
       `${origin}/images/${dir1}/${dir2}/${hash}.webm`,
     ];
@@ -602,9 +662,10 @@ function parseDanbooruFamilyPostsJson(
         ? allTags
         : [...artists, ...copyrights, ...characters, ...general, ...meta];
 
-    const video =
-      ext === 'mp4' || ext === 'webm' || isVideoPost(tags, full);
-    const animatedGif = !video && (ext === 'gif' || isGifPost(tags, full));
+    const video = ext
+      ? ext === 'mp4' || ext === 'webm' || ext === 'm4v'
+      : isVideoPost(tags, full);
+    const animatedGif = !video && (ext ? ext === 'gif' : isGifPost(tags, full));
     const artist = artists[0];
 
     const displayTitle =

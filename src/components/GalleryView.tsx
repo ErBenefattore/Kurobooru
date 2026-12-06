@@ -177,10 +177,14 @@ export const GalleryView = memo(function GalleryView({
                     priority={index < 6}
                     pausedByOverlay={pausedByOverlay}
                     onWarmVideo={(urgent) => {
-                      warmVideoStream(post.videoUrl, urgent, inlineVideoQuality);
+                      if (post.previewVideoUrl) {
+                        warmVideoStream(post.previewVideoUrl, urgent, 'max');
+                      } else {
+                        warmVideoStream(post.videoUrl, urgent, inlineVideoQuality);
+                      }
                     }}
                     onWarmFullscreenVideo={
-                      inlineVideoQuality !== videoQuality
+                      post.videoUrl
                         ? () => warmVideoStream(post.videoUrl, true, videoQuality)
                         : undefined
                     }

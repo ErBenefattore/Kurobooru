@@ -85,7 +85,7 @@ let scrollListenersInstalled = false;
 function onGlobalViewportChange(): void {
   if (isDesktopHoverPlaybackMode()) return;
   preferredTouchInlineId = null;
-  scheduleReconcileInlineSlots(false, 90);
+  scheduleReconcileInlineSlots(false, 45);
 }
 
 function syncGlobalScrollListeners(): void {
@@ -228,6 +228,8 @@ export function InlineScrollVideo({
   const hoverLeaveTimerRef = useRef<number | null>(null);
   const onWarmVideoRef = useRef(onWarmVideo);
   onWarmVideoRef.current = onWarmVideo;
+  const onWarmFullscreenVideoRef = useRef(onWarmFullscreenVideo);
+  onWarmFullscreenVideoRef.current = onWarmFullscreenVideo;
 
   const posterCandidates = useMemo(() => {
     const list: string[] = [];
@@ -328,7 +330,7 @@ export function InlineScrollVideo({
           warmObserver.disconnect();
         }
       },
-      { rootMargin: '650px 0px', threshold: 0.01 }
+      { rootMargin: '1100px 0px', threshold: 0.01 }
     );
     visibilityObserver.observe(node);
     warmObserver.observe(node);
@@ -362,7 +364,7 @@ export function InlineScrollVideo({
       isHovered ||
       pausedByOverlay ||
       (isVisible && currentActiveInlineId === null);
-    scheduleReconcileInlineSlots(shouldReconcileNow, 120);
+    scheduleReconcileInlineSlots(shouldReconcileNow, 50);
 
     return () => {
       if (hoverLeaveTimerRef.current !== null) {
@@ -455,9 +457,15 @@ export function InlineScrollVideo({
           video.play().catch(() => undefined);
         });
       }
-    }, 4500);
+    }, 2800);
     return () => window.clearTimeout(timer);
   }, [shouldStream, videoReady, activeSrc, isMuted]);
+
+  // Once the active inline video is playing smoothly, pre-warm its fullscreen stream in the background
+  useEffect(() => {
+    if (!shouldStream || !videoReady) return;
+    onWarmFullscreenVideoRef.current?.();
+  }, [shouldStream, videoReady, activeSrc]);
 
   const handleToggleAudio = () => {
     const nextAudioEnabled = !audioEnabled;
@@ -845,6 +853,7 @@ export function VideoPlayer({
   const rotateHoveredRef = useRef(false);
 
   const [isFastForwarding, setIsFastForwarding] = useState(false);
+  const isFastForwardingRef = useRef(false);
   const holdSpeedTimerRef = useRef<number | null>(null);
   const holdStartRef = useRef<{ x: number; y: number } | null>(null);
   const suppressClickUntilRef = useRef<number>(0);
@@ -921,6 +930,13 @@ export function VideoPlayer({
       window.clearTimeout(clickTimerRef.current);
       clickTimerRef.current = null;
     }
+    if (holdSpeedTimerRef.current !== null) {
+      window.clearTimeout(holdSpeedTimerRef.current);
+      holdSpeedTimerRef.current = null;
+    }
+    holdStartRef.current = null;
+    isFastForwardingRef.current = false;
+    setIsFastForwarding(false);
     seekBurstRef.current = null;
     pendingResumeRef.current = null;
     setSelectedQuality(defaultQuality);
@@ -983,6 +999,9 @@ export function VideoPlayer({
       }
       if (hideRotateTimerRef.current) {
         window.clearTimeout(hideRotateTimerRef.current);
+      }
+      if (holdSpeedTimerRef.current !== null) {
+        window.clearTimeout(holdSpeedTimerRef.current);
       }
     };
   }, []);
@@ -1338,12 +1357,13 @@ export function VideoPlayer({
       holdSpeedTimerRef.current = null;
     }
     holdStartRef.current = null;
-    if (isFastForwarding) {
+    if (isFastForwardingRef.current) {
+      isFastForwardingRef.current = false;
       setIsFastForwarding(false);
       if (videoRef.current) {
         videoRef.current.playbackRate = 1.0;
       }
-      suppressClickUntilRef.current = Date.now() + 280;
+      suppressClickUntilRef.current = Date.now() + 320;
     }
   };
 
@@ -1354,6 +1374,7 @@ export function VideoPlayer({
       onKeyDown={handleKeyDown}
       onMouseMove={bumpControls}
       onTouchStart={bumpControls}
+      onContextMenu={(e) => e.preventDefault()}
       onMouseLeave={() => {
         if (isPlaying) {
           setControlsVisible(false);
@@ -1361,6 +1382,7 @@ export function VideoPlayer({
         }
       }}
       data-testid="video-player"
+      data-fast-forwarding={isFastForwarding ? 'true' : 'false'}
       aria-label={`Video player: ${title}`}
       className={`group/vid relative flex items-center justify-center overflow-hidden bg-black focus-visible:outline-2 focus-visible:outline-md-primary ${className}`}
     >
@@ -1422,6 +1444,7 @@ export function VideoPlayer({
           )}
 
           <div
+            onContextMenu={(e) => e.preventDefault()}
             onClick={(e) => {
               if (Date.now() < suppressClickUntilRef.current) {
                 e.stopPropagation();
@@ -1431,6 +1454,7 @@ export function VideoPlayer({
             }}
             onDoubleClick={handleVideoSurfaceDoubleClick}
             onPointerDown={(e) => {
+              if (!e.isPrimary || isFastForwardingRef.current) return;
               if (e.button !== 0 && e.pointerType === 'mouse') return;
               holdStartRef.current = { x: e.clientX, y: e.clientY };
               if (holdSpeedTimerRef.current !== null) {
@@ -1439,15 +1463,17 @@ export function VideoPlayer({
               holdSpeedTimerRef.current = window.setTimeout(() => {
                 holdSpeedTimerRef.current = null;
                 const v = videoRef.current;
-                if (!v) return;
+                if (!v || isFastForwardingRef.current) return;
+                isFastForwardingRef.current = true;
                 v.playbackRate = 2.0;
                 setIsFastForwarding(true);
                 triggerHaptic('tap');
               }, 260);
             }}
             onPointerMove={(e) => {
+              if (!e.isPrimary) return;
               const start = holdStartRef.current;
-              if (!start || isFastForwarding) return;
+              if (!start || isFastForwardingRef.current) return;
               if (Math.hypot(e.clientX - start.x, e.clientY - start.y) > 14) {
                 if (holdSpeedTimerRef.current !== null) {
                   window.clearTimeout(holdSpeedTimerRef.current);
@@ -1456,10 +1482,19 @@ export function VideoPlayer({
                 holdStartRef.current = null;
               }
             }}
-            onPointerUp={clearHoldSpeed}
-            onPointerCancel={clearHoldSpeed}
-            onPointerLeave={clearHoldSpeed}
-            className="relative z-10 flex h-full w-full cursor-pointer items-center justify-center overflow-hidden select-none"
+            onPointerUp={(e) => {
+              if (!e.isPrimary) return;
+              clearHoldSpeed();
+            }}
+            onPointerCancel={(e) => {
+              if (!e.isPrimary) return;
+              clearHoldSpeed();
+            }}
+            onPointerLeave={(e) => {
+              if (!e.isPrimary) return;
+              clearHoldSpeed();
+            }}
+            className="relative z-10 flex h-full w-full cursor-pointer items-center justify-center overflow-hidden select-none [-webkit-touch-callout:none]"
           >
             {isFastForwarding && (
               <div className="pointer-events-none absolute top-4 left-1/2 z-30 -translate-x-1/2 rounded-full border border-white/15 bg-black/75 px-3 py-1 font-mono text-xs font-semibold text-md-primary shadow-lg backdrop-blur-md">
@@ -1533,7 +1568,7 @@ export function VideoPlayer({
                   ? { transform: `scale(${autoScale.toFixed(3)})` }
                   : undefined
               }
-              className={`mx-auto block h-full w-full cursor-pointer object-contain transition-opacity duration-300 ${
+              className={`pointer-events-none mx-auto block h-full w-full object-contain transition-opacity duration-300 ${
                 hasReadyFrame ? 'opacity-100' : 'opacity-0'
               }`}
             />

@@ -198,6 +198,7 @@ export function LightboxModal({
     y: number;
     time: number;
   } | null>(null);
+  const wasFastForwardingTouchRef = useRef(false);
   const lastSwipeAtRef = useRef<number>(0);
 
   const bumpDesktopArrows = useCallback(() => {
@@ -389,6 +390,9 @@ export function LightboxModal({
   };
 
   const handleTouchStart = (e: TouchEvent<HTMLDivElement>) => {
+    wasFastForwardingTouchRef.current = Boolean(
+      shellRef.current?.querySelector('[data-fast-forwarding="true"]')
+    );
     if (shouldIgnoreSwipeTarget(e.target)) {
       touchStartRef.current = null;
       pinchRef.current = null;
@@ -444,6 +448,13 @@ export function LightboxModal({
   };
 
   const handleTouchMove = (e: TouchEvent<HTMLDivElement>) => {
+    if (shellRef.current?.querySelector('[data-fast-forwarding="true"]')) {
+      wasFastForwardingTouchRef.current = true;
+      if (dismissDragYRef.current !== 0) {
+        resetDismissDrag();
+      }
+      return;
+    }
     if (e.touches.length === 2 && pinchRef.current && !isVideo && !tagsOpen) {
       const t0 = e.touches[0];
       const t1 = e.touches[1];
@@ -522,6 +533,15 @@ export function LightboxModal({
   };
 
   const handleTouchEnd = (e: TouchEvent<HTMLDivElement>) => {
+    if (
+      wasFastForwardingTouchRef.current ||
+      Boolean(shellRef.current?.querySelector('[data-fast-forwarding="true"]'))
+    ) {
+      wasFastForwardingTouchRef.current = false;
+      touchStartRef.current = null;
+      resetDismissDrag();
+      return;
+    }
     if (pinchRef.current) {
       pinchRef.current = null;
       if (zoomStateRef.current.scale < 1.08) {
@@ -594,6 +614,7 @@ export function LightboxModal({
   };
 
   const handleTouchCancel = () => {
+    wasFastForwardingTouchRef.current = false;
     touchStartRef.current = null;
     pinchRef.current = null;
     panStartRef.current = null;

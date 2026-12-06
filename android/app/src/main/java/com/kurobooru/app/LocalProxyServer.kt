@@ -601,7 +601,7 @@ class LocalProxyServer(
         }
     }
 
-    // ── /api/video-warm & /api/video: Range-capable streaming proxy with 768 KB head-chunk cache ──
+    // ── /api/video-warm & /api/video: Range-capable streaming proxy with head-chunk cache ──
 
     private data class ByteRange(val start: Long, val end: Long?)
 
@@ -787,6 +787,9 @@ class LocalProxyServer(
             val (okResp, finalUrl) = pair
             val ok = okResp.use { res ->
                 if (!res.isSuccessful && res.code != 206) return@use false
+                if (res.code == 206 && !res.header("Content-Range").orEmpty().startsWith("bytes 0-")) {
+                    return@use false
+                }
                 val ctRaw = (res.header("Content-Type") ?: "").lowercase()
                 if (!ctRaw.startsWith("video/") && ctRaw != "application/octet-stream") return@use false
                 val finalMime = when {
@@ -820,10 +823,11 @@ class LocalProxyServer(
                         )
                     )
                     if (finalMime == "video/mp4" && totalSize != null && UrlSafety.mp4NeedsTailMoov(bytes, totalSize)) {
-                        warmVideoTail(resolvedUrl, source, totalSize, finalMime)
+                        probeExecutor.submit { warmVideoTail(resolvedUrl, source, totalSize, finalMime) }
                     }
+                    return@use true
                 }
-                true
+                false
             }
             created.complete(ok)
             ok
@@ -888,9 +892,9 @@ class LocalProxyServer(
         } else {
             false
         }
-        val json = JSONObject().put("ok", true).put("ready", resolved != null || warmed).toString()
+        val json = JSONObject().put("ok", true).put("ready", warmed).toString()
         val resp = newFixedLengthResponse(Response.Status.OK, "application/json", json)
-        resp.addHeader("Cache-Control", "private, max-age=300")
+        resp.addHeader("Cache-Control", if (warmed) "private, max-age=300" else "no-store")
         return resp
     }
 
@@ -910,7 +914,7 @@ class LocalProxyServer(
         val parsedRange = parseByteRange(rawRange)
         val rangeHeader = if (rawRange != null && parsedRange != null) rawRange else null
 
-        // Fast path: serve immediately from 768 KB head-chunk cache, stitching verified 206 tail if needed
+        // Serve immediately from the head-chunk cache, stitching a verified 206 continuation if needed.
         val cachedHead = getVideoHeadCache(source, resolvedUrl)
         if (cachedHead != null && parsedRange != null && parsedRange.start < cachedHead.bytes.size.toLong()) {
             val headLen = cachedHead.bytes.size.toLong()

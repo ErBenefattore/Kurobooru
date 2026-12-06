@@ -46,7 +46,7 @@ object UrlSafety {
         """^(https://[^/]+)/thumbnails/([^/]+)/([^/]+)/thumbnail_([a-f0-9]+)\.[a-z0-9]+$""",
         RegexOption.IGNORE_CASE
     )
-    private val VIDEO_EXT_RE = Regex("""\.(?:mp4|webm)(?:\?|/|$)""", RegexOption.IGNORE_CASE)
+    private val VIDEO_EXT_RE = Regex("""\.(?:mp4|webm|m4v)(?:[?#]|/|$)""", RegexOption.IGNORE_CASE)
     private val R34V_MP4_RE = Regex(
         """(video_(?:alt_)?url\d*)\s*:\s*['"](https://rule34video\.com/get_file/[^'"]+)['"]""",
         RegexOption.IGNORE_CASE
@@ -130,6 +130,7 @@ object UrlSafety {
             )
             "gelbooru" -> listOf(
                 "https://video-cdn3.gelbooru.com/images/$dir1/$dir2/$hash.mp4",
+                "https://video-cdn3.gelbooru.com/images/$dir1/$dir2/$hash.webm",
                 "$origin/images/$dir1/$dir2/$hash.mp4",
                 "$origin/images/$dir1/$dir2/$hash.webm",
             )

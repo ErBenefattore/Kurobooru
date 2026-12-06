@@ -171,10 +171,10 @@ export function prefetchImageUrl(url?: string | null): void {
   pumpImagePrefetchQueue();
 }
 
-// Concurrency-limited video pre-warmer (resolves redirects, buffers initial 384KB, & hydrates R34Video tag counts)
+// Concurrency-limited video pre-warmer for redirects, initial bytes, and available tags.
 const warmedVideoUrls = new Set<string>();
-const MAX_WARMED_VIDEOS = 120;
-const MAX_CONCURRENT_VIDEO_WARMS = 2;
+const MAX_WARMED_VIDEOS = 140;
+const MAX_CONCURRENT_VIDEO_WARMS = 3;
 let activeVideoWarms = 0;
 const videoWarmQueue: string[] = [];
 const activeWarmControllers = new Map<string, AbortController>();
@@ -186,6 +186,7 @@ const postTagsListeners = new Set<(data: PostTagsResponse) => void>();
  */
 export function cancelPendingVideoWarms(): void {
   imagePrefetchQueue.length = 0;
+  for (const scopedUrl of videoWarmQueue) warmedVideoUrls.delete(scopedUrl);
   videoWarmQueue.length = 0;
   for (const [scopedUrl, controller] of activeWarmControllers.entries()) {
     try {
@@ -207,18 +208,13 @@ export function onWarmedPostTags(
   };
 }
 
-function handleWarmResponse(res: Response): Promise<void> {
-  if (!res.ok || postTagsListeners.size === 0) return Promise.resolve();
-  return res
-    .json()
-    .then((data: { postTags?: PostTagsResponse } | null) => {
-      if (data?.postTags && Array.isArray(data.postTags.tags) && data.postTags.tags.length > 0) {
-        for (const listener of postTagsListeners) {
-          listener(data.postTags);
-        }
-      }
-    })
-    .catch(() => undefined);
+async function handleWarmResponse(res: Response): Promise<boolean> {
+  if (!res.ok) return false;
+  const data = (await res.json()) as { ready?: boolean; postTags?: PostTagsResponse } | null;
+  if (data?.postTags?.tags.length) {
+    for (const listener of postTagsListeners) listener(data.postTags);
+  }
+  return data?.ready === true;
 }
 
 function runWarmFetch(
@@ -234,9 +230,16 @@ function runWarmFetch(
     signal: controller.signal,
   } as RequestInit)
     .then(handleWarmResponse)
-    .catch(() => undefined)
+    .catch(() => false)
+    .then((ready) => {
+      if (!ready && activeWarmControllers.get(scopedUrl) === controller) {
+        warmedVideoUrls.delete(scopedUrl);
+      }
+    })
     .finally(() => {
-      activeWarmControllers.delete(scopedUrl);
+      if (activeWarmControllers.get(scopedUrl) === controller) {
+        activeWarmControllers.delete(scopedUrl);
+      }
       activeVideoWarms = Math.max(0, activeVideoWarms - 1);
       pumpVideoWarmQueue();
     });
@@ -280,13 +283,28 @@ export function warmVideoStream(
   if (!videoProxyUrl || typeof window === 'undefined') return;
   if (!videoProxyUrl.startsWith('/api/video?')) return;
   const scopedUrl = withVideoQuality(videoProxyUrl, quality);
-  if (warmedVideoUrls.has(scopedUrl)) return;
+  const warmUrl = scopedUrl.replace(/^\/api\/video\?/, '/api/video-warm?');
+
+  if (warmedVideoUrls.has(scopedUrl)) {
+    if (urgent) {
+      const queuedIdx = videoWarmQueue.indexOf(scopedUrl);
+      if (queuedIdx >= 0) {
+        videoWarmQueue.splice(queuedIdx, 1);
+        if (activeVideoWarms < MAX_CONCURRENT_VIDEO_WARMS + 1) {
+          runWarmFetch(scopedUrl, warmUrl, 'high');
+        } else {
+          videoWarmQueue.unshift(scopedUrl);
+        }
+      }
+    }
+    return;
+  }
+
   if (warmedVideoUrls.size >= MAX_WARMED_VIDEOS) {
     const first = warmedVideoUrls.values().next().value;
     if (first) warmedVideoUrls.delete(first);
   }
   warmedVideoUrls.add(scopedUrl);
-  const warmUrl = scopedUrl.replace(/^\/api\/video\?/, '/api/video-warm?');
 
   if (urgent && activeVideoWarms < MAX_CONCURRENT_VIDEO_WARMS + 1) {
     runWarmFetch(scopedUrl, warmUrl, 'high');
@@ -294,10 +312,14 @@ export function warmVideoStream(
   }
 
   if (videoWarmQueue.length >= 24) {
-    const evicted = videoWarmQueue.shift();
+    const evicted = videoWarmQueue.pop();
     if (evicted) warmedVideoUrls.delete(evicted);
   }
-  videoWarmQueue.push(scopedUrl);
+  if (urgent) {
+    videoWarmQueue.unshift(scopedUrl);
+  } else {
+    videoWarmQueue.push(scopedUrl);
+  }
   pumpVideoWarmQueue();
 }
 

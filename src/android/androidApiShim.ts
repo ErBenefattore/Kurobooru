@@ -12,7 +12,7 @@ import {
   getServerAuthStatus,
   setUpstreamFetch,
 } from '../server/boardClients';
-import { isAllowedMediaUrl } from '../server/urlSafety';
+import { isAllowedMediaUrl, parseMediaFilterParam } from '../server/urlSafety';
 import { toShardedApiProxyUrl } from '../utils/authHeader';
 import { parseRatingFilterParam } from '../utils/tagQuery';
 
@@ -295,6 +295,9 @@ export function installAndroidApiShim(): void {
       const ratingFilter = parseRatingFilterParam(
         parsed.searchParams.get('ratings')
       );
+      const mediaFilter = parseMediaFilterParam(
+        parsed.searchParams.get('media')
+      );
 
       const reqHeaders = normalizeHeadersRecord(init?.headers);
       const authHeader = reqHeaders['X-Board-Auth'] || reqHeaders['x-board-auth'] || null;
@@ -308,7 +311,8 @@ export function installAndroidApiShim(): void {
           sort,
           blockAi,
           clientAuth,
-          ratingFilter
+          ratingFilter,
+          mediaFilter
         );
         return jsonResponse(result);
       } catch (err) {

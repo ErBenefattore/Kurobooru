@@ -252,10 +252,14 @@ export const FeedView = memo(function FeedView({
                   priority={index < 4}
                   pausedByOverlay={pausedByOverlay}
                   onWarmVideo={(urgent) => {
-                    warmVideoStream(post.videoUrl, urgent, inlineVideoQuality);
+                    if (post.previewVideoUrl) {
+                      warmVideoStream(post.previewVideoUrl, urgent, 'max');
+                    } else {
+                      warmVideoStream(post.videoUrl, urgent, inlineVideoQuality);
+                    }
                   }}
                   onWarmFullscreenVideo={
-                    inlineVideoQuality !== videoQuality
+                    post.videoUrl
                       ? () => warmVideoStream(post.videoUrl, true, videoQuality)
                       : undefined
                   }

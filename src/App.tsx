@@ -45,6 +45,7 @@ import {
   applyBlacklistToQuery,
   applyTagAction,
   filterAiPosts,
+  filterPostsByExcludedTags,
   filterPostsByRatings,
   filterPostsBySiteBlacklists,
   getEffectiveBlacklistForSource,
@@ -305,6 +306,7 @@ interface QueryHistoryEntry {
   source: SourceFilter;
   sortOrder: SortOrder;
   ratingsParam: string;
+  mediaFilter: MediaFilter;
   showFavouritesView: boolean;
 }
 
@@ -439,6 +441,7 @@ export default function App() {
     source: SourceFilter;
     sortOrder: SortOrder;
     ratingsParam: string;
+    mediaFilter: MediaFilter;
   } | null>(null);
   const pendingScrollRestoreRef = useRef<{
     scrollY: number;
@@ -647,13 +650,22 @@ export default function App() {
 
   const highlightedTags = useMemo(() => {
     const set = new Set<string>();
-    for (const token of parseTagQuery(activeQuery)) {
-      if (token.excluded) continue;
-      const lower = token.tag.trim().toLowerCase();
-      if (!lower) continue;
+    const addVariants = (raw: string) => {
+      const lower = raw.trim().toLowerCase();
+      if (!lower) return;
       set.add(lower);
       set.add(lower.replace(/_/g, ' '));
       set.add(lower.replace(/\s+/g, '_'));
+      set.add(lower.replace(/[_\s]+/g, '-'));
+    };
+    for (const token of parseTagQuery(activeQuery)) {
+      if (token.excluded) continue;
+      addVariants(token.tag);
+      const qualMatch = token.tag.trim().match(/^(.+?)_\(([^()]+)\)$/);
+      if (qualMatch) {
+        addVariants(qualMatch[1]);
+        addVariants(qualMatch[2]);
+      }
     }
     return set;
   }, [activeQuery]);
@@ -675,6 +687,7 @@ export default function App() {
       pageNum: number,
       sort: SortOrder,
       ratings: string,
+      media: MediaFilter,
       append: boolean
     ) => {
       const reqId = ++requestIdRef.current;
@@ -684,7 +697,7 @@ export default function App() {
       const controller = new AbortController();
       abortRef.current = controller;
 
-      const cacheKey = `${source}|${query}|${sort}|${ratings}`;
+      const cacheKey = `${source}|${query}|${sort}|${ratings}|${media}`;
       if (!append) {
         const cached = page1CacheRef.current.get(cacheKey);
         if (cached && cached.expiresAt > Date.now()) {
@@ -710,16 +723,22 @@ export default function App() {
 
       try {
         if (source === 'all') {
-          const allBoards: BoardSource[] = [
-            'danbooru',
-            'gelbooru',
-            'rule34',
-            'paheal',
-            'tbib',
-            'allthefallen',
-            'rule34video',
-          ];
+          const allBoards: BoardSource[] = (
+            [
+              'danbooru',
+              'gelbooru',
+              'rule34',
+              'paheal',
+              'tbib',
+              'allthefallen',
+              'rule34video',
+            ] as BoardSource[]
+          ).filter(
+            (b) =>
+              !(b === 'rule34video' && (media === 'image' || media === 'gif'))
+          );
           const boardPostsMap = new Map<BoardSource, BoardPost[]>();
+          const boardsWithMore = new Set<BoardSource>();
           const boardStatusMap = new Map<BoardSource, SourceStatus>();
           let hasPaintedInitial = false;
           let paintTimer: number | null = null;
@@ -749,7 +768,7 @@ export default function App() {
               setPosts(interleaved);
               setExpandedTagPosts(new Set());
               setSourceStatuses(buildStatuses());
-              setHasMore(interleaved.length > 0 && pageNum < 50);
+              setHasMore(boardsWithMore.size > 0);
               setPage(pageNum);
               setIsLoading(false);
               return;
@@ -759,7 +778,7 @@ export default function App() {
             const nextPosts = [...lockedPrefix, ...tail];
             setPosts(nextPosts);
             setSourceStatuses(buildStatuses());
-            setHasMore(nextPosts.length > 0 && pageNum < 50);
+            setHasMore(boardsWithMore.size > 0);
           };
 
           await Promise.all(
@@ -772,6 +791,7 @@ export default function App() {
                   sort,
                   blockAi: '0',
                   ratings,
+                  media,
                 });
                 const res = await fetch(`/api/posts?${params.toString()}`, {
                   signal: controller.signal,
@@ -790,6 +810,7 @@ export default function App() {
                   count: boardPosts.length,
                 };
                 boardPostsMap.set(board, boardPosts);
+                if (data.hasMore) boardsWithMore.add(board);
                 boardStatusMap.set(board, status);
 
                 if (append) {
@@ -842,7 +863,7 @@ export default function App() {
               setPosts(finalInterleaved);
               setExpandedTagPosts(new Set());
               setSourceStatuses(finalStatuses);
-              setHasMore(finalInterleaved.length > 0 && pageNum < 50);
+              setHasMore(boardsWithMore.size > 0);
               setPage(pageNum);
             } else {
               flushInitialPaint();
@@ -860,7 +881,7 @@ export default function App() {
                       ...finalInterleaved.filter((p) => !lockedUids.has(p.uid)),
                     ]
                   : finalInterleaved,
-                hasMore: finalInterleaved.length > 0 && pageNum < 50,
+                hasMore: boardsWithMore.size > 0,
                 sourceStatuses: finalStatuses,
                 expiresAt: Date.now() + 120_000,
               });
@@ -884,6 +905,7 @@ export default function App() {
                         sort,
                         blockAi: '0',
                         ratings,
+                        media,
                       });
                       const retryRes = await fetch(
                         `/api/posts?${retryParams.toString()}`,
@@ -897,6 +919,7 @@ export default function App() {
                       if (reqId !== requestIdRef.current) return;
                       const freshStatus = retryData.sourceStatuses?.[0];
                       if (freshStatus?.ok) {
+                        if (retryData.hasMore) setHasMore(true);
                         setSourceStatuses((prev) =>
                           prev.map((st) =>
                             st.source === failedSrc ? freshStatus : st
@@ -920,7 +943,7 @@ export default function App() {
               }, 1200);
             }
           } else {
-            setHasMore(finalInterleaved.length > 0 && pageNum < 50);
+            setHasMore(boardsWithMore.size > 0);
             setPage(pageNum);
           }
           return;
@@ -933,6 +956,7 @@ export default function App() {
           sort,
           blockAi: '0',
           ratings,
+          media,
         });
 
         const res = await fetch(`/api/posts?${params.toString()}`, {
@@ -994,7 +1018,8 @@ export default function App() {
       skip.query === activeQuery &&
       skip.source === activeSource &&
       skip.sortOrder === sortOrder &&
-      skip.ratingsParam === ratingsParam
+      skip.ratingsParam === ratingsParam &&
+      skip.mediaFilter === mediaFilter
     ) {
       skipNextLoadRef.current = null;
       return;
@@ -1005,6 +1030,7 @@ export default function App() {
       1,
       sortOrder,
       ratingsParam,
+      mediaFilter,
       false
     );
   }, [
@@ -1013,6 +1039,7 @@ export default function App() {
     effectiveQuery,
     sortOrder,
     ratingsParam,
+    mediaFilter,
     authRevision,
     loadPosts,
   ]);
@@ -1061,6 +1088,7 @@ export default function App() {
                 sort: sortOrder,
                 blockAi: '0',
                 ratings: ratingsParam,
+                media: mediaFilter,
               });
               const res = await fetch(`/api/posts?${params.toString()}`, {
                 signal: controller.signal,
@@ -1092,8 +1120,14 @@ export default function App() {
     activeSource,
     sortOrder,
     ratingsParam,
+    mediaFilter,
     authRevision,
   ]);
+
+  const effectiveTokens = useMemo(
+    () => parseTagQuery(effectiveQuery),
+    [effectiveQuery]
+  );
 
   const visiblePosts = useMemo(() => {
     const siteFiltered = filterPostsBySiteBlacklists(
@@ -1101,11 +1135,17 @@ export default function App() {
       settings.siteBlacklists,
       settings.blacklistEnabled
     );
-    const aiFiltered = filterAiPosts(siteFiltered, settings.blockAiPosts);
+    const excludeFiltered = filterPostsByExcludedTags(
+      siteFiltered,
+      effectiveTokens
+    );
+    const aiFiltered = filterAiPosts(excludeFiltered, settings.blockAiPosts);
     const ratingFiltered = filterPostsByRatings(aiFiltered, settings.ratingFilter);
     return ratingFiltered.filter((p) => {
       if (mediaFilter === 'video' && p.mediaType !== 'video') return false;
-      if (mediaFilter === 'gif' && !p.isAnimatedGif) return false;
+      if (mediaFilter === 'gif' && (p.mediaType !== 'image' || !p.isAnimatedGif)) {
+        return false;
+      }
       if (mediaFilter === 'image' && (p.mediaType !== 'image' || p.isAnimatedGif)) {
         return false;
       }
@@ -1116,6 +1156,7 @@ export default function App() {
     });
   }, [
     posts,
+    effectiveTokens,
     settings.siteBlacklists,
     settings.blacklistEnabled,
     settings.blockAiPosts,
@@ -1133,7 +1174,9 @@ export default function App() {
     if (!showFavouritesView && !showFollowingView) return base;
     return base.filter((p) => {
       if (mediaFilter === 'video' && p.mediaType !== 'video') return false;
-      if (mediaFilter === 'gif' && !p.isAnimatedGif) return false;
+      if (mediaFilter === 'gif' && (p.mediaType !== 'image' || !p.isAnimatedGif)) {
+        return false;
+      }
       if (mediaFilter === 'image' && (p.mediaType !== 'image' || p.isAnimatedGif)) {
         return false;
       }
@@ -1163,6 +1206,7 @@ export default function App() {
       page + 1,
       sortOrder,
       ratingsParam,
+      mediaFilter,
       true
     );
   }, [
@@ -1175,6 +1219,7 @@ export default function App() {
     page,
     sortOrder,
     ratingsParam,
+    mediaFilter,
     loadPosts,
   ]);
 
@@ -1272,6 +1317,7 @@ export default function App() {
     activeSource,
     sortOrder,
     ratingsParam,
+    mediaFilter,
     showFavouritesView,
     displayedPosts,
   });
@@ -1284,6 +1330,7 @@ export default function App() {
     activeSource,
     sortOrder,
     ratingsParam,
+    mediaFilter,
     showFavouritesView,
     displayedPosts,
   };
@@ -1303,6 +1350,7 @@ export default function App() {
       entry.source === snap.activeSource &&
       entry.sortOrder === snap.sortOrder &&
       entry.ratingsParam === snap.ratingsParam &&
+      entry.mediaFilter === snap.mediaFilter &&
       entry.showFavouritesView === snap.showFavouritesView &&
       (entry.showFavouritesView || entry.posts.length > 0);
 
@@ -1315,6 +1363,7 @@ export default function App() {
         source: entry.source,
         sortOrder: entry.sortOrder,
         ratingsParam: entry.ratingsParam,
+        mediaFilter: entry.mediaFilter,
       };
       setPosts(entry.posts);
       setPage(entry.page);
@@ -1359,6 +1408,7 @@ export default function App() {
       source: snap.activeSource,
       sortOrder: snap.sortOrder,
       ratingsParam: snap.ratingsParam,
+      mediaFilter: snap.mediaFilter,
       showFavouritesView: snap.showFavouritesView,
     };
     setQueryHistory((prev) => [...prev.slice(-19), entry]);
@@ -1646,6 +1696,7 @@ export default function App() {
               sort: sortOrder,
               blockAi: '0',
               ratings: ratingsParam,
+              media: mediaFilter,
             });
             const res = await fetch(`/api/posts?${params.toString()}`, {
               headers: buildAuthHeaders(siteAuthRef.current),
@@ -1672,7 +1723,7 @@ export default function App() {
         })
       );
     },
-    [sourceStatuses, effectiveQuery, sortOrder, ratingsParam]
+    [sourceStatuses, effectiveQuery, sortOrder, ratingsParam, mediaFilter]
   );
 
   const handleRefresh = () => {
@@ -1683,6 +1734,7 @@ export default function App() {
       1,
       sortOrder,
       ratingsParam,
+      mediaFilter,
       false
     );
   };
@@ -1896,7 +1948,13 @@ export default function App() {
           }
           onClearRecentSearches={() => setRecentSearches([])}
           mediaFilter={mediaFilter}
-          onChangeMediaFilter={setMediaFilter}
+          onChangeMediaFilter={(nextMedia) => {
+            setMediaFilter(nextMedia);
+            setTagMenu(null);
+            if (!showFavouritesView) {
+              window.scrollTo({ top: 0, behavior: 'auto' });
+            }
+          }}
           minScore={minScore}
           onChangeMinScore={setMinScore}
           isSubscribed={Boolean(
@@ -2208,6 +2266,16 @@ export default function App() {
                       Clear search
                     </button>
                   </div>
+                )}
+                {!showFollowingView && hasMore && (
+                  <button
+                    type="button"
+                    onClick={handleLoadMore}
+                    disabled={isLoadingMore}
+                    className="mt-4 rounded-full bg-md-surface-high px-5 py-2 text-sm font-medium text-md-on-surface"
+                  >
+                    {isLoadingMore ? 'Loading next page…' : 'Load more posts'}
+                  </button>
                 )}
               </div>
             )}

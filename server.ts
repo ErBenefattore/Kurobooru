@@ -27,7 +27,7 @@ import {
   VIDEO_HEAD_CHUNK_BYTES,
   warmVideoMedia,
 } from './src/server/boardClients';
-import { isAllowedMediaUrl } from './src/server/urlSafety';
+import { isAllowedMediaUrl, parseMediaFilterParam } from './src/server/urlSafety';
 import { parseRatingFilterParam } from './src/utils/tagQuery';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -139,6 +139,9 @@ async function startServer() {
     const ratingFilter = parseRatingFilterParam(
       req.query.ratings ? String(req.query.ratings) : undefined
     );
+    const mediaFilter = parseMediaFilterParam(
+      req.query.media ? String(req.query.media) : undefined
+    );
     const clientAuth = parseClientBoardAuth(req);
 
     try {
@@ -149,7 +152,8 @@ async function startServer() {
         sort,
         blockAi,
         clientAuth,
-        ratingFilter
+        ratingFilter,
+        mediaFilter
       );
       const hasTransientFailure = result.sourceStatuses.some(
         (s) => !s.ok && !s.authRequired
@@ -356,7 +360,7 @@ async function startServer() {
     try {
       const ready = await warmVideoMedia(rawUrl, rawSource, quality);
       const postTags = getCachedPostTagsForVideoUrl(rawUrl, rawSource);
-      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.setHeader('Cache-Control', ready ? 'private, max-age=300' : 'no-store');
       res.json({ ok: true, ready, ...(postTags ? { postTags } : {}) });
     } catch {
       res.json({ ok: false, ready: false });
