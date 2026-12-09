@@ -13,6 +13,7 @@ import {
   ChevronDown,
   Clock,
   Eye,
+  Film,
   Flame,
   History,
   KeyRound,
@@ -168,6 +169,7 @@ export function SearchToolbar({
   const sortWrapperRef = useRef<HTMLDivElement | null>(null);
   const mediaWrapperRef = useRef<HTMLDivElement | null>(null);
   const scoreWrapperRef = useRef<HTMLDivElement | null>(null);
+  const viewWrapperRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const [draftText, setDraftText] = useState('');
@@ -178,6 +180,7 @@ export function SearchToolbar({
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
   const [mediaMenuOpen, setMediaMenuOpen] = useState(false);
   const [scoreMenuOpen, setScoreMenuOpen] = useState(false);
+  const [viewMenuOpen, setViewMenuOpen] = useState(false);
 
   const trimmedDraft = draftText.trim();
   const isDraftExcluded = trimmedDraft.startsWith('-');
@@ -277,6 +280,9 @@ export function SearchToolbar({
       }
       if (scoreWrapperRef.current && !scoreWrapperRef.current.contains(target)) {
         setScoreMenuOpen(false);
+      }
+      if (viewWrapperRef.current && !viewWrapperRef.current.contains(target)) {
+        setViewMenuOpen(false);
       }
     };
     window.addEventListener('mousedown', onPointerDown);
@@ -937,6 +943,7 @@ export function SearchToolbar({
                     setScoreMenuOpen((o) => !o);
                     setSortMenuOpen(false);
                     setMediaMenuOpen(false);
+                    setViewMenuOpen(false);
                   }}
                   className={`inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2.5 font-mono text-[11px] font-medium transition-colors sm:h-9 sm:px-3 sm:text-xs ${
                     minScore > 0
@@ -992,40 +999,116 @@ export function SearchToolbar({
               </div>
             )}
 
-            {/* Layout View Mode Segmented Control */}
-            <div
-              role="group"
-              aria-label="Layout view mode"
-              className="ml-auto inline-flex h-8 shrink-0 overflow-hidden rounded-full border border-md-outline-variant bg-md-surface-low sm:h-9"
-            >
+            {/* Layout View Mode Dropdown (Gallery / Feed / Reels) */}
+            <div ref={viewWrapperRef} className="relative ml-auto shrink-0">
               <button
                 type="button"
-                aria-label="Gallery view"
-                aria-pressed={viewMode === 'gallery'}
-                onClick={() => onChangeViewMode('gallery')}
-                className={`inline-flex h-full shrink-0 items-center gap-1 whitespace-nowrap border-r border-md-outline-variant px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-md-primary sm:px-3 ${
+                aria-haspopup="menu"
+                aria-expanded={viewMenuOpen}
+                aria-label={`View layout: ${
                   viewMode === 'gallery'
-                    ? 'bg-md-secondary-container text-md-on-secondary-container'
-                    : 'text-md-on-surface-variant hover:bg-md-on-surface/[0.08]'
+                    ? 'Gallery'
+                    : viewMode === 'feed'
+                      ? 'Feed'
+                      : 'Reels'
+                }`}
+                onClick={() => {
+                  setViewMenuOpen((o) => !o);
+                  setSortMenuOpen(false);
+                  setMediaMenuOpen(false);
+                  setScoreMenuOpen(false);
+                }}
+                className={`inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-[11px] font-medium transition-colors sm:h-9 sm:px-3.5 sm:text-xs ${
+                  viewMode === 'reels'
+                    ? 'border-md-primary/60 bg-md-primary-container text-md-on-primary-container'
+                    : 'border-md-outline-variant bg-md-surface-low text-md-on-surface hover:bg-md-surface-high'
                 }`}
               >
-                <LayoutGrid className="h-3.5 w-3.5" aria-hidden="true" />
-                <span className="hidden sm:inline">Gallery</span>
+                {viewMode === 'gallery' ? (
+                  <LayoutGrid className="h-3.5 w-3.5 text-md-primary" aria-hidden="true" />
+                ) : viewMode === 'feed' ? (
+                  <Rows3 className="h-3.5 w-3.5 text-md-primary" aria-hidden="true" />
+                ) : (
+                  <Film className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>
+                  {viewMode === 'gallery'
+                    ? 'Gallery'
+                    : viewMode === 'feed'
+                      ? 'Feed'
+                      : 'Reels'}
+                </span>
+                <ChevronDown
+                  className={`h-3 w-3 transition-transform duration-150 ${
+                    viewMenuOpen ? 'rotate-180' : ''
+                  }`}
+                  aria-hidden="true"
+                />
               </button>
-              <button
-                type="button"
-                aria-label="Feed view"
-                aria-pressed={viewMode === 'feed'}
-                onClick={() => onChangeViewMode('feed')}
-                className={`inline-flex h-full shrink-0 items-center gap-1 whitespace-nowrap px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-md-primary sm:px-3 ${
-                  viewMode === 'feed'
-                    ? 'bg-md-secondary-container text-md-on-secondary-container'
-                    : 'text-md-on-surface-variant hover:bg-md-on-surface/[0.08]'
-                }`}
-              >
-                <Rows3 className="h-3.5 w-3.5" aria-hidden="true" />
-                <span className="hidden sm:inline">Feed</span>
-              </button>
+              {viewMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Layout view mode"
+                  className="m3-stage-in absolute top-full right-0 z-40 mt-2 w-44 overflow-hidden rounded-[20px] border border-md-outline-variant/60 bg-md-surface-container p-1.5 shadow-[0_16px_42px_rgba(0,0,0,0.72)]"
+                >
+                  {(
+                    [
+                      {
+                        id: 'gallery',
+                        label: 'Gallery',
+                        desc: 'Masonry grid',
+                        Icon: LayoutGrid,
+                      },
+                      {
+                        id: 'feed',
+                        label: 'Feed',
+                        desc: 'Reddit-style stream',
+                        Icon: Rows3,
+                      },
+                      {
+                        id: 'reels',
+                        label: 'Reels',
+                        desc: 'Vertical swipe',
+                        Icon: Film,
+                      },
+                    ] as Array<{
+                      id: ViewMode;
+                      label: string;
+                      desc: string;
+                      Icon: typeof LayoutGrid;
+                    }>
+                  ).map(({ id, label, desc, Icon }) => (
+                    <button
+                      key={id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={viewMode === id}
+                      onClick={() => {
+                        onChangeViewMode(id);
+                        setViewMenuOpen(false);
+                      }}
+                      className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs font-medium transition-colors ${
+                        viewMode === id
+                          ? 'bg-md-primary-container text-md-on-primary-container'
+                          : 'text-md-on-surface hover:bg-md-surface-high'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span className="min-w-0">
+                          <span className="block leading-tight">{label}</span>
+                          <span className="block text-[10px] font-normal opacity-75">
+                            {desc}
+                          </span>
+                        </span>
+                      </span>
+                      {viewMode === id && (
+                        <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      )}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         </div>

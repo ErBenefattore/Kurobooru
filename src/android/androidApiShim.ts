@@ -6,9 +6,13 @@ import type {
   SourceFilter,
 } from '../types/post';
 import {
+  checkPostLinks,
   fetchBoardPosts,
+  fetchPoolPosts,
   fetchPostCategorizedTags,
+  fetchPostFamily,
   fetchTagSuggestions,
+  fetchTagWiki,
   getServerAuthStatus,
   setUpstreamFetch,
 } from '../server/boardClients';
@@ -30,18 +34,26 @@ declare global {
     __kurobooruOnSiteVerified?: (siteId: string, cookie: string) => void;
     __kurobooruOnDeviceUnlocked?: (ok: boolean) => void;
     __kurobooruOnCacheSize?: (bytes: number) => void;
+    __kurobooruUpdateProgress?: (
+      percent: number,
+      status: 'downloading' | 'installing' | 'permission_required' | 'error',
+      message?: string
+    ) => void;
     KurobooruNative?: {
       openSiteVerification?: (url: string, siteId: string) => void;
       vibrate?: (durationMs: number, amplitude: number) => void;
       setScrollbarsVisible?: (visible: boolean) => void;
       setPrivacyMode?: (enabled: boolean) => void;
+      setHideFromGallery?: (enabled: boolean) => void;
       saveMedia?: (rawUrl: string, filename: string, mimeType: string) => void;
+      saveMediaPrivate?: (rawUrl: string, filename: string, mimeType: string) => void;
       removeMedia?: (filename: string) => boolean;
       shareLink?: (title: string, url: string) => void;
       requestCacheSize?: () => void;
       getCacheSizeBytes?: () => number;
       clearAppCache?: () => boolean;
       authenticateDevice?: () => boolean;
+      downloadAndInstallApk?: (url: string, version: string) => boolean;
     };
   }
 }
@@ -388,6 +400,100 @@ export function installAndroidApiShim(): void {
         return jsonResponse(result);
       } catch {
         return jsonResponse({ error: 'Unable to load post tags' }, 502);
+      }
+    }
+
+    if (pathname === '/api/tag-wiki') {
+      const rawTag = (parsed.searchParams.get('tag') || '').trim().slice(0, 120);
+      const reqHeaders = normalizeHeadersRecord(init?.headers);
+      const authHeader = reqHeaders['X-Board-Auth'] || reqHeaders['x-board-auth'] || null;
+      const clientAuth = decodeBoardAuthHeader(authHeader);
+      if (!rawTag) {
+        return jsonResponse({
+          tag: '',
+          title: '',
+          summary: '',
+          otherNames: [],
+          wikiUrl: null,
+          found: false,
+        });
+      }
+      try {
+        const result = await fetchTagWiki(rawTag, clientAuth);
+        return jsonResponse(result);
+      } catch {
+        return jsonResponse({
+          tag: rawTag,
+          title: rawTag,
+          summary: '',
+          otherNames: [],
+          wikiUrl: null,
+          found: false,
+        });
+      }
+    }
+
+    if (pathname === '/api/post-family') {
+      const rawSource = (parsed.searchParams.get('source') || '').toLowerCase() as BoardSource;
+      const id = (parsed.searchParams.get('id') || '').trim().slice(0, 64);
+      const parentId = parsed.searchParams.get('parentId')?.trim().slice(0, 64) || null;
+      const reqHeaders = normalizeHeadersRecord(init?.headers);
+      const authHeader = reqHeaders['X-Board-Auth'] || reqHeaders['x-board-auth'] || null;
+      const clientAuth = decodeBoardAuthHeader(authHeader);
+      if (!VALID_BOARD_SOURCES.has(rawSource) || !id) {
+        return jsonResponse({ error: 'Invalid post family parameters' }, 400);
+      }
+      try {
+        const result = await fetchPostFamily(rawSource, id, parentId, clientAuth);
+        return jsonResponse(result);
+      } catch {
+        return jsonResponse({ source: rawSource, rootId: parentId || id, posts: [] }, 502);
+      }
+    }
+
+    if (pathname === '/api/pool') {
+      const rawSource = (parsed.searchParams.get('source') || '').toLowerCase() as BoardSource;
+      const poolId = (parsed.searchParams.get('poolId') || '').trim().slice(0, 64);
+      const reqHeaders = normalizeHeadersRecord(init?.headers);
+      const authHeader = reqHeaders['X-Board-Auth'] || reqHeaders['x-board-auth'] || null;
+      const clientAuth = decodeBoardAuthHeader(authHeader);
+      if (!VALID_BOARD_SOURCES.has(rawSource) || !poolId) {
+        return jsonResponse({ error: 'Invalid pool parameters' }, 400);
+      }
+      try {
+        const result = await fetchPoolPosts(rawSource, poolId, clientAuth);
+        return jsonResponse(result);
+      } catch {
+        return jsonResponse(
+          { source: rawSource, poolId, name: `Pool #${poolId}`, description: '', posts: [] },
+          502
+        );
+      }
+    }
+
+    if (pathname === '/api/check-links') {
+      const reqHeaders = normalizeHeadersRecord(init?.headers);
+      const authHeader = reqHeaders['X-Board-Auth'] || reqHeaders['x-board-auth'] || null;
+      const clientAuth = decodeBoardAuthHeader(authHeader);
+      try {
+        const rawBody = typeof init?.body === 'string' ? init.body : '';
+        const parsedBody = rawBody ? (JSON.parse(rawBody) as { items?: unknown }) : {};
+        const rawItems = Array.isArray(parsedBody?.items) ? parsedBody.items : [];
+        const safeItems = rawItems
+          .filter(
+            (it): it is { uid: string; source: BoardSource; id: string; postUrl: string } =>
+              Boolean(it) &&
+              typeof it === 'object' &&
+              typeof (it as { uid?: unknown }).uid === 'string' &&
+              typeof (it as { id?: unknown }).id === 'string' &&
+              typeof (it as { postUrl?: unknown }).postUrl === 'string' &&
+              VALID_BOARD_SOURCES.has((it as { source?: BoardSource }).source as BoardSource)
+          )
+          .slice(0, 25);
+        const results = await checkPostLinks(safeItems, clientAuth);
+        return jsonResponse({ results });
+      } catch {
+        return jsonResponse({ results: [] }, 502);
       }
     }
 

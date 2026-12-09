@@ -8,7 +8,7 @@ export type BoardSource =
   | 'rule34video';
 
 export type SourceFilter = 'all' | BoardSource;
-export type ViewMode = 'gallery' | 'feed';
+export type ViewMode = 'gallery' | 'feed' | 'reels';
 export type TagActionType = 'only' | 'add' | 'exclude';
 export type MediaType = 'image' | 'video';
 export type MediaFilter = 'all' | 'image' | 'video' | 'gif';
@@ -26,12 +26,56 @@ export interface FavouriteCollection {
   id: string;
   name: string;
   createdAt: number;
+  smartQuery?: string;
+  smartSource?: SourceFilter;
 }
 
 export interface TagSubscription {
   id: string;
   tag: string;
   createdAt: number;
+}
+
+export interface PostMirror {
+  source: BoardSource;
+  id: string;
+  postUrl: string;
+  width: number | null;
+  height: number | null;
+}
+
+export interface TagWikiResponse {
+  tag: string;
+  title: string;
+  summary: string;
+  otherNames: string[];
+  wikiUrl: string | null;
+  found: boolean;
+}
+
+export interface PoolDetailsResponse {
+  source: BoardSource;
+  poolId: string;
+  name: string;
+  description: string;
+  posts: BoardPost[];
+}
+
+export interface PostFamilyResponse {
+  source: BoardSource;
+  rootId: string;
+  posts: BoardPost[];
+}
+
+export interface HistoryEntry {
+  post: BoardPost;
+  viewedAt: number;
+}
+
+export interface LinkCheckResult {
+  uid: string;
+  status: 'alive' | 'dead' | 'unknown';
+  httpStatus?: number;
 }
 
 export type SortOrder =
@@ -127,6 +171,8 @@ export interface BoardPost {
   parentId?: string | null;
   hasChildren?: boolean;
   poolIds?: string[];
+  md5?: string | null;
+  mirrors?: PostMirror[];
 }
 
 export interface SourceStatus {
@@ -186,4 +232,8 @@ export interface AppSettings {
   appLockEnabled: boolean;
   appLockPin: string;
   autoCheckUpdates: boolean;
+  deduplicateCrossBoard: boolean;
+  recordHistory: boolean;
+  hideSeenPosts: boolean;
+  hideDownloadsFromGallery: boolean;
 }

@@ -7,7 +7,7 @@ import {
 
 // Limit simultaneous multi-MB full-size upgrades so fast previews, videos, and /api/posts
 // are never starved behind concurrent 15 MB PNG downloads on HTTP/1.1 localhost proxies.
-const MAX_CONCURRENT_FULL_UPGRADES = 4;
+const MAX_CONCURRENT_FULL_UPGRADES = 6;
 const FULL_UPGRADE_WATCHDOG_MS = 12_000;
 let activeFullUpgrades = 0;
 const fullUpgradeQueue: Array<() => void> = [];
@@ -195,7 +195,7 @@ export const ResilientImage = memo(function ResilientImage({
           releaseSlotRef.current = null;
         }
       },
-      { rootMargin: '260px 0px' }
+      { rootMargin: '900px 0px' }
     );
     observer.observe(node);
     return () => observer.disconnect();
@@ -219,7 +219,7 @@ export const ResilientImage = memo(function ResilientImage({
     if (placeholderLoaded) {
       requestSlot();
     } else {
-      fallbackTimer = window.setTimeout(requestSlot, 320);
+      fallbackTimer = window.setTimeout(requestSlot, 180);
     }
 
     return () => {

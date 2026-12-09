@@ -39,7 +39,8 @@ interface FeedViewProps {
   autoplayGifs?: boolean;
   videoQuality?: VideoQualityPreference;
   highlightedTags?: ReadonlySet<string>;
-  onQuickSearch?: (query: string) => void;
+  onQuickSearch?: (query: string, targetSource?: BoardSource) => void;
+  onOpenPoolReader?: (source: BoardSource, poolId: string, postId?: string) => void;
   downloadedIds?: Set<string>;
   onToggleDownload?: (post: BoardPost) => void;
 }
@@ -69,6 +70,7 @@ export const FeedView = memo(function FeedView({
   videoQuality = 'max',
   highlightedTags,
   onQuickSearch,
+  onOpenPoolReader,
   downloadedIds,
   onToggleDownload,
 }: FeedViewProps) {
@@ -324,10 +326,16 @@ export const FeedView = memo(function FeedView({
               </button>
 
               <div className="flex items-center gap-2 text-xs text-md-on-surface-variant">
-                {post.poolIds && post.poolIds.length > 0 && onQuickSearch && (
+                {post.poolIds && post.poolIds.length > 0 && (onOpenPoolReader || onQuickSearch) && (
                   <button
                     type="button"
-                    onClick={() => onQuickSearch(`pool:${post.poolIds![0]}`)}
+                    onClick={() => {
+                      if (onOpenPoolReader) {
+                        onOpenPoolReader(post.source, post.poolIds![0], post.id);
+                      } else if (onQuickSearch) {
+                        onQuickSearch(`pool:${post.poolIds![0]}`, post.source);
+                      }
+                    }}
                     className="inline-flex items-center gap-1 rounded-full bg-md-surface-high px-2.5 py-0.5 text-[11px] font-medium text-md-primary hover:bg-md-surface-highest"
                   >
                     <Layers className="h-3 w-3" aria-hidden="true" />
@@ -338,7 +346,7 @@ export const FeedView = memo(function FeedView({
                   <button
                     type="button"
                     onClick={() =>
-                      onQuickSearch(`parent:${post.parentId || post.id}`)
+                      onQuickSearch(`parent:${post.parentId || post.id}`, post.source)
                     }
                     className="inline-flex items-center gap-1 rounded-full bg-md-surface-high px-2.5 py-0.5 text-[11px] font-medium text-md-on-surface-variant hover:bg-md-surface-highest"
                   >

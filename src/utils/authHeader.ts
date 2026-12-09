@@ -157,8 +157,8 @@ export function beginActiveVideoLoad(): () => void {
 
 // Client-side image prefetcher (deduplicated, concurrency-limited, low-priority)
 const prefetchedUrls = new Set<string>();
-const MAX_PREFETCHED = 180;
-const MAX_CONCURRENT_IMAGE_PREFETCH = 2;
+const MAX_PREFETCHED = 400;
+const MAX_CONCURRENT_IMAGE_PREFETCH = 5;
 let activeImagePrefetches = 0;
 const imagePrefetchQueue: string[] = [];
 
@@ -197,11 +197,50 @@ export function prefetchImageUrl(url?: string | null): void {
     if (first) prefetchedUrls.delete(first);
   }
   prefetchedUrls.add(targetUrl);
-  if (imagePrefetchQueue.length >= 12) {
+  if (imagePrefetchQueue.length >= 36) {
     imagePrefetchQueue.shift();
   }
   imagePrefetchQueue.push(targetUrl);
   pumpImagePrefetchQueue();
+}
+
+/**
+ * Prefetches preview thumbnails (and warms the first 2 videos) for freshly loaded
+ * or speculatively prefetched pages so scrolling into upcoming cards is seamless.
+ */
+export function prefetchPostsMedia(
+  posts: Array<{
+    mediaType: 'image' | 'video';
+    previewUrl: string;
+    thumbUrl: string;
+    videoUrl: string | null;
+    previewVideoUrl?: string | null;
+    source: string;
+  }>,
+  videoQuality = 'max',
+  maxImages = 12
+): void {
+  if (typeof window === 'undefined' || posts.length === 0) return;
+  let imgCount = 0;
+  let vidCount = 0;
+  for (const post of posts) {
+    if (imgCount < maxImages) {
+      const target = post.previewUrl || post.thumbUrl;
+      if (target) {
+        prefetchImageUrl(target);
+        imgCount++;
+      }
+    }
+    if (vidCount < 2 && post.mediaType === 'video') {
+      const vUrl = post.previewVideoUrl || post.videoUrl;
+      if (vUrl) {
+        const q = post.source === 'rule34video' ? '360p' : videoQuality;
+        warmVideoStream(vUrl, false, q);
+        vidCount++;
+      }
+    }
+    if (imgCount >= maxImages && vidCount >= 2) break;
+  }
 }
 
 // Concurrency-limited video pre-warmer for redirects, initial bytes, and available tags.

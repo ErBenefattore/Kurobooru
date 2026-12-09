@@ -18,6 +18,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.MediaStore
+import android.provider.Settings
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.View
@@ -43,7 +44,14 @@ import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -59,6 +67,10 @@ class MainActivity : AppCompatActivity() {
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var backCallback: OnBackPressedCallback? = null
     private lateinit var deviceAuthLauncher: ActivityResultLauncher<Intent>
+    private lateinit var installPermissionLauncher: ActivityResultLauncher<Intent>
+    @Volatile
+    private var pendingInstallApkFile: File? = null
+    private val updateDownloadInProgress = AtomicBoolean(false)
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -77,6 +89,20 @@ class MainActivity : AppCompatActivity() {
                 "window.__kurobooruOnDeviceUnlocked && window.__kurobooruOnDeviceUnlocked($ok);",
                 null
             )
+        }
+
+        installPermissionLauncher = registerForActivityResult(
+            ActivityResultContracts.StartActivityForResult()
+        ) {
+            val apk = pendingInstallApkFile
+            if (apk != null && apk.exists()) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()) {
+                    pendingInstallApkFile = null
+                    launchApkInstaller(apk)
+                } else {
+                    emitUpdateProgress(100, "error", "Install permission not granted")
+                }
+            }
         }
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -463,7 +489,40 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun setHideFromGallery(enabled: Boolean) {
+            getSharedPreferences("kurobooru_prefs", MODE_PRIVATE)
+                .edit()
+                .putBoolean("hide_from_gallery", enabled)
+                .apply()
+            if (enabled) {
+                Thread {
+                    try {
+                        val privateDir = getPrivateDownloadsDir()
+                        ensureNoMediaFile(privateDir)
+                    } catch (_: Exception) {
+                    }
+                }.start()
+            }
+        }
+
+        @JavascriptInterface
+        fun saveMediaPrivate(rawUrl: String, filename: String, mimeType: String) {
+            saveMediaInternal(rawUrl, filename, mimeType, true)
+        }
+
+        @JavascriptInterface
         fun saveMedia(rawUrl: String, filename: String, mimeType: String) {
+            val hidePref = getSharedPreferences("kurobooru_prefs", MODE_PRIVATE)
+                .getBoolean("hide_from_gallery", false)
+            saveMediaInternal(rawUrl, filename, mimeType, hidePref)
+        }
+
+        private fun saveMediaInternal(
+            rawUrl: String,
+            filename: String,
+            mimeType: String,
+            hideFromGallery: Boolean
+        ) {
             val resolved = if (rawUrl.startsWith("/")) {
                 "http://127.0.0.1:$serverPort$rawUrl"
             } else {
@@ -472,6 +531,26 @@ class MainActivity : AppCompatActivity() {
             val safeName = filename.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "kurobooru_media" }
             Thread {
                 try {
+                    if (hideFromGallery) {
+                        val privateDir = getPrivateDownloadsDir()
+                        ensureNoMediaFile(privateDir)
+                        val outFile = File(privateDir, safeName)
+                        val conn = java.net.URL(resolved).openConnection() as java.net.HttpURLConnection
+                        conn.connectTimeout = 15_000
+                        conn.readTimeout = 45_000
+                        conn.connect()
+                        conn.inputStream.use { input ->
+                            FileOutputStream(outFile).use { output ->
+                                input.copyTo(output)
+                            }
+                        }
+                        conn.disconnect()
+                        getSharedPreferences("kurobooru_downloads", MODE_PRIVATE)
+                            .edit()
+                            .putString(safeName, "file:${outFile.absolutePath}")
+                            .apply()
+                        return@Thread
+                    }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         val isVideo = mimeType.startsWith("video/")
                         val collection = if (isVideo) {
@@ -535,8 +614,17 @@ class MainActivity : AppCompatActivity() {
                     val prefs = getSharedPreferences("kurobooru_downloads", MODE_PRIVATE)
                     val uriStr = prefs.getString(safeName, null)
                     if (!uriStr.isNullOrBlank()) {
-                        contentResolver.delete(Uri.parse(uriStr), null, null)
+                        if (uriStr.startsWith("file:")) {
+                            File(uriStr.removePrefix("file:")).delete()
+                        } else {
+                            contentResolver.delete(Uri.parse(uriStr), null, null)
+                        }
                         prefs.edit().remove(safeName).apply()
+                    } else {
+                        val privateFile = File(getPrivateDownloadsDir(), safeName)
+                        if (privateFile.exists()) {
+                            privateFile.delete()
+                        }
                     }
                 } catch (_: Exception) {
                 }
@@ -614,6 +702,187 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Exception) {
                 false
             }
+        }
+
+        @JavascriptInterface
+        fun downloadAndInstallApk(rawUrl: String, version: String): Boolean {
+            if (!isTrustedUpdateUrl(rawUrl)) {
+                emitUpdateProgress(0, "error", "Untrusted update URL")
+                return false
+            }
+            if (!updateDownloadInProgress.compareAndSet(false, true)) {
+                return true
+            }
+            val safeVer = version.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "latest" }
+            emitUpdateProgress(0, "downloading", "Starting download…")
+            Thread {
+                try {
+                    val updatesDir = File(cacheDir, "updates").apply { mkdirs() }
+                    updatesDir.listFiles()?.forEach { f ->
+                        if (f.name.endsWith(".apk")) f.delete()
+                    }
+                    val outFile = File(updatesDir, "Kurobooru-$safeVer.apk")
+
+                    val client = OkHttpClient.Builder()
+                        .connectTimeout(20, TimeUnit.SECONDS)
+                        .readTimeout(90, TimeUnit.SECONDS)
+                        .followRedirects(true)
+                        .followSslRedirects(true)
+                        .build()
+
+                    val req = Request.Builder()
+                        .url(rawUrl)
+                        .header("User-Agent", "Kurobooru-Updater/1.4")
+                        .header("Accept", "application/vnd.android.package-archive,application/octet-stream,*/*")
+                        .build()
+
+                    client.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            emitUpdateProgress(0, "error", "Download failed (HTTP ${resp.code})")
+                            return@Thread
+                        }
+                        val finalHost = resp.request.url.host.lowercase()
+                        if (
+                            finalHost != "github.com" &&
+                            !finalHost.endsWith(".githubusercontent.com")
+                        ) {
+                            emitUpdateProgress(0, "error", "Unexpected download host")
+                            return@Thread
+                        }
+                        val body = resp.body ?: run {
+                            emitUpdateProgress(0, "error", "Empty update response")
+                            return@Thread
+                        }
+                        val totalBytes = body.contentLength()
+                        var downloaded = 0L
+                        var lastReported = -1
+                        val buf = ByteArray(16 * 1024)
+                        val headerMagic = ByteArray(4)
+                        var magicRead = 0
+
+                        body.byteStream().use { input ->
+                            FileOutputStream(outFile).use { output ->
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n <= 0) break
+                                    if (magicRead < 4) {
+                                        val take = minOf(4 - magicRead, n)
+                                        System.arraycopy(buf, 0, headerMagic, magicRead, take)
+                                        magicRead += take
+                                    }
+                                    output.write(buf, 0, n)
+                                    downloaded += n
+                                    if (totalBytes > 0) {
+                                        val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                                        if (pct != lastReported && (pct - lastReported >= 2 || pct >= 99)) {
+                                            lastReported = pct
+                                            emitUpdateProgress(pct, "downloading", "Downloading $pct%…")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Verify valid ZIP/APK magic header (PK\x03\x04) and sane size
+                        val validApk = downloaded >= 100_000L &&
+                            magicRead == 4 &&
+                            headerMagic[0] == 0x50.toByte() &&
+                            headerMagic[1] == 0x4B.toByte() &&
+                            headerMagic[2] == 0x03.toByte() &&
+                            headerMagic[3] == 0x04.toByte()
+                        if (!validApk) {
+                            outFile.delete()
+                            emitUpdateProgress(0, "error", "Downloaded file is not a valid APK")
+                            return@Thread
+                        }
+                    }
+
+                    emitUpdateProgress(100, "installing", "Opening installer…")
+                    runOnUiThread {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                            pendingInstallApkFile = outFile
+                            emitUpdateProgress(
+                                100,
+                                "permission_required",
+                                "Allow Kurobooru to install updates, then return"
+                            )
+                            try {
+                                val permIntent = Intent(
+                                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:$packageName")
+                                )
+                                installPermissionLauncher.launch(permIntent)
+                            } catch (_: Exception) {
+                                emitUpdateProgress(0, "error", "Enable 'Install unknown apps' for Kurobooru in Settings")
+                            }
+                        } else {
+                            launchApkInstaller(outFile)
+                        }
+                    }
+                } catch (e: Exception) {
+                    emitUpdateProgress(0, "error", e.message ?: "Download failed")
+                } finally {
+                    updateDownloadInProgress.set(false)
+                }
+            }.start()
+            return true
+        }
+    }
+
+    private fun getPrivateDownloadsDir(): File {
+        val base = getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: filesDir
+        return File(base, "KurobooruPrivate").apply { mkdirs() }
+    }
+
+    private fun ensureNoMediaFile(dir: File) {
+        val noMedia = File(dir, ".nomedia")
+        if (!noMedia.exists()) {
+            try {
+                noMedia.createNewFile()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun isTrustedUpdateUrl(rawUrl: String): Boolean {
+        return try {
+            val uri = Uri.parse(rawUrl.trim())
+            if (!"https".equals(uri.scheme, ignoreCase = true)) return false
+            val host = uri.host?.lowercase() ?: return false
+            val path = uri.path ?: ""
+            if (host == "github.com") {
+                return path.startsWith("/ErBenefattore/Kurobooru/", ignoreCase = true)
+            }
+            host == "objects.githubusercontent.com" ||
+                host == "release-assets.githubusercontent.com" ||
+                host == "github-releases.githubusercontent.com"
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun emitUpdateProgress(percent: Int, status: String, message: String) {
+        runOnUiThread {
+            val js = "window.__kurobooruUpdateProgress && window.__kurobooruUpdateProgress($percent, ${JSONObject.quote(status)}, ${JSONObject.quote(message)});"
+            webView.evaluateJavascript(js, null)
+        }
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        try {
+            val uri = FileProvider.getUriForFile(
+                this,
+                "$packageName.fileprovider",
+                apkFile
+            )
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        } catch (e: Exception) {
+            emitUpdateProgress(0, "error", e.message ?: "Unable to launch package installer")
         }
     }
 

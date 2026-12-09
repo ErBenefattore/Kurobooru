@@ -2,6 +2,7 @@ import type {
   AppSettings,
   BoardPost,
   FavouriteCollection,
+  HistoryEntry,
   SavedSearch,
   SourceFilter,
   TagSubscription,
@@ -9,17 +10,22 @@ import type {
 import type { FavouritePost } from './favourites';
 import { resolveDirectCdnImageUrl } from './authHeader';
 
-export const APP_VERSION = '1.3.6';
+export const APP_VERSION = '1.4.0';
 
 const SAVED_SEARCHES_KEY = 'kurobooru_saved_searches_v1';
 const RECENT_SEARCHES_KEY = 'kurobooru_recent_searches_v1';
 const COLLECTIONS_KEY = 'kurobooru_collections_v1';
 const SUBSCRIPTIONS_KEY = 'kurobooru_subscriptions_v1';
 const DOWNLOADED_KEY = 'kurobooru_downloaded_v1';
-const MAX_SAVED_SEARCHES = 40;
-const MAX_RECENT_SEARCHES = 15;
-const MAX_COLLECTIONS = 24;
-const MAX_SUBSCRIPTIONS = 40;
+const HISTORY_KEY = 'kurobooru_history_v1';
+const POOL_PROGRESS_KEY = 'kurobooru_pool_progress_v1';
+
+const MAX_SAVED_SEARCHES = 60;
+const MAX_RECENT_SEARCHES = 20;
+const MAX_COLLECTIONS = 60;
+const MAX_SUBSCRIPTIONS = 80;
+const MAX_DOWNLOADED = 5000;
+export const MAX_HISTORY = 1500;
 
 export function loadSavedSearches(): SavedSearch[] {
   if (typeof window === 'undefined') return [];
@@ -150,17 +156,26 @@ export function saveCollections(items: FavouriteCollection[]): void {
 
 export function createCollection(
   items: FavouriteCollection[],
-  name: string
+  name: string,
+  smartQuery?: string,
+  smartSource?: SourceFilter
 ): FavouriteCollection[] {
   const trimmed = name.trim().slice(0, 32);
   if (!trimmed) return items;
   if (items.some((c) => c.name.toLowerCase() === trimmed.toLowerCase())) {
     return items;
   }
+  const cleanSmart = smartQuery?.trim();
   const entry: FavouriteCollection = {
     id: `col_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     name: trimmed,
     createdAt: Date.now(),
+    ...(cleanSmart
+      ? {
+          smartQuery: cleanSmart.slice(0, 160),
+          smartSource: smartSource && smartSource !== 'all' ? smartSource : undefined,
+        }
+      : {}),
   };
   return [...items, entry].slice(0, MAX_COLLECTIONS);
 }
@@ -232,6 +247,143 @@ export function removeSubscription(
   return items.filter((s) => s.id !== id);
 }
 
+// ── Browsing History & Seen Tracking ──
+
+function compactPostForHistory(post: BoardPost): BoardPost {
+  return {
+    uid: post.uid,
+    id: post.id,
+    source: post.source,
+    mediaType: post.mediaType,
+    title: post.title,
+    author: post.author,
+    tags: Array.isArray(post.tags) ? post.tags.slice(0, 35) : [],
+    categorizedTags: post.categorizedTags
+      ? {
+          artists: post.categorizedTags.artists.slice(0, 5),
+          copyrights: post.categorizedTags.copyrights.slice(0, 5),
+          characters: post.categorizedTags.characters.slice(0, 6),
+          general: post.categorizedTags.general.slice(0, 18),
+          meta: post.categorizedTags.meta.slice(0, 5),
+        }
+      : undefined,
+    tagsLoaded: post.tagsLoaded,
+    isAnimatedGif: post.isAnimatedGif,
+    previewUrl: post.previewUrl,
+    fullUrl: post.fullUrl,
+    thumbUrl: post.thumbUrl,
+    videoUrl: post.videoUrl,
+    previewVideoUrl: post.previewVideoUrl,
+    postUrl: post.postUrl,
+    width: post.width,
+    height: post.height,
+    score: post.score,
+    rating: post.rating,
+    parentId: post.parentId,
+    hasChildren: post.hasChildren,
+    poolIds: post.poolIds,
+    md5: post.md5,
+  };
+}
+
+export function loadHistory(): HistoryEntry[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is HistoryEntry =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof item.viewedAt === 'number' &&
+          Boolean(item.post) &&
+          typeof item.post.uid === 'string' &&
+          typeof item.post.source === 'string'
+      )
+      .slice(0, MAX_HISTORY);
+  } catch {
+    return [];
+  }
+}
+
+export function saveHistory(entries: HistoryEntry[]): void {
+  if (typeof window === 'undefined') return;
+  const compacted = entries.slice(0, MAX_HISTORY).map((e) => ({
+    viewedAt: e.viewedAt,
+    post: compactPostForHistory(e.post),
+  }));
+  try {
+    window.localStorage.setItem(HISTORY_KEY, JSON.stringify(compacted));
+  } catch {
+    // Trim gracefully if localStorage is tight
+    let limit = Math.floor(compacted.length * 0.7);
+    while (limit > 0) {
+      try {
+        window.localStorage.setItem(
+          HISTORY_KEY,
+          JSON.stringify(compacted.slice(0, limit))
+        );
+        return;
+      } catch {
+        limit = Math.floor(limit * 0.7);
+      }
+    }
+  }
+}
+
+export function recordHistoryEntry(
+  entries: HistoryEntry[],
+  post: BoardPost,
+  now = Date.now()
+): HistoryEntry[] {
+  const filtered = entries.filter((e) => e.post.uid !== post.uid);
+  return [{ post: compactPostForHistory(post), viewedAt: now }, ...filtered].slice(
+    0,
+    MAX_HISTORY
+  );
+}
+
+export function removeHistoryEntry(
+  entries: HistoryEntry[],
+  uid: string
+): HistoryEntry[] {
+  return entries.filter((e) => e.post.uid !== uid);
+}
+
+// ── Pool Reader Progress ──
+
+export function loadPoolProgress(poolKey: string): number {
+  if (typeof window === 'undefined') return 0;
+  try {
+    const raw = window.localStorage.getItem(POOL_PROGRESS_KEY);
+    if (!raw) return 0;
+    const parsed = JSON.parse(raw) as Record<string, number>;
+    const val = parsed?.[poolKey];
+    return typeof val === 'number' && val >= 0 ? Math.floor(val) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function savePoolProgress(poolKey: string, pageIndex: number): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const raw = window.localStorage.getItem(POOL_PROGRESS_KEY);
+    const parsed: Record<string, number> = raw ? JSON.parse(raw) : {};
+    parsed[poolKey] = Math.max(0, Math.floor(pageIndex));
+    const entries = Object.entries(parsed).slice(-200);
+    window.localStorage.setItem(
+      POOL_PROGRESS_KEY,
+      JSON.stringify(Object.fromEntries(entries))
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export interface KurobooruBackupPayload {
   version: number;
   exportedAt: string;
@@ -241,6 +393,7 @@ export interface KurobooruBackupPayload {
   savedSearches?: SavedSearch[];
   recentSearches?: string[];
   subscriptions?: TagSubscription[];
+  history?: HistoryEntry[];
 }
 
 export function buildBackupPayload(data: {
@@ -250,9 +403,10 @@ export function buildBackupPayload(data: {
   savedSearches: SavedSearch[];
   recentSearches: string[];
   subscriptions?: TagSubscription[];
+  history?: HistoryEntry[];
 }): KurobooruBackupPayload {
   return {
-    version: 1,
+    version: 2,
     exportedAt: new Date().toISOString(),
     ...data,
   };
@@ -268,7 +422,8 @@ export function parseBackupPayload(rawJson: string): KurobooruBackupPayload | nu
       !('settings' in parsed) &&
       !('favourites' in parsed) &&
       !('collections' in parsed) &&
-      !('savedSearches' in parsed)
+      !('savedSearches' in parsed) &&
+      !('history' in parsed)
     ) {
       return null;
     }
@@ -297,6 +452,9 @@ export function parseBackupPayload(rawJson: string): KurobooruBackupPayload | nu
       subscriptions: Array.isArray(parsed.subscriptions)
         ? (parsed.subscriptions as TagSubscription[])
         : undefined,
+      history: Array.isArray(parsed.history)
+        ? (parsed.history as HistoryEntry[])
+        : undefined,
     };
   } catch {
     return null;
@@ -324,7 +482,7 @@ export interface GithubReleaseUpdate {
   apkUrl: string | null;
 }
 
-function compareSemver(a: string, b: string): number {
+export function compareSemver(a: string, b: string): number {
   const pa = a.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
   const pb = b.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
   const len = Math.max(pa.length, pb.length, 3);
@@ -411,7 +569,7 @@ export function loadDownloadedMap(): Record<string, string> {
 export function saveDownloadedMap(map: Record<string, string>): void {
   if (typeof window === 'undefined') return;
   try {
-    const entries = Object.entries(map).slice(-500);
+    const entries = Object.entries(map).slice(-MAX_DOWNLOADED);
     window.localStorage.setItem(
       DOWNLOADED_KEY,
       JSON.stringify(Object.fromEntries(entries))
@@ -427,7 +585,10 @@ export function removeDownloadedPostMedia(filename: string): void {
   }
 }
 
-export async function downloadPostMedia(post: BoardPost): Promise<string> {
+export async function downloadPostMedia(
+  post: BoardPost,
+  hideFromGallery = false
+): Promise<string> {
   const filename = buildCleanMediaFilename(post);
   const rawMediaUrl =
     post.mediaType === 'video' ? post.videoUrl || post.fullUrl : post.fullUrl;
@@ -444,7 +605,11 @@ export async function downloadPostMedia(post: BoardPost): Promise<string> {
             : 'image/jpeg';
 
   if (typeof window !== 'undefined' && window.KurobooruNative?.saveMedia) {
-    window.KurobooruNative.saveMedia(rawMediaUrl, filename, mimeType);
+    if (hideFromGallery && window.KurobooruNative.saveMediaPrivate) {
+      window.KurobooruNative.saveMediaPrivate(rawMediaUrl, filename, mimeType);
+    } else {
+      window.KurobooruNative.saveMedia(rawMediaUrl, filename, mimeType);
+    }
     return filename;
   }
 

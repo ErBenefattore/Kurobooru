@@ -49,7 +49,10 @@ import type {
   BoardPost,
   BoardSource,
   CategorizedTags,
+  LinkCheckResult,
   MediaFilter,
+  PoolDetailsResponse,
+  PostFamilyResponse,
   PostsResponse,
   PostTagsResponse,
   RatingFilterSettings,
@@ -58,6 +61,7 @@ import type {
   SourceFilter,
   SourceStatus,
   TagSuggestionsResponse,
+  TagWikiResponse,
   VideoQualitiesResponse,
 } from '../types/post';
 import {
@@ -73,6 +77,7 @@ import {
 import {
   categorizeTagsFromTypeMap,
   classifyFlatTags,
+  cleanDanbooruWikiText,
   decomposeBooruQualifiedTag,
   deriveBooruHighResCandidates,
   deriveBooruVideoCandidates,
@@ -1193,6 +1198,9 @@ async function fetchPahealPosts(
   parentSignal?: AbortSignal
 ): Promise<BoardPost[]> {
   const tokens = parseTagQuery(rawTags);
+  if (tokens.some((t) => !t.excluded && /^(?:parent|pool):/i.test(t.tag))) {
+    return [];
+  }
   const auth = resolvePahealAuth(clientCreds);
   const baseQueryParts = tokens.map((t) => (t.excluded ? `-${t.tag}` : t.tag));
 
@@ -1391,8 +1399,11 @@ async function fetchRule34Posts(
     }
 
     const posts = parseRule34XxxJson(parsedJson);
+    const parentTok = tokens.find((t) => !t.excluded && /^parent:\d+$/i.test(t.tag));
+    const requiredParentId = parentTok ? parentTok.tag.slice(7) : null;
     const filtered = filterPostsByExcludedTags(posts, tokens)
       .filter((p) => matchesMediaFilter(p, mediaFilter))
+      .filter((p) => !requiredParentId || p.id === requiredParentId || p.parentId === requiredParentId)
       .slice(0, 30);
     return enrichBooruPostsTagCategoriesFast(filtered);
   }, parentSignal);
@@ -1515,8 +1526,11 @@ async function fetchGelbooruPosts(
         }
 
         const posts = parseGelbooruJson(parsedJson);
+        const parentTok = tokens.find((t) => !t.excluded && /^parent:\d+$/i.test(t.tag));
+        const requiredParentId = parentTok ? parentTok.tag.slice(7) : null;
         const filtered = filterPostsByExcludedTags(posts, tokens)
-          .filter((p) => matchesMediaFilter(p, mediaFilter));
+          .filter((p) => matchesMediaFilter(p, mediaFilter))
+          .filter((p) => !requiredParentId || p.id === requiredParentId || p.parentId === requiredParentId);
         return enrichBooruPostsTagCategoriesFast(filtered);
       } catch (err) {
         if (parentSignal?.aborted) throw createAbortError();
@@ -1632,9 +1646,11 @@ async function fetchTbibPosts(
           : [];
 
   let posts = await runTbibQuery(buildTbibParts(primaryMediaTokens));
-  let filtered = filterPostsByExcludedTags(posts, tokens).filter((p) =>
-    matchesMediaFilter(p, mediaFilter)
-  );
+  const parentTok = tokens.find((t) => !t.excluded && /^parent:\d+$/i.test(t.tag));
+  const requiredParentId = parentTok ? parentTok.tag.slice(7) : null;
+  let filtered = filterPostsByExcludedTags(posts, tokens)
+    .filter((p) => matchesMediaFilter(p, mediaFilter))
+    .filter((p) => !requiredParentId || p.id === requiredParentId || p.parentId === requiredParentId);
 
   // Some TBIB uploads use `gif` instead of `animated_gif`
   if (mediaFilter === 'gif' && filtered.length === 0) {
@@ -2042,6 +2058,9 @@ async function fetchRule34VideoPosts(
   }
 
   const tokens = parseTagQuery(rawTags);
+  if (tokens.some((t) => !t.excluded && /^(?:parent|pool):/i.test(t.tag))) {
+    return { posts: [], hasMore: false };
+  }
   const auth = resolveRule34VideoAuth(clientAuth?.rule34video);
   const included = tokens.filter((t) => !t.excluded);
   const excluded = tokens.filter((t) => t.excluded);
@@ -4004,4 +4023,551 @@ export async function warmVideoMedia(
   } finally {
     inFlightVideoWarms.delete(warmKey);
   }
+}
+
+// ── Tag Wiki Preview (Danbooru Wiki API) ──
+
+interface CachedTagWiki {
+  data: TagWikiResponse;
+  expiresAt: number;
+}
+const tagWikiCache = new Map<string, CachedTagWiki>();
+const TAG_WIKI_TTL_MS = 30 * 60 * 1000;
+
+export async function fetchTagWiki(
+  rawTag: string,
+  clientAuth?: BoardAuthMap
+): Promise<TagWikiResponse> {
+  const cleanTag = rawTag.trim().toLowerCase().replace(/\s+/g, '_');
+  if (!cleanTag) {
+    return {
+      tag: '',
+      title: '',
+      summary: '',
+      otherNames: [],
+      wikiUrl: null,
+      found: false,
+    };
+  }
+
+  const cached = tagWikiCache.get(cleanTag);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+
+  const auth = resolveDanbooruAuth(clientAuth?.danbooru);
+  const headers: Record<string, string> = {
+    'User-Agent': DANBOORU_UA,
+    Accept: 'application/json',
+  };
+  if (auth) {
+    headers.Authorization = `Basic ${encodeBase64Utf8(
+      `${auth.username}:${auth.apiKey}`
+    )}`;
+  }
+
+  const tryLookup = async (titleQuery: string): Promise<TagWikiResponse | null> => {
+    const url = new URL('https://danbooru.donmai.us/wiki_pages.json');
+    url.searchParams.set('search[title]', titleQuery);
+    url.searchParams.set('limit', '1');
+    const res = await upstreamFetch(url.toString(), {
+      headers,
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return null;
+    const json = await res.json();
+    if (!Array.isArray(json) || json.length === 0) return null;
+    const page = json[0] as {
+      title?: string;
+      body?: string;
+      other_names?: unknown[];
+      is_deleted?: boolean;
+    };
+    if (!page || page.is_deleted) return null;
+    const title = String(page.title || titleQuery);
+    const summary = cleanDanbooruWikiText(String(page.body || ''), 320);
+    const otherNames = Array.isArray(page.other_names)
+      ? page.other_names
+          .filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
+          .slice(0, 6)
+      : [];
+    return {
+      tag: cleanTag,
+      title,
+      summary,
+      otherNames,
+      wikiUrl: `https://danbooru.donmai.us/wiki_pages/${encodeURIComponent(title)}`,
+      found: Boolean(summary || otherNames.length > 0),
+    };
+  };
+
+  try {
+    let result = await tryLookup(cleanTag);
+    if (!result && cleanTag.includes('-')) {
+      result = await tryLookup(cleanTag.replace(/-/g, '_'));
+    }
+    const finalResult: TagWikiResponse = result || {
+      tag: cleanTag,
+      title: cleanTag,
+      summary: '',
+      otherNames: [],
+      wikiUrl: `https://danbooru.donmai.us/wiki_pages/${encodeURIComponent(cleanTag)}`,
+      found: false,
+    };
+    if (tagWikiCache.size > 300) {
+      const oldest = tagWikiCache.keys().next().value;
+      if (oldest !== undefined) tagWikiCache.delete(oldest);
+    }
+    tagWikiCache.set(cleanTag, {
+      data: finalResult,
+      expiresAt: Date.now() + TAG_WIKI_TTL_MS,
+    });
+    return finalResult;
+  } catch {
+    return {
+      tag: cleanTag,
+      title: cleanTag,
+      summary: '',
+      otherNames: [],
+      wikiUrl: null,
+      found: false,
+    };
+  }
+}
+
+// ── Single-Board Parent/Child Family Fetcher (Fixes Cross-Board ID Collisions) ──
+
+interface CachedPostFamily {
+  data: PostFamilyResponse;
+  expiresAt: number;
+}
+const postFamilyCache = new Map<string, CachedPostFamily>();
+const POST_FAMILY_TTL_MS = 3 * 60 * 1000;
+
+export async function fetchPostFamily(
+  source: BoardSource,
+  postId: string,
+  parentId?: string | null,
+  clientAuth?: BoardAuthMap
+): Promise<PostFamilyResponse> {
+  const cleanPostId = postId.trim();
+  const cleanParentId = parentId?.trim() || '';
+  const rootId = cleanParentId && /^\d+$/.test(cleanParentId) ? cleanParentId : cleanPostId;
+
+  if (!rootId || !/^\d+$/.test(rootId) || source === 'paheal' || source === 'rule34video') {
+    return { source, rootId, posts: [] };
+  }
+
+  const cacheKey = `${source}|${rootId}|${authFingerprint(clientAuth)}`;
+  const cached = postFamilyCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+
+  const byUid = new Map<string, BoardPost>();
+  const addMatching = (list: BoardPost[]) => {
+    for (const p of list) {
+      if (p.source !== source) continue;
+      if (p.id === rootId || p.parentId === rootId) {
+        byUid.set(p.uid, p);
+      }
+    }
+  };
+
+  try {
+    const familyRes = await fetchBoardPosts(
+      source,
+      `parent:${rootId}`,
+      1,
+      'oldest',
+      false,
+      clientAuth,
+      ALL_RATINGS_ENABLED,
+      'all'
+    );
+    addMatching(familyRes.posts);
+
+    // Ensure the parent post itself is included (Gelbooru/Rule34 `parent:ID` may omit the parent)
+    if (!byUid.has(`${source}:${rootId}`)) {
+      const parentRes = await fetchBoardPosts(
+        source,
+        `id:${rootId}`,
+        1,
+        'oldest',
+        false,
+        clientAuth,
+        ALL_RATINGS_ENABLED,
+        'all'
+      ).catch(() => null);
+      if (parentRes) {
+        addMatching(parentRes.posts);
+      }
+    }
+  } catch {
+    // Return any partial family collected
+  }
+
+  const sorted = Array.from(byUid.values()).sort((a, b) => {
+    if (a.id === rootId && b.id !== rootId) return -1;
+    if (b.id === rootId && a.id !== rootId) return 1;
+    return Number(a.id) - Number(b.id);
+  });
+
+  const result: PostFamilyResponse = {
+    source,
+    rootId,
+    posts: sorted,
+  };
+
+  if (postFamilyCache.size > 150) {
+    const oldest = postFamilyCache.keys().next().value;
+    if (oldest !== undefined) postFamilyCache.delete(oldest);
+  }
+  postFamilyCache.set(cacheKey, {
+    data: result,
+    expiresAt: Date.now() + POST_FAMILY_TTL_MS,
+  });
+
+  return result;
+}
+
+// ── Single-Board Pool / Comic Reader Fetcher ──
+
+interface CachedPoolDetails {
+  data: PoolDetailsResponse;
+  expiresAt: number;
+}
+const poolDetailsCache = new Map<string, CachedPoolDetails>();
+const POOL_DETAILS_TTL_MS = 5 * 60 * 1000;
+
+export async function fetchPoolPosts(
+  source: BoardSource,
+  poolId: string,
+  clientAuth?: BoardAuthMap
+): Promise<PoolDetailsResponse> {
+  const cleanPoolId = poolId.trim();
+  if (!cleanPoolId || !/^\d+$/.test(cleanPoolId) || source === 'paheal' || source === 'rule34video') {
+    return {
+      source,
+      poolId: cleanPoolId,
+      name: `Pool #${cleanPoolId}`,
+      description: '',
+      posts: [],
+    };
+  }
+
+  const cacheKey = `${source}|${cleanPoolId}|${authFingerprint(clientAuth)}`;
+  const cached = poolDetailsCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+
+  let poolName = `Pool #${cleanPoolId}`;
+  let poolDesc = '';
+  let orderedIds: string[] = [];
+
+  // Danbooru & ATFBooru expose /pools/<id>.json with exact name, description, and ordered post_ids
+  if (source === 'danbooru' || source === 'allthefallen') {
+    try {
+      const baseOrigin =
+        source === 'danbooru'
+          ? 'https://danbooru.donmai.us'
+          : 'https://booru.allthefallen.moe';
+      const metaUrl = new URL(`${baseOrigin}/pools/${encodeURIComponent(cleanPoolId)}.json`);
+      const headers: Record<string, string> = {
+        'User-Agent': source === 'danbooru' ? DANBOORU_UA : BROWSER_UA,
+        Accept: 'application/json',
+      };
+      if (source === 'danbooru') {
+        const auth = resolveDanbooruAuth(clientAuth?.danbooru);
+        if (auth) {
+          headers.Authorization = `Basic ${encodeBase64Utf8(`${auth.username}:${auth.apiKey}`)}`;
+        }
+      } else {
+        const auth = resolveAllTheFallenAuth(clientAuth?.allthefallen);
+        headers.Referer = REFERER_BY_SOURCE.allthefallen;
+        if (auth?.username && auth?.apiKey) {
+          headers.Authorization = `Basic ${encodeBase64Utf8(`${auth.username}:${auth.apiKey}`)}`;
+          metaUrl.searchParams.set('login', auth.username);
+          metaUrl.searchParams.set('api_key', auth.apiKey);
+        }
+        const cookie = sanitizeCookieHeader(auth?.authToken);
+        if (cookie) headers.Cookie = cookie;
+      }
+
+      const res = await upstreamFetch(metaUrl.toString(), {
+        headers,
+        signal: AbortSignal.timeout(7000),
+      });
+      if (res.ok) {
+        const meta = (await res.json()) as {
+          name?: string;
+          description?: string;
+          post_ids?: unknown[];
+        };
+        if (meta?.name) {
+          poolName = String(meta.name).replace(/_/g, ' ').trim();
+        }
+        if (meta?.description) {
+          poolDesc = cleanDanbooruWikiText(String(meta.description), 260);
+        }
+        if (Array.isArray(meta?.post_ids)) {
+          orderedIds = meta.post_ids
+            .map((id) => String(id))
+            .filter((id) => /^\d+$/.test(id));
+        }
+      }
+    } catch {
+      // Fall back to direct pool:<id> query
+    }
+  }
+
+  // Fetch up to 3 pages of posts in the pool (up to ~90-100 pages)
+  const collected = new Map<string, BoardPost>();
+  const maxPages = orderedIds.length > 30 ? 3 : 2;
+  for (let p = 1; p <= maxPages; p++) {
+    try {
+      const pageRes = await fetchBoardPosts(
+        source,
+        `pool:${cleanPoolId}`,
+        p,
+        'oldest',
+        false,
+        clientAuth,
+        ALL_RATINGS_ENABLED,
+        'all'
+      );
+      let added = 0;
+      for (const post of pageRes.posts) {
+        if (post.source !== source) continue;
+        if (!collected.has(post.id)) {
+          collected.set(post.id, post);
+          added++;
+        }
+      }
+      if (added === 0 || pageRes.posts.length < 25) break;
+    } catch {
+      break;
+    }
+  }
+
+  let orderedPosts: BoardPost[];
+  if (orderedIds.length > 0) {
+    const orderMap = new Map<string, number>();
+    orderedIds.forEach((id, idx) => orderMap.set(id, idx));
+    orderedPosts = Array.from(collected.values()).sort((a, b) => {
+      const ia = orderMap.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+      const ib = orderMap.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+      if (ia !== ib) return ia - ib;
+      return Number(a.id) - Number(b.id);
+    });
+  } else {
+    orderedPosts = Array.from(collected.values()).sort(
+      (a, b) => Number(a.id) - Number(b.id)
+    );
+  }
+
+  const result: PoolDetailsResponse = {
+    source,
+    poolId: cleanPoolId,
+    name: poolName,
+    description: poolDesc,
+    posts: orderedPosts,
+  };
+
+  if (poolDetailsCache.size > 100) {
+    const oldest = poolDetailsCache.keys().next().value;
+    if (oldest !== undefined) poolDetailsCache.delete(oldest);
+  }
+  poolDetailsCache.set(cacheKey, {
+    data: result,
+    expiresAt: Date.now() + POOL_DETAILS_TTL_MS,
+  });
+
+  return result;
+}
+
+// ── Dead-Link Checker for Favourites Maintenance ──
+
+export interface LinkCheckInput {
+  uid: string;
+  source: BoardSource;
+  id: string;
+  postUrl: string;
+}
+
+async function checkSinglePostLink(
+  item: LinkCheckInput,
+  clientAuth?: BoardAuthMap
+): Promise<LinkCheckResult> {
+  const { uid, source, id, postUrl } = item;
+  try {
+    if (source === 'danbooru' || source === 'allthefallen') {
+      const baseOrigin =
+        source === 'danbooru'
+          ? 'https://danbooru.donmai.us'
+          : 'https://booru.allthefallen.moe';
+      const url = new URL(`${baseOrigin}/posts/${encodeURIComponent(id)}.json`);
+      const headers: Record<string, string> = {
+        'User-Agent': source === 'danbooru' ? DANBOORU_UA : BROWSER_UA,
+        Accept: 'application/json',
+      };
+      if (source === 'danbooru') {
+        const auth = resolveDanbooruAuth(clientAuth?.danbooru);
+        if (auth) {
+          headers.Authorization = `Basic ${encodeBase64Utf8(`${auth.username}:${auth.apiKey}`)}`;
+        }
+      } else {
+        const auth = resolveAllTheFallenAuth(clientAuth?.allthefallen);
+        headers.Referer = REFERER_BY_SOURCE.allthefallen;
+        if (auth?.username && auth?.apiKey) {
+          headers.Authorization = `Basic ${encodeBase64Utf8(`${auth.username}:${auth.apiKey}`)}`;
+          url.searchParams.set('login', auth.username);
+          url.searchParams.set('api_key', auth.apiKey);
+        }
+        const cookie = sanitizeCookieHeader(auth?.authToken);
+        if (cookie) headers.Cookie = cookie;
+      }
+
+      const res = await upstreamFetch(url.toString(), {
+        headers,
+        signal: AbortSignal.timeout(6000),
+      });
+      if (res.status === 404 || res.status === 410) {
+        return { uid, status: 'dead', httpStatus: res.status };
+      }
+      if (res.ok) {
+        const data = (await res.json().catch(() => null)) as {
+          is_deleted?: boolean;
+          id?: number;
+        } | null;
+        if (data?.is_deleted === true) {
+          return { uid, status: 'dead', httpStatus: 410 };
+        }
+        return { uid, status: 'alive', httpStatus: res.status };
+      }
+      return { uid, status: 'unknown', httpStatus: res.status };
+    }
+
+    if (source === 'gelbooru' || source === 'rule34' || source === 'tbib') {
+      const apiUrl = new URL(
+        source === 'gelbooru'
+          ? 'https://gelbooru.com/index.php'
+          : source === 'rule34'
+            ? 'https://api.rule34.xxx/index.php'
+            : 'https://tbib.org/index.php'
+      );
+      apiUrl.searchParams.set('page', 'dapi');
+      apiUrl.searchParams.set('s', 'post');
+      apiUrl.searchParams.set('q', 'index');
+      apiUrl.searchParams.set('id', id);
+      if (source !== 'tbib') {
+        apiUrl.searchParams.set('json', '1');
+      }
+
+      const creds =
+        source === 'gelbooru'
+          ? resolveGelbooruAuth(clientAuth?.gelbooru)
+          : source === 'rule34'
+            ? resolveRule34Auth(clientAuth?.rule34)
+            : resolveTbibAuth(clientAuth?.tbib);
+      if (source === 'rule34' && !creds) {
+        return { uid, status: 'unknown' };
+      }
+      if (creds?.apiKey && creds?.userId) {
+        apiUrl.searchParams.set('api_key', creds.apiKey);
+        apiUrl.searchParams.set('user_id', creds.userId);
+      }
+
+      const res = await upstreamFetch(apiUrl.toString(), {
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Referer: REFERER_BY_SOURCE[source],
+          Accept: source === 'tbib' ? 'application/xml,text/xml,*/*' : 'application/json',
+        },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (res.status === 404 || res.status === 410) {
+        return { uid, status: 'dead', httpStatus: res.status };
+      }
+      if (!res.ok) {
+        return { uid, status: 'unknown', httpStatus: res.status };
+      }
+      const body = (await res.text()).trim();
+      if (!body) {
+        return { uid, status: 'dead', httpStatus: 200 };
+      }
+      if (source === 'tbib') {
+        const hasPost = /<post\b/i.test(body);
+        return { uid, status: hasPost ? 'alive' : 'dead', httpStatus: 200 };
+      }
+      const lower = body.toLowerCase();
+      if (lower.includes('missing authentication') || lower.includes('access denied')) {
+        return { uid, status: 'unknown', httpStatus: 401 };
+      }
+      const parsed = JSON.parse(body);
+      const count = Array.isArray(parsed)
+        ? parsed.length
+        : Array.isArray(parsed?.post)
+          ? parsed.post.length
+          : 0;
+      return { uid, status: count > 0 ? 'alive' : 'dead', httpStatus: 200 };
+    }
+
+    // Paheal & Rule34Video: validate post URL with HEAD/GET
+    if (!isAllowedMediaUrl(postUrl, source)) {
+      return { uid, status: 'unknown' };
+    }
+    const res = await upstreamFetch(postUrl, {
+      method: 'HEAD',
+      headers: {
+        'User-Agent': BROWSER_UA,
+        Referer: REFERER_BY_SOURCE[source],
+      },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (res.status === 404 || res.status === 410) {
+      return { uid, status: 'dead', httpStatus: res.status };
+    }
+    if (res.ok) {
+      return { uid, status: 'alive', httpStatus: res.status };
+    }
+    if (res.status === 405) {
+      const getRes = await upstreamFetch(postUrl, {
+        method: 'GET',
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Referer: REFERER_BY_SOURCE[source],
+        },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (getRes.status === 404 || getRes.status === 410) {
+        return { uid, status: 'dead', httpStatus: getRes.status };
+      }
+      if (getRes.ok) {
+        return { uid, status: 'alive', httpStatus: getRes.status };
+      }
+    }
+    return { uid, status: 'unknown', httpStatus: res.status };
+  } catch {
+    return { uid, status: 'unknown' };
+  }
+}
+
+export async function checkPostLinks(
+  items: LinkCheckInput[],
+  clientAuth?: BoardAuthMap
+): Promise<LinkCheckResult[]> {
+  const safeBatch = items.slice(0, 25);
+  const results: LinkCheckResult[] = [];
+  const CONCURRENCY = 4;
+
+  for (let i = 0; i < safeBatch.length; i += CONCURRENCY) {
+    const slice = safeBatch.slice(i, i + CONCURRENCY);
+    const wave = await Promise.all(
+      slice.map((item) => checkSinglePostLink(item, clientAuth))
+    );
+    results.push(...wave);
+  }
+  return results;
 }

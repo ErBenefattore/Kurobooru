@@ -11,11 +11,15 @@ import {
   ArrowUp,
   FolderPlus,
   Heart,
+  History,
   KeyRound,
   Loader2,
   Plus,
+  RefreshCw,
   Rss,
+  Sparkles,
   Trash2,
+  Wand2,
   X,
 } from 'lucide-react';
 import type {
@@ -25,6 +29,7 @@ import type {
   BoardPost,
   BoardSource,
   FavouriteCollection,
+  HistoryEntry,
   MediaFilter,
   MinScoreFilter,
   MobileGridColumns,
@@ -64,6 +69,7 @@ import {
   buildAuthHeaders,
   cancelPendingVideoWarms,
   onWarmedPostTags,
+  prefetchPostsMedia,
 } from './utils/authHeader';
 import {
   installGlobalInteractionHaptics,
@@ -72,6 +78,7 @@ import {
 } from './utils/haptics';
 import {
   filterFavourites,
+  getCollectionFavourites,
   loadFavourites,
   removeCollectionFromFavourites,
   saveFavourites,
@@ -79,6 +86,8 @@ import {
   toggleFavouritePost,
   type FavouritePost,
 } from './utils/favourites';
+import { deduplicatePosts, extractPostMd5 } from './utils/dedup';
+import { buildForYouProfile, rankPostsForYou } from './utils/forYou';
 import {
   buildBackupPayload,
   checkLatestGithubRelease,
@@ -87,16 +96,19 @@ import {
   downloadPostMedia,
   loadCollections,
   loadDownloadedMap,
+  loadHistory,
   loadRecentSearches,
   loadSavedSearches,
   loadSubscriptions,
   parseBackupPayload,
+  recordHistoryEntry,
   recordRecentSearch,
   removeDownloadedPostMedia,
   removeRecentSearch,
   removeSubscription,
   saveCollections,
   saveDownloadedMap,
+  saveHistory,
   saveRecentSearches,
   saveSavedSearches,
   saveSubscriptions,
@@ -105,13 +117,23 @@ import {
   triggerJsonDownload,
   type GithubReleaseUpdate,
 } from './utils/userData';
+import { isAndroidAppEnvironment } from './android/androidApiShim';
 import { AppLockScreen } from './components/AppLockScreen';
 import { Header } from './components/Header';
 import { SearchToolbar } from './components/SearchToolbar';
 import { GalleryView } from './components/GalleryView';
 import { FeedView } from './components/FeedView';
+import { ReelsView } from './components/ReelsView';
 import { LightboxModal } from './components/LightboxModal';
-import { SettingsPage, type SettingsTab } from './components/SettingsPage';
+import {
+  PoolReaderModal,
+  type PoolReaderTarget,
+} from './components/PoolReaderModal';
+import {
+  SettingsPage,
+  type InAppUpdateState,
+  type SettingsTab,
+} from './components/SettingsPage';
 import {
   TagActionMenu,
   type ActiveTagMenuState,
@@ -158,6 +180,10 @@ const DEFAULT_SETTINGS: AppSettings = {
   appLockEnabled: false,
   appLockPin: '',
   autoCheckUpdates: true,
+  deduplicateCrossBoard: true,
+  recordHistory: true,
+  hideSeenPosts: false,
+  hideDownloadsFromGallery: false,
 };
 
 const EMPTY_SERVER_CONFIGURED: Record<BoardSource, boolean> = {
@@ -287,6 +313,14 @@ function loadInitialSettings(): AppSettings {
       appLockPin: typeof parsed.appLockPin === 'string' ? parsed.appLockPin : '',
       autoCheckUpdates:
         typeof parsed.autoCheckUpdates === 'boolean' ? parsed.autoCheckUpdates : true,
+      deduplicateCrossBoard:
+        typeof parsed.deduplicateCrossBoard === 'boolean'
+          ? parsed.deduplicateCrossBoard
+          : true,
+      recordHistory:
+        typeof parsed.recordHistory === 'boolean' ? parsed.recordHistory : true,
+      hideSeenPosts: Boolean(parsed.hideSeenPosts),
+      hideDownloadsFromGallery: Boolean(parsed.hideDownloadsFromGallery),
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -371,15 +405,31 @@ export default function App() {
   const [settingsInitialTab, setSettingsInitialTab] =
     useState<SettingsTab>('general');
   const [viewMode, setViewMode] = useState<ViewMode>('gallery');
+  const [lastStandardViewMode, setLastStandardViewMode] = useState<'gallery' | 'feed'>('gallery');
 
   const [favourites, setFavourites] = useState<FavouritePost[]>(loadFavourites);
   const [showFavouritesView, setShowFavouritesView] = useState(false);
   const [collections, setCollections] = useState<FavouriteCollection[]>(loadCollections);
   const [activeCollectionId, setActiveCollectionId] = useState<string | null>(null);
   const [newCollectionName, setNewCollectionName] = useState('');
+  const [newCollectionSmartQuery, setNewCollectionSmartQuery] = useState('');
+  const [creatingSmartCollection, setCreatingSmartCollection] = useState(false);
   const [savedSearches, setSavedSearches] = useState<SavedSearch[]>(loadSavedSearches);
   const [recentSearches, setRecentSearches] = useState<string[]>(loadRecentSearches);
   const [subscriptions, setSubscriptions] = useState<TagSubscription[]>(loadSubscriptions);
+  const [history, setHistory] = useState<HistoryEntry[]>(loadHistory);
+  const [showHistoryView, setShowHistoryView] = useState(false);
+  const [showForYouView, setShowForYouView] = useState(false);
+  const [forYouPosts, setForYouPosts] = useState<BoardPost[]>([]);
+  const [isForYouLoading, setIsForYouLoading] = useState(false);
+  const [forYouSalt, setForYouSalt] = useState(0);
+  const [poolReaderTarget, setPoolReaderTarget] = useState<PoolReaderTarget | null>(null);
+  const [updateState, setUpdateState] = useState<InAppUpdateState>({
+    active: false,
+    percent: 0,
+    status: 'idle',
+    message: '',
+  });
   const [downloadedMap, setDownloadedMap] = useState<Record<string, string>>(loadDownloadedMap);
   const downloadedMapRef = useRef(downloadedMap);
   downloadedMapRef.current = downloadedMap;
@@ -428,7 +478,28 @@ export default function App() {
   const [searchFocusCounter, setSearchFocusCounter] = useState(0);
 
   const requestIdRef = useRef(0);
+  const appendReqIdRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const appendAbortRef = useRef<AbortController | null>(null);
+  const prefetchAbortRef = useRef<AbortController | null>(null);
+  const prefetchTimerRef = useRef<number | null>(null);
+  const nextPagePrefetchRef = useRef<{
+    key: string;
+    pageNum: number;
+    promise: Promise<{
+      posts: BoardPost[];
+      hasMore: boolean;
+      sourceStatuses: SourceStatus[];
+    } | null>;
+    resolved?: {
+      posts: BoardPost[];
+      hasMore: boolean;
+      sourceStatuses: SourceStatus[];
+      expiresAt: number;
+    };
+  } | null>(null);
+  const videoQualityRef = useRef<VideoQualityPreference>(settings.videoQuality);
+  videoQualityRef.current = settings.videoQuality;
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const siteAuthRef = useRef<BoardAuthMap>(settings.siteAuth);
   const activeQueryRef = useRef(activeQuery);
@@ -561,6 +632,63 @@ export default function App() {
     saveDownloadedMap(downloadedMap);
   }, [downloadedMap]);
 
+  useEffect(() => {
+    saveHistory(history);
+  }, [history]);
+
+  useEffect(() => {
+    window.KurobooruNative?.setHideFromGallery?.(settings.hideDownloadsFromGallery);
+  }, [settings.hideDownloadsFromGallery]);
+
+  useEffect(() => {
+    window.__kurobooruUpdateProgress = (percent, status, message) => {
+      setUpdateState({
+        active: status === 'downloading' || status === 'installing',
+        percent: Math.min(100, Math.max(0, Math.round(percent))),
+        status,
+        message: message || '',
+      });
+    };
+    return () => {
+      delete window.__kurobooruUpdateProgress;
+    };
+  }, []);
+
+  const handleStartInAppUpdate = useCallback(() => {
+    if (!updateInfo?.apkUrl) return;
+    if (window.KurobooruNative?.downloadAndInstallApk) {
+      setUpdateState({
+        active: true,
+        percent: 0,
+        status: 'downloading',
+        message: 'Starting download…',
+      });
+      const started = window.KurobooruNative.downloadAndInstallApk(
+        updateInfo.apkUrl,
+        updateInfo.version
+      );
+      if (!started) {
+        setUpdateState({
+          active: false,
+          percent: 0,
+          status: 'error',
+          message: 'Could not start in-app update.',
+        });
+      }
+    }
+  }, [updateInfo]);
+
+  const recordHistoryRef = useRef(settings.recordHistory);
+  recordHistoryRef.current = settings.recordHistory;
+
+  const handleRecordView = useCallback((post: BoardPost) => {
+    if (!recordHistoryRef.current) return;
+    setHistory((prev) => recordHistoryEntry(prev, post));
+  }, []);
+
+  const hideFromGalleryRef = useRef(settings.hideDownloadsFromGallery);
+  hideFromGalleryRef.current = settings.hideDownloadsFromGallery;
+
   const handleToggleDownload = useCallback((post: BoardPost) => {
     const existing = downloadedMapRef.current[post.uid];
     if (existing) {
@@ -574,7 +702,7 @@ export default function App() {
       return;
     }
     triggerHaptic('confirm');
-    void downloadPostMedia(post).then((filename) => {
+    void downloadPostMedia(post, hideFromGalleryRef.current).then((filename) => {
       setDownloadedMap((prev) => ({ ...prev, [post.uid]: filename }));
     });
   }, []);
@@ -680,6 +808,153 @@ export default function App() {
     [settings.ratingFilter]
   );
 
+  const scheduleNextPagePrefetch = useCallback(
+    (
+      source: SourceFilter,
+      query: string,
+      nextPageNum: number,
+      sort: SortOrder,
+      ratings: string,
+      media: MediaFilter
+    ) => {
+      if (sort === 'random' || nextPageNum > 50) return;
+      const cacheKey = `${source}|${query}|${sort}|${ratings}|${media}`;
+      const existing = nextPagePrefetchRef.current;
+      if (
+        existing &&
+        existing.key === cacheKey &&
+        existing.pageNum === nextPageNum &&
+        (!existing.resolved || existing.resolved.expiresAt > Date.now())
+      ) {
+        return;
+      }
+
+      if (prefetchTimerRef.current !== null) {
+        window.clearTimeout(prefetchTimerRef.current);
+        prefetchTimerRef.current = null;
+      }
+      if (prefetchAbortRef.current) {
+        prefetchAbortRef.current.abort();
+        prefetchAbortRef.current = null;
+      }
+
+      prefetchTimerRef.current = window.setTimeout(() => {
+        prefetchTimerRef.current = null;
+        const controller = new AbortController();
+        prefetchAbortRef.current = controller;
+
+        const runPrefetch = async (): Promise<{
+          posts: BoardPost[];
+          hasMore: boolean;
+          sourceStatuses: SourceStatus[];
+        } | null> => {
+          try {
+            if (source === 'all') {
+              const allBoards: BoardSource[] = (
+                [
+                  'danbooru',
+                  'gelbooru',
+                  'rule34',
+                  'paheal',
+                  'tbib',
+                  'allthefallen',
+                  'rule34video',
+                ] as BoardSource[]
+              ).filter(
+                (b) =>
+                  !(b === 'rule34video' && (media === 'image' || media === 'gif'))
+              );
+              const lists: BoardPost[][] = [];
+              const statuses: SourceStatus[] = [];
+              let anyMore = false;
+              await Promise.all(
+                allBoards.map(async (board) => {
+                  try {
+                    const params = new URLSearchParams({
+                      source: board,
+                      tags: query,
+                      page: String(nextPageNum),
+                      sort,
+                      blockAi: '0',
+                      ratings,
+                      media,
+                    });
+                    const res = await fetch(`/api/posts?${params.toString()}`, {
+                      signal: controller.signal,
+                      headers: buildAuthHeaders(siteAuthRef.current),
+                    });
+                    if (!res.ok) return;
+                    const data = (await res.json()) as PostsResponse;
+                    if (controller.signal.aborted) return;
+                    lists.push(data.posts || []);
+                    if (data.hasMore) anyMore = true;
+                    if (data.sourceStatuses?.[0]) {
+                      statuses.push(data.sourceStatuses[0]);
+                    }
+                  } catch {
+                    // Best-effort speculative prefetch
+                  }
+                })
+              );
+              if (controller.signal.aborted) return null;
+              const merged = interleavePosts(lists);
+              if (merged.length === 0) return null;
+              prefetchPostsMedia(merged, videoQualityRef.current, 10);
+              return { posts: merged, hasMore: anyMore, sourceStatuses: statuses };
+            }
+
+            const params = new URLSearchParams({
+              source,
+              tags: query,
+              page: String(nextPageNum),
+              sort,
+              blockAi: '0',
+              ratings,
+              media,
+            });
+            const res = await fetch(`/api/posts?${params.toString()}`, {
+              signal: controller.signal,
+              headers: buildAuthHeaders(siteAuthRef.current),
+            });
+            if (!res.ok || controller.signal.aborted) return null;
+            const data = (await res.json()) as PostsResponse;
+            if (controller.signal.aborted || !data.posts?.length) return null;
+            prefetchPostsMedia(data.posts, videoQualityRef.current, 10);
+            return {
+              posts: data.posts,
+              hasMore: Boolean(data.hasMore),
+              sourceStatuses: data.sourceStatuses || [],
+            };
+          } catch {
+            return null;
+          }
+        };
+
+        const promise = runPrefetch();
+        const entry = {
+          key: cacheKey,
+          pageNum: nextPageNum,
+          promise,
+          resolved: undefined as
+            | {
+                posts: BoardPost[];
+                hasMore: boolean;
+                sourceStatuses: SourceStatus[];
+                expiresAt: number;
+              }
+            | undefined,
+        };
+        nextPagePrefetchRef.current = entry;
+        void promise.then((result) => {
+          if (result && nextPagePrefetchRef.current === entry) {
+            entry.resolved = { ...result, expiresAt: Date.now() + 90_000 };
+          }
+        });
+      }, 500);
+    },
+    []
+  );
+
   const loadPosts = useCallback(
     async (
       source: SourceFilter,
@@ -690,14 +965,97 @@ export default function App() {
       media: MediaFilter,
       append: boolean
     ) => {
-      const reqId = ++requestIdRef.current;
-      if (abortRef.current) {
-        abortRef.current.abort();
+      const cacheKey = `${source}|${query}|${sort}|${ratings}|${media}`;
+
+      // Fast path 1: Zero-latency append from speculative next-page prefetch!
+      if (append) {
+        const prefetched = nextPagePrefetchRef.current;
+        if (
+          prefetched &&
+          prefetched.key === cacheKey &&
+          prefetched.pageNum === pageNum
+        ) {
+          if (prefetched.resolved && prefetched.resolved.expiresAt > Date.now()) {
+            const hit = prefetched.resolved;
+            nextPagePrefetchRef.current = null;
+            setPosts((prev) => {
+              const existing = new Set(prev.map((p) => p.uid));
+              const fresh = hit.posts.filter((p) => !existing.has(p.uid));
+              return fresh.length > 0 ? [...prev, ...fresh] : prev;
+            });
+            setHasMore(hit.hasMore);
+            setPage(pageNum);
+            if (hit.hasMore) {
+              scheduleNextPagePrefetch(source, query, pageNum + 1, sort, ratings, media);
+            }
+            return;
+          }
+          // In-flight speculative prefetch — reuse it instead of issuing a duplicate network request!
+          const snapReplaceId = requestIdRef.current;
+          const myAppendId = ++appendReqIdRef.current;
+          setIsLoadingMore(true);
+          try {
+            const hit = await prefetched.promise;
+            if (
+              snapReplaceId !== requestIdRef.current ||
+              myAppendId !== appendReqIdRef.current
+            ) {
+              return;
+            }
+            if (hit && hit.posts.length > 0) {
+              nextPagePrefetchRef.current = null;
+              setPosts((prev) => {
+                const existing = new Set(prev.map((p) => p.uid));
+                const fresh = hit.posts.filter((p) => !existing.has(p.uid));
+                return fresh.length > 0 ? [...prev, ...fresh] : prev;
+              });
+              setHasMore(hit.hasMore);
+              setPage(pageNum);
+              setIsLoadingMore(false);
+              if (hit.hasMore) {
+                scheduleNextPagePrefetch(source, query, pageNum + 1, sort, ratings, media);
+              }
+              return;
+            }
+          } catch {
+            // Fall through to normal fetch
+          }
+        }
+      }
+
+      const reqId = append ? requestIdRef.current : ++requestIdRef.current;
+      const myAppendId = ++appendReqIdRef.current;
+      const isStaleRequest = () =>
+        reqId !== requestIdRef.current || (append && myAppendId !== appendReqIdRef.current);
+      if (append) {
+        if (appendAbortRef.current) {
+          appendAbortRef.current.abort();
+        }
+      } else {
+        if (abortRef.current) {
+          abortRef.current.abort();
+        }
+        if (appendAbortRef.current) {
+          appendAbortRef.current.abort();
+          appendAbortRef.current = null;
+        }
+        if (prefetchAbortRef.current) {
+          prefetchAbortRef.current.abort();
+          prefetchAbortRef.current = null;
+        }
+        if (prefetchTimerRef.current !== null) {
+          window.clearTimeout(prefetchTimerRef.current);
+          prefetchTimerRef.current = null;
+        }
+        nextPagePrefetchRef.current = null;
       }
       const controller = new AbortController();
-      abortRef.current = controller;
+      if (append) {
+        appendAbortRef.current = controller;
+      } else {
+        abortRef.current = controller;
+      }
 
-      const cacheKey = `${source}|${query}|${sort}|${ratings}|${media}`;
       if (!append) {
         const cached = page1CacheRef.current.get(cacheKey);
         if (cached && cached.expiresAt > Date.now()) {
@@ -709,6 +1067,10 @@ export default function App() {
           setIsLoading(false);
           setIsLoadingMore(false);
           setError(null);
+          prefetchPostsMedia(cached.posts, videoQualityRef.current, 12);
+          if (cached.hasMore) {
+            scheduleNextPagePrefetch(source, query, 2, sort, ratings, media);
+          }
           return;
         }
       }
@@ -771,6 +1133,7 @@ export default function App() {
               setHasMore(boardsWithMore.size > 0);
               setPage(pageNum);
               setIsLoading(false);
+              prefetchPostsMedia(interleaved, videoQualityRef.current, 12);
               return;
             }
 
@@ -833,7 +1196,7 @@ export default function App() {
                 } else {
                   if (!hasPaintedInitial) {
                     if (boardPosts.length > 0 && paintTimer === null) {
-                      paintTimer = window.setTimeout(flushInitialPaint, 140);
+                      paintTimer = window.setTimeout(flushInitialPaint, 65);
                     }
                   } else {
                     flushInitialPaint();
@@ -886,7 +1249,7 @@ export default function App() {
             }
 
             if (pageNum === 1 && finalInterleaved.length > 0 && sort !== 'random') {
-              if (page1CacheRef.current.size >= 24) {
+              if (page1CacheRef.current.size >= 48) {
                 const firstKey = page1CacheRef.current.keys().next().value;
                 if (firstKey) page1CacheRef.current.delete(firstKey);
               }
@@ -899,8 +1262,18 @@ export default function App() {
                   : finalInterleaved,
                 hasMore: boardsWithMore.size > 0,
                 sourceStatuses: finalStatuses,
-                expiresAt: Date.now() + 120_000,
+                expiresAt: Date.now() + 300_000,
               });
+            }
+            if (boardsWithMore.size > 0) {
+              scheduleNextPagePrefetch(
+                source,
+                query,
+                pageNum + 1,
+                sort,
+                ratings,
+                media
+              );
             }
 
             const transientFailed = finalStatuses
@@ -961,6 +1334,16 @@ export default function App() {
           } else {
             setHasMore(boardsWithMore.size > 0);
             setPage(pageNum);
+            if (boardsWithMore.size > 0) {
+              scheduleNextPagePrefetch(
+                source,
+                query,
+                pageNum + 1,
+                sort,
+                ratings,
+                media
+              );
+            }
           }
           return;
         }
@@ -998,8 +1381,9 @@ export default function App() {
         } else {
           setPosts(data.posts);
           setExpandedTagPosts(new Set());
+          prefetchPostsMedia(data.posts, videoQualityRef.current, 12);
           if (pageNum === 1 && data.posts.length > 0) {
-            if (page1CacheRef.current.size >= 24) {
+            if (page1CacheRef.current.size >= 48) {
               const firstKey = page1CacheRef.current.keys().next().value;
               if (firstKey) page1CacheRef.current.delete(firstKey);
             }
@@ -1007,9 +1391,19 @@ export default function App() {
               posts: data.posts,
               hasMore: Boolean(data.hasMore),
               sourceStatuses: data.sourceStatuses || [],
-              expiresAt: Date.now() + 120_000,
+              expiresAt: Date.now() + 300_000,
             });
           }
+        }
+        if (data.hasMore) {
+          scheduleNextPagePrefetch(
+            source,
+            query,
+            pageNum + 1,
+            sort,
+            ratings,
+            media
+          );
         }
       } catch (err) {
         if ((err as Error).name === 'AbortError') return;
@@ -1018,13 +1412,17 @@ export default function App() {
           err instanceof Error ? err.message : 'Unable to load posts';
         setError(message);
       } finally {
-        if (reqId === requestIdRef.current) {
-          setIsLoading(false);
-          setIsLoadingMore(false);
+        if (!isStaleRequest()) {
+          if (append) {
+            setIsLoadingMore(false);
+          } else {
+            setIsLoading(false);
+            setIsLoadingMore(false);
+          }
         }
       }
     },
-    []
+    [scheduleNextPagePrefetch]
   );
 
   useEffect(() => {
@@ -1140,82 +1538,291 @@ export default function App() {
     authRevision,
   ]);
 
+  const forYouProfile = useMemo(() => {
+    const excludedSet = new Set<string>(
+      settings.blacklistEnabled
+        ? effectiveBlacklist.map((t) => t.toLowerCase())
+        : []
+    );
+    return buildForYouProfile(
+      favourites,
+      subscriptions,
+      history,
+      excludedSet,
+      forYouSalt
+    );
+  }, [
+    favourites,
+    subscriptions,
+    history,
+    effectiveBlacklist,
+    settings.blacklistEnabled,
+    forYouSalt,
+  ]);
+
+  const seenSets = useMemo(() => {
+    const uids = new Set<string>();
+    const md5s = new Set<string>();
+    for (const entry of history) {
+      uids.add(entry.post.uid);
+      const m = extractPostMd5(entry.post);
+      if (m) md5s.add(m);
+    }
+    return { uids, md5s };
+  }, [history]);
+
+  // Load Local "For You" Feed from top local tag affinities
+  useEffect(() => {
+    if (!showForYouView) return;
+    const seeds = forYouProfile.seedQueries;
+    if (seeds.length === 0) {
+      setForYouPosts([]);
+      setIsForYouLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setIsForYouLoading(true);
+
+    void (async () => {
+      try {
+        const collected: BoardPost[][] = [];
+        const flushForYou = () => {
+          if (controller.signal.aborted) return;
+          const seenUid = new Set<string>();
+          const combined: BoardPost[] = [];
+          const maxLen = Math.max(0, ...collected.map((l) => l.length));
+          for (let i = 0; i < maxLen; i++) {
+            for (const list of collected) {
+              const p = list[i];
+              if (p && !seenUid.has(p.uid)) {
+                seenUid.add(p.uid);
+                combined.push(p);
+              }
+            }
+          }
+          const ranked = rankPostsForYou(combined, forYouProfile, seenSets.uids);
+          setForYouPosts(ranked);
+          if (ranked.length > 0) {
+            setIsForYouLoading(false);
+            prefetchPostsMedia(ranked, videoQualityRef.current, 10);
+          }
+        };
+
+        await Promise.all(
+          seeds.map(async (tag) => {
+            try {
+              const params = new URLSearchParams({
+                source: activeSource,
+                tags: tag,
+                page: '1',
+                sort: sortOrder === 'oldest' ? 'score' : sortOrder,
+                blockAi: '0',
+                ratings: ratingsParam,
+                media: mediaFilter,
+              });
+              const res = await fetch(`/api/posts?${params.toString()}`, {
+                signal: controller.signal,
+                headers: buildAuthHeaders(siteAuthRef.current),
+              });
+              if (!res.ok) return;
+              const data = (await res.json()) as PostsResponse;
+              if (controller.signal.aborted) return;
+              if (data.posts?.length) {
+                collected.push(data.posts);
+                flushForYou();
+              }
+            } catch {
+              // Ignore per-seed transient failure
+            }
+          })
+        );
+        flushForYou();
+      } finally {
+        if (!controller.signal.aborted) {
+          setIsForYouLoading(false);
+        }
+      }
+    })();
+
+    return () => controller.abort();
+  }, [
+    showForYouView,
+    forYouProfile.seedQueries.join('|'),
+    activeSource,
+    sortOrder,
+    ratingsParam,
+    mediaFilter,
+    authRevision,
+    forYouSalt,
+  ]);
+
   const effectiveTokens = useMemo(
     () => parseTagQuery(effectiveQuery),
     [effectiveQuery]
   );
 
-  const visiblePosts = useMemo(() => {
-    const siteFiltered = filterPostsBySiteBlacklists(
-      posts,
+  const applySharedClientFilters = useCallback(
+    (
+      rawList: BoardPost[],
+      opts: { allowDedup: boolean; allowHideSeen: boolean }
+    ): BoardPost[] => {
+      let list = filterPostsBySiteBlacklists(
+        rawList,
+        settings.siteBlacklists,
+        settings.blacklistEnabled
+      );
+      list = filterPostsByExcludedTags(list, effectiveTokens);
+      list = filterAiPosts(list, settings.blockAiPosts);
+      list = filterPostsByRatings(list, settings.ratingFilter);
+      list = list.filter((p) => {
+        if (mediaFilter === 'video' && p.mediaType !== 'video') return false;
+        if (mediaFilter === 'gif' && (p.mediaType !== 'image' || !p.isAnimatedGif)) {
+          return false;
+        }
+        if (mediaFilter === 'image' && (p.mediaType !== 'image' || p.isAnimatedGif)) {
+          return false;
+        }
+        if (minScore > 0 && (p.score === null || p.score < minScore)) {
+          return false;
+        }
+        return true;
+      });
+      if (opts.allowDedup && settings.deduplicateCrossBoard) {
+        list = deduplicatePosts(list);
+      }
+      if (opts.allowHideSeen && settings.hideSeenPosts && seenSets.uids.size > 0) {
+        list = list.filter((p) => {
+          if (seenSets.uids.has(p.uid)) return false;
+          const m = extractPostMd5(p);
+          if (m && seenSets.md5s.has(m)) return false;
+          return true;
+        });
+      }
+      return list;
+    },
+    [
       settings.siteBlacklists,
-      settings.blacklistEnabled
-    );
-    const excludeFiltered = filterPostsByExcludedTags(
-      siteFiltered,
-      effectiveTokens
-    );
-    const aiFiltered = filterAiPosts(excludeFiltered, settings.blockAiPosts);
-    const ratingFiltered = filterPostsByRatings(aiFiltered, settings.ratingFilter);
-    return ratingFiltered.filter((p) => {
-      if (mediaFilter === 'video' && p.mediaType !== 'video') return false;
-      if (mediaFilter === 'gif' && (p.mediaType !== 'image' || !p.isAnimatedGif)) {
-        return false;
-      }
-      if (mediaFilter === 'image' && (p.mediaType !== 'image' || p.isAnimatedGif)) {
-        return false;
-      }
-      if (minScore > 0 && (p.score === null || p.score < minScore)) {
-        return false;
-      }
-      return true;
-    });
-  }, [
-    posts,
-    effectiveTokens,
-    settings.siteBlacklists,
-    settings.blacklistEnabled,
-    settings.blockAiPosts,
-    settings.ratingFilter,
-    mediaFilter,
-    minScore,
-  ]);
+      settings.blacklistEnabled,
+      settings.blockAiPosts,
+      settings.ratingFilter,
+      settings.deduplicateCrossBoard,
+      settings.hideSeenPosts,
+      effectiveTokens,
+      mediaFilter,
+      minScore,
+      seenSets,
+    ]
+  );
+
+  const visiblePosts = useMemo(
+    () =>
+      applySharedClientFilters(posts, {
+        allowDedup: true,
+        allowHideSeen: true,
+      }),
+    [posts, applySharedClientFilters]
+  );
+
+  const activeCollectionObj = useMemo(
+    () =>
+      activeCollectionId
+        ? collections.find((c) => c.id === activeCollectionId) || null
+        : null,
+    [collections, activeCollectionId]
+  );
 
   const displayedPosts = useMemo(() => {
-    const base = showFavouritesView
-      ? filterFavourites(favourites, activeSource, activeQuery, activeCollectionId)
-      : showFollowingView
-        ? followingPosts
-        : visiblePosts;
-    if (!showFavouritesView && !showFollowingView) return base;
-    return base.filter((p) => {
-      if (mediaFilter === 'video' && p.mediaType !== 'video') return false;
-      if (mediaFilter === 'gif' && (p.mediaType !== 'image' || !p.isAnimatedGif)) {
-        return false;
-      }
-      if (mediaFilter === 'image' && (p.mediaType !== 'image' || p.isAnimatedGif)) {
-        return false;
-      }
-      if (minScore > 0 && (p.score === null || p.score < minScore)) {
-        return false;
-      }
-      return true;
-    });
+    if (showHistoryView) {
+      const historyPosts = history.map((h) => h.post);
+      const filteredHistory = filterFavourites(
+        historyPosts.map((p, idx) => ({ ...p, favouritedAt: history[idx].viewedAt })),
+        activeSource,
+        activeQuery,
+        null
+      );
+      return filteredHistory.filter((p) => {
+        if (mediaFilter === 'video' && p.mediaType !== 'video') return false;
+        if (mediaFilter === 'gif' && (p.mediaType !== 'image' || !p.isAnimatedGif)) {
+          return false;
+        }
+        if (mediaFilter === 'image' && (p.mediaType !== 'image' || p.isAnimatedGif)) {
+          return false;
+        }
+        if (minScore > 0 && (p.score === null || p.score < minScore)) {
+          return false;
+        }
+        return true;
+      });
+    }
+
+    if (showFavouritesView) {
+      const favs = filterFavourites(
+        favourites,
+        activeSource,
+        activeQuery,
+        activeCollectionObj
+      );
+      return favs.filter((p) => {
+        if (mediaFilter === 'video' && p.mediaType !== 'video') return false;
+        if (mediaFilter === 'gif' && (p.mediaType !== 'image' || !p.isAnimatedGif)) {
+          return false;
+        }
+        if (mediaFilter === 'image' && (p.mediaType !== 'image' || p.isAnimatedGif)) {
+          return false;
+        }
+        if (minScore > 0 && (p.score === null || p.score < minScore)) {
+          return false;
+        }
+        return true;
+      });
+    }
+
+    if (showFollowingView) {
+      return applySharedClientFilters(followingPosts, {
+        allowDedup: true,
+        allowHideSeen: true,
+      });
+    }
+
+    if (showForYouView) {
+      return applySharedClientFilters(forYouPosts, {
+        allowDedup: true,
+        allowHideSeen: true,
+      });
+    }
+
+    return visiblePosts;
   }, [
+    showHistoryView,
+    history,
     showFavouritesView,
     showFollowingView,
+    showForYouView,
     followingPosts,
+    forYouPosts,
     favourites,
     activeSource,
     activeQuery,
-    activeCollectionId,
+    activeCollectionObj,
     visiblePosts,
+    applySharedClientFilters,
     mediaFilter,
     minScore,
   ]);
 
   const handleLoadMore = useCallback(() => {
-    if (showFavouritesView || isLoading || isLoadingMore || !hasMore) return;
+    if (
+      showFavouritesView ||
+      showHistoryView ||
+      showForYouView ||
+      showFollowingView ||
+      isLoading ||
+      isLoadingMore ||
+      !hasMore
+    ) {
+      return;
+    }
     loadPosts(
       activeSource,
       effectiveQuery,
@@ -1227,6 +1834,9 @@ export default function App() {
     );
   }, [
     showFavouritesView,
+    showHistoryView,
+    showForYouView,
+    showFollowingView,
     isLoading,
     isLoadingMore,
     hasMore,
@@ -1248,7 +1858,7 @@ export default function App() {
           handleLoadMore();
         }
       },
-      { rootMargin: '1100px 0px' }
+      { rootMargin: '2200px 0px' }
     );
     observer.observe(node);
     return () => observer.disconnect();
@@ -1525,28 +2135,42 @@ export default function App() {
 
   // Keep fresh refs so Android back gesture handler never observes stale overlay state
   const backStateRef = useRef({
+    poolReaderTarget,
     lightboxIndex,
     lightboxTagsOpen,
+    viewMode,
+    lastStandardViewMode,
     tagMenu,
     stickySearchOpen,
     settingsOpen,
+    showHistoryView,
     showFavouritesView,
     showFollowingView,
+    showForYouView,
   });
   backStateRef.current = {
+    poolReaderTarget,
     lightboxIndex,
     lightboxTagsOpen,
+    viewMode,
+    lastStandardViewMode,
     tagMenu,
     stickySearchOpen,
     settingsOpen,
+    showHistoryView,
     showFavouritesView,
     showFollowingView,
+    showForYouView,
   };
 
-  // Unified Android hardware/gesture Back handler: overlays -> settings -> favourites -> following -> nested tag search history
+  // Unified Android hardware/gesture Back handler: reader -> lightbox -> reels -> settings -> views -> nested tag search history
   useEffect(() => {
     window.__kurobooruHandleBack = () => {
       const st = backStateRef.current;
+      if (st.poolReaderTarget !== null) {
+        setPoolReaderTarget(null);
+        return true;
+      }
       if (st.lightboxTagsOpen) {
         setLightboxTagsOpen(false);
         return true;
@@ -1559,6 +2183,10 @@ export default function App() {
         setTagMenu(null);
         return true;
       }
+      if (st.viewMode === 'reels') {
+        setViewMode(st.lastStandardViewMode);
+        return true;
+      }
       if (st.stickySearchOpen) {
         setStickySearchOpen(false);
         return true;
@@ -1567,12 +2195,20 @@ export default function App() {
         setSettingsOpen(false);
         return true;
       }
+      if (st.showHistoryView) {
+        setShowHistoryView(false);
+        return true;
+      }
       if (st.showFavouritesView) {
         setShowFavouritesView(false);
         return true;
       }
       if (st.showFollowingView) {
         setShowFollowingView(false);
+        return true;
+      }
+      if (st.showForYouView) {
+        setShowForYouView(false);
         return true;
       }
       if (queryHistoryRef.current.length > 0) {
@@ -1778,7 +2414,14 @@ export default function App() {
   );
 
   const handleQuickSearch = useCallback(
-    (query: string) => {
+    (query: string, targetSource?: BoardSource) => {
+      if (targetSource) {
+        setActiveSource(targetSource);
+      }
+      setShowFavouritesView(false);
+      setShowFollowingView(false);
+      setShowForYouView(false);
+      setShowHistoryView(false);
       navigateQuery(query);
     },
     [navigateQuery]
@@ -1792,12 +2435,13 @@ export default function App() {
       savedSearches,
       recentSearches,
       subscriptions,
+      history,
     });
     triggerJsonDownload(
       `kurobooru-backup-${new Date().toISOString().slice(0, 10)}.json`,
       payload
     );
-  }, [settings, favourites, collections, savedSearches, recentSearches, subscriptions]);
+  }, [settings, favourites, collections, savedSearches, recentSearches, subscriptions, history]);
 
   const handleImportBackup = useCallback((rawJson: string): boolean => {
     const parsed = parseBackupPayload(rawJson);
@@ -1819,6 +2463,9 @@ export default function App() {
     }
     if (parsed.subscriptions) {
       setSubscriptions(parsed.subscriptions);
+    }
+    if (parsed.history) {
+      setHistory(parsed.history);
     }
     return true;
   }, []);
@@ -1851,11 +2498,26 @@ export default function App() {
         updateInfo={updateInfo}
         isCheckingUpdates={isCheckingUpdates}
         onCheckUpdates={() => void handleCheckUpdates()}
+        updateState={updateState}
+        onStartInAppUpdate={handleStartInAppUpdate}
+        historyCount={history.length}
+        onOpenHistory={() => {
+          setSettingsOpen(false);
+          setShowHistoryView(true);
+          setShowFavouritesView(false);
+          setShowFollowingView(false);
+          setShowForYouView(false);
+          window.scrollTo({ top: 0, behavior: 'auto' });
+        }}
+        onClearHistory={() => setHistory([])}
+        favourites={favourites}
+        onReplaceFavourites={setFavourites}
       />
     );
   }
 
-  const isOverlayOpen = lightboxIndex !== null;
+  const isOverlayOpen =
+    lightboxIndex !== null || poolReaderTarget !== null || viewMode === 'reels';
   const activeSourceFailure =
     activeSource !== 'all'
       ? sourceStatuses.find((s) => s.source === activeSource && !s.ok)
@@ -1888,7 +2550,11 @@ export default function App() {
           onToggleFavourites={() => {
             setShowFavouritesView((prev) => {
               const next = !prev;
-              if (next) setShowFollowingView(false);
+              if (next) {
+                setShowFollowingView(false);
+                setShowForYouView(false);
+                setShowHistoryView(false);
+              }
               return next;
             });
             setLightboxIndex(null);
@@ -1900,14 +2566,36 @@ export default function App() {
           onToggleFollowing={() => {
             setShowFollowingView((prev) => {
               const next = !prev;
-              if (next) setShowFavouritesView(false);
+              if (next) {
+                setShowFavouritesView(false);
+                setShowForYouView(false);
+                setShowHistoryView(false);
+              }
               return next;
             });
             setLightboxIndex(null);
             setTagMenu(null);
             setStickySearchOpen(false);
           }}
-          isLoading={isLoading}
+          showForYou={showForYouView}
+          onToggleForYou={() => {
+            setShowForYouView((prev) => {
+              const next = !prev;
+              if (next) {
+                setShowFavouritesView(false);
+                setShowFollowingView(false);
+                setShowHistoryView(false);
+              }
+              return next;
+            });
+            setLightboxIndex(null);
+            setTagMenu(null);
+            setStickySearchOpen(false);
+          }}
+          showHistory={showHistoryView}
+          historyCount={history.length}
+          onExitHistory={() => setShowHistoryView(false)}
+          isLoading={isLoading || isFollowingLoading || isForYouLoading}
           showSearchTrigger={isScrolledPastSearch}
           searchDrawerOpen={stickySearchOpen}
           hasActiveQuery={Boolean(activeQuery.trim())}
@@ -1934,6 +2622,9 @@ export default function App() {
           onClearSearch={handleClearSearch}
           viewMode={viewMode}
           onChangeViewMode={(mode) => {
+            if (mode !== 'reels') {
+              setLastStandardViewMode(mode);
+            }
             setViewMode(mode);
             setTagMenu(null);
           }}
@@ -1986,29 +2677,129 @@ export default function App() {
 
         {updateInfo && !updateBannerDismissed && (
           <div className="mx-auto mt-3 flex max-w-[1440px] items-center justify-between gap-3 px-3 sm:px-6">
-            <div className="flex w-full items-center justify-between gap-3 rounded-2xl border border-md-primary/40 bg-md-primary-container/25 px-4 py-2.5 text-xs">
-              <span className="text-md-on-surface">
-                Update available: <strong className="text-md-primary">{updateInfo.version}</strong>
+            <div className="flex w-full flex-col gap-2 rounded-2xl border border-md-primary/40 bg-md-primary-container/25 px-4 py-2.5 text-xs">
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-md-on-surface">
+                  Update available: <strong className="text-md-primary">{updateInfo.version}</strong>
+                  {updateState.status !== 'idle' && updateState.message && (
+                    <span className="ml-2 text-md-on-surface-variant">
+                      · {updateState.message}
+                    </span>
+                  )}
+                </span>
+                <div className="flex items-center gap-2">
+                  {isAndroidAppEnvironment() && updateInfo.apkUrl ? (
+                    <button
+                      type="button"
+                      disabled={updateState.active}
+                      onClick={handleStartInAppUpdate}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-md-primary px-3 py-1 font-semibold text-md-on-primary hover:bg-md-primary-hover disabled:opacity-60"
+                    >
+                      {updateState.active && (
+                        <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                      )}
+                      <span>
+                        {updateState.active
+                          ? `${updateState.percent}%`
+                          : 'Install'}
+                      </span>
+                    </button>
+                  ) : (
+                    <a
+                      href={updateInfo.apkUrl || updateInfo.htmlUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="rounded-full bg-md-primary px-3 py-1 font-semibold text-md-on-primary hover:bg-md-primary-hover"
+                    >
+                      Download
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setUpdateBannerDismissed(true)}
+                    aria-label="Dismiss update banner"
+                    className="flex h-6 w-6 items-center justify-center rounded-full text-md-on-surface-variant hover:bg-black/20"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+              {updateState.active && (
+                <div className="h-1 w-full overflow-hidden rounded-full bg-md-surface-highest">
+                  <div
+                    className="h-full rounded-full bg-md-primary transition-all duration-150"
+                    style={{ width: `${Math.max(4, updateState.percent)}%` }}
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {showHistoryView && (
+          <div className="mx-auto mt-3 flex max-w-[1440px] flex-wrap items-center justify-between gap-2 px-3 sm:px-6">
+            <div className="flex items-center gap-2 text-xs text-md-on-surface-variant">
+              <History className="h-4 w-4 text-md-primary" aria-hidden="true" />
+              <span className="font-semibold text-md-on-surface">
+                Browsing History ({history.length})
               </span>
-              <div className="flex items-center gap-2">
-                <a
-                  href={updateInfo.apkUrl || updateInfo.htmlUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="rounded-full bg-md-primary px-3 py-1 font-semibold text-md-on-primary hover:bg-md-primary-hover"
-                >
-                  Download
-                </a>
+              {!settings.recordHistory && (
+                <span className="rounded-full bg-md-surface-high px-2 py-0.5 text-[10px] text-amber-300">
+                  Recording paused
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              {history.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => setUpdateBannerDismissed(true)}
-                  aria-label="Dismiss update banner"
-                  className="flex h-6 w-6 items-center justify-center rounded-full text-md-on-surface-variant hover:bg-black/20"
+                  onClick={() => setHistory([])}
+                  className="inline-flex h-8 items-center gap-1 rounded-full bg-md-surface-high px-3 text-xs font-medium text-md-on-surface hover:bg-md-error-container hover:text-md-on-error-container"
                 >
-                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Clear</span>
                 </button>
-              </div>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowHistoryView(false)}
+                className="inline-flex h-8 items-center gap-1 rounded-full bg-md-primary-container px-3 text-xs font-semibold text-md-on-primary-container"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Done</span>
+              </button>
             </div>
+          </div>
+        )}
+
+        {showForYouView && (
+          <div className="mx-auto mt-3 flex max-w-[1440px] flex-wrap items-center gap-2 px-3 sm:px-6">
+            <span className="inline-flex h-8 items-center gap-1.5 rounded-full bg-amber-500/15 px-3 text-xs font-semibold text-amber-200">
+              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>For You (Local)</span>
+            </span>
+            {forYouProfile.topTags.slice(0, 6).map((t) => (
+              <button
+                key={t.tag}
+                type="button"
+                onClick={() => handleQuickSearch(t.tag)}
+                className="h-7 rounded-full border border-md-outline-variant/50 bg-md-surface-low px-2.5 font-mono text-[11px] text-md-on-surface-variant hover:border-md-primary/60 hover:text-md-primary"
+              >
+                {t.tag}
+              </button>
+            ))}
+            <button
+              type="button"
+              disabled={isForYouLoading}
+              onClick={() => setForYouSalt((s) => s + 1)}
+              className="ml-auto inline-flex h-8 items-center gap-1.5 rounded-full bg-md-surface-high px-3 text-xs font-medium text-md-on-surface hover:bg-md-surface-highest disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${isForYouLoading ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>Shuffle</span>
+            </button>
           </div>
         )}
 
@@ -2094,53 +2885,100 @@ export default function App() {
             >
               All ({favourites.length})
             </button>
-            {collections.map((col) => (
-              <div key={col.id} className="inline-flex items-center">
-                <button
-                  type="button"
-                  onClick={() => setActiveCollectionId(col.id)}
-                  className={`h-8 rounded-l-full pl-3 pr-2 text-xs font-medium transition-colors ${
-                    activeCollectionId === col.id
-                      ? 'bg-md-primary-container text-md-on-primary-container'
-                      : 'bg-md-surface-low text-md-on-surface-variant hover:bg-md-surface-high'
-                  }`}
-                >
-                  {col.name}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCollections((prev) => deleteCollection(prev, col.id));
-                    setFavourites((prev) => removeCollectionFromFavourites(prev, col.id));
-                    if (activeCollectionId === col.id) setActiveCollectionId(null);
-                  }}
-                  aria-label={`Delete collection ${col.name}`}
-                  className="flex h-8 w-7 items-center justify-center rounded-r-full bg-md-surface-low text-md-on-surface-variant hover:bg-md-error-container hover:text-md-on-error-container"
-                >
-                  <Trash2 className="h-3 w-3" aria-hidden="true" />
-                </button>
-              </div>
-            ))}
+            {collections.map((col) => {
+              const isSmart = Boolean(col.smartQuery?.trim());
+              const matchCount = getCollectionFavourites(favourites, col).length;
+              return (
+                <div key={col.id} className="inline-flex items-center">
+                  <button
+                    type="button"
+                    onClick={() => setActiveCollectionId(col.id)}
+                    title={isSmart ? `Smart query: ${col.smartQuery}` : col.name}
+                    className={`inline-flex h-8 items-center gap-1.5 rounded-l-full pl-3 pr-2 text-xs font-medium transition-colors ${
+                      activeCollectionId === col.id
+                        ? 'bg-md-primary-container text-md-on-primary-container'
+                        : 'bg-md-surface-low text-md-on-surface-variant hover:bg-md-surface-high'
+                    }`}
+                  >
+                    {isSmart && (
+                      <Wand2 className="h-3 w-3 text-amber-300" aria-hidden="true" />
+                    )}
+                    <span>{col.name}</span>
+                    <span className="font-mono text-[10px] opacity-75">
+                      {matchCount}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCollections((prev) => deleteCollection(prev, col.id));
+                      setFavourites((prev) => removeCollectionFromFavourites(prev, col.id));
+                      if (activeCollectionId === col.id) setActiveCollectionId(null);
+                    }}
+                    aria-label={`Delete collection ${col.name}`}
+                    className="flex h-8 w-7 items-center justify-center rounded-r-full bg-md-surface-low text-md-on-surface-variant hover:bg-md-error-container hover:text-md-on-error-container"
+                  >
+                    <Trash2 className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                </div>
+              );
+            })}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 if (!newCollectionName.trim()) return;
-                setCollections((prev) => createCollection(prev, newCollectionName));
+                if (creatingSmartCollection && !newCollectionSmartQuery.trim()) return;
+                setCollections((prev) =>
+                  createCollection(
+                    prev,
+                    newCollectionName,
+                    creatingSmartCollection ? newCollectionSmartQuery : undefined,
+                    creatingSmartCollection ? activeSource : undefined
+                  )
+                );
                 setNewCollectionName('');
+                setNewCollectionSmartQuery('');
+                setCreatingSmartCollection(false);
               }}
-              className="inline-flex items-center gap-1"
+              className="inline-flex flex-wrap items-center gap-1.5"
             >
+              <button
+                type="button"
+                onClick={() => setCreatingSmartCollection((v) => !v)}
+                aria-pressed={creatingSmartCollection}
+                title="Toggle Smart Collection (auto-matches tags)"
+                className={`inline-flex h-8 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition-colors ${
+                  creatingSmartCollection
+                    ? 'border-amber-400/60 bg-amber-500/20 text-amber-200'
+                    : 'border-md-outline-variant bg-md-surface-low text-md-on-surface-variant hover:bg-md-surface-high'
+                }`}
+              >
+                <Wand2 className="h-3 w-3" aria-hidden="true" />
+                <span>Smart</span>
+              </button>
               <input
                 type="text"
                 value={newCollectionName}
                 onChange={(e) => setNewCollectionName(e.target.value)}
-                placeholder="New collection…"
+                placeholder={creatingSmartCollection ? 'Smart name…' : 'New collection…'}
                 maxLength={32}
                 className="h-8 w-32 rounded-full border border-md-outline-variant bg-md-surface-low px-3 text-xs text-md-on-surface placeholder:text-md-outline focus:border-md-primary focus:outline-none"
               />
+              {creatingSmartCollection && (
+                <input
+                  type="text"
+                  value={newCollectionSmartQuery}
+                  onChange={(e) => setNewCollectionSmartQuery(e.target.value)}
+                  placeholder="Tags e.g. animated -sketch"
+                  maxLength={120}
+                  className="h-8 w-44 rounded-full border border-amber-400/50 bg-md-surface-low px-3 font-mono text-xs text-md-on-surface placeholder:text-md-outline focus:border-amber-300 focus:outline-none"
+                />
+              )}
               <button
                 type="submit"
-                aria-label="Create collection"
+                aria-label={
+                  creatingSmartCollection ? 'Create smart collection' : 'Create collection'
+                }
                 className="flex h-8 w-8 items-center justify-center rounded-full bg-md-surface-high text-md-primary hover:bg-md-surface-highest"
               >
                 <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
@@ -2150,7 +2988,10 @@ export default function App() {
         )}
 
         <main className="min-h-[65vh] pb-20">
-          {!showFavouritesView && isLoading && displayedPosts.length === 0 && (
+          {!showFavouritesView &&
+            !showHistoryView &&
+            (isLoading || (showForYouView && isForYouLoading)) &&
+            displayedPosts.length === 0 && (
             <div
               aria-label="Loading posts"
               className="mx-auto grid max-w-[1440px] grid-cols-1 gap-3.5 px-3 py-4 md:grid-cols-2 md:gap-4 md:px-6 md:py-6 lg:grid-cols-4 xl:grid-cols-5"
@@ -2166,6 +3007,8 @@ export default function App() {
           )}
 
           {!showFavouritesView &&
+            !showHistoryView &&
+            !showForYouView &&
             !isLoading &&
             (error || activeSourceFailure) &&
             displayedPosts.length === 0 && (
@@ -2205,6 +3048,34 @@ export default function App() {
                 </div>
               </div>
             )}
+
+          {showHistoryView && displayedPosts.length === 0 && (
+            <div className="mx-auto flex max-w-md flex-col items-center justify-center px-6 py-20 text-center">
+              <div className="flex h-14 w-14 items-center justify-center rounded-full bg-md-primary-container/40 text-md-primary">
+                <History className="h-6 w-6" aria-hidden="true" />
+              </div>
+              <h1 className="font-display mt-4 text-lg font-semibold text-md-on-surface">
+                {history.length === 0 ? 'No browsing history yet' : 'No matching history'}
+              </h1>
+              <p className="mt-1.5 text-sm text-md-on-surface-variant">
+                Posts you open in fullscreen, Reels, or the Comic Reader appear here.
+              </p>
+            </div>
+          )}
+
+          {showForYouView && !isForYouLoading && displayedPosts.length === 0 && (
+            <div className="mx-auto flex max-w-md flex-col items-center justify-center px-6 py-20 text-center">
+              <div className="flex h-14 w-14 items-center justify-center rounded-full bg-amber-500/20 text-amber-300">
+                <Sparkles className="h-6 w-6" aria-hidden="true" />
+              </div>
+              <h1 className="font-display mt-4 text-lg font-semibold text-md-on-surface">
+                Build your local For You feed
+              </h1>
+              <p className="mt-1.5 text-sm text-md-on-surface-variant">
+                Favourite a few posts, follow artists/tags, or browse fullscreen — Kurobooru computes recommendations 100% locally on your device.
+              </p>
+            </div>
+          )}
 
           {showFollowingView && !isFollowingLoading && displayedPosts.length === 0 && (
             <div className="mx-auto flex max-w-md flex-col items-center justify-center px-6 py-20 text-center">
@@ -2260,6 +3131,9 @@ export default function App() {
           )}
 
           {!showFavouritesView &&
+            !showHistoryView &&
+            !showForYouView &&
+            !showFollowingView &&
             !isLoading &&
             !error &&
             !activeSourceFailure &&
@@ -2298,7 +3172,7 @@ export default function App() {
 
           {displayedPosts.length > 0 && (
             <>
-              {viewMode === 'gallery' ? (
+              {viewMode === 'gallery' || viewMode === 'reels' ? (
                 <GalleryView
                   posts={displayedPosts}
                   expandedTagPosts={expandedTagPosts}
@@ -2315,6 +3189,14 @@ export default function App() {
                   highlightedTags={highlightedTags}
                   mobileColumns={settings.mobileColumns}
                   onQuickSearch={handleQuickSearch}
+                  onOpenPoolReader={(source, poolId, postId) =>
+                    setPoolReaderTarget({
+                      kind: 'pool',
+                      source,
+                      poolId,
+                      initialPostId: postId,
+                    })
+                  }
                 />
               ) : (
                 <FeedView
@@ -2332,12 +3214,23 @@ export default function App() {
                   videoQuality={settings.videoQuality}
                   highlightedTags={highlightedTags}
                   onQuickSearch={handleQuickSearch}
+                  onOpenPoolReader={(source, poolId, postId) =>
+                    setPoolReaderTarget({
+                      kind: 'pool',
+                      source,
+                      poolId,
+                      initialPostId: postId,
+                    })
+                  }
                   downloadedIds={downloadedIds}
                   onToggleDownload={handleToggleDownload}
                 />
               )}
 
-              {!showFavouritesView && (
+              {!showFavouritesView &&
+                !showHistoryView &&
+                !showForYouView &&
+                !showFollowingView && (
                 <div
                   ref={sentinelRef}
                   className="mx-auto flex max-w-[740px] flex-col items-center justify-center gap-3 px-4 py-8"
@@ -2385,12 +3278,63 @@ export default function App() {
         </button>
       )}
 
+      {viewMode === 'reels' && displayedPosts.length > 0 && (
+        <ReelsView
+          posts={displayedPosts}
+          favouriteIds={favouriteIds}
+          downloadedIds={downloadedIds}
+          defaultVideoQuality={settings.videoQuality}
+          hasMore={
+            hasMore &&
+            !showFavouritesView &&
+            !showHistoryView &&
+            !showForYouView &&
+            !showFollowingView
+          }
+          isLoadingMore={isLoadingMore}
+          highlightedTags={highlightedTags}
+          collections={collections}
+          getPostCollectionIds={(uid) =>
+            favourites.find((f) => f.uid === uid)?.collectionIds || []
+          }
+          onTogglePostCollection={(uid, colId) =>
+            setFavourites((prev) => toggleFavouriteCollection(prev, uid, colId))
+          }
+          onLoadMore={handleLoadMore}
+          onToggleFavourite={handleToggleFavourite}
+          onToggleDownload={handleToggleDownload}
+          onTagClick={handleTagClick}
+          onHydratePostTags={hydratePostTags}
+          onQuickSearch={handleQuickSearch}
+          onOpenLightbox={(idx) => {
+            setViewMode(lastStandardViewMode);
+            handleOpenLightbox(idx);
+          }}
+          onOpenPoolReader={(source, poolId, postId) =>
+            setPoolReaderTarget({
+              kind: 'pool',
+              source,
+              poolId,
+              initialPostId: postId,
+            })
+          }
+          onRecordView={handleRecordView}
+          onExitReels={() => setViewMode(lastStandardViewMode)}
+        />
+      )}
+
       <LightboxModal
         posts={displayedPosts}
         activeIndex={lightboxIndex}
         favouriteIds={favouriteIds}
         defaultVideoQuality={settings.videoQuality}
-        hasMore={hasMore && !showFavouritesView}
+        hasMore={
+          hasMore &&
+          !showFavouritesView &&
+          !showHistoryView &&
+          !showForYouView &&
+          !showFollowingView
+        }
         isLoadingMore={isLoadingMore}
         onLoadMore={handleLoadMore}
         onToggleFavourite={handleToggleFavourite}
@@ -2409,7 +3353,29 @@ export default function App() {
         onTagClick={handleTagClick}
         onHydratePostTags={hydratePostTags}
         onSearchQuery={handleQuickSearch}
+        onOpenPoolReader={(source, poolId, postId) =>
+          setPoolReaderTarget({
+            kind: 'pool',
+            source,
+            poolId,
+            initialPostId: postId,
+          })
+        }
+        onOpenFamilyReader={(source, rootId, familyPosts, postId) =>
+          setPoolReaderTarget({
+            kind: 'family',
+            source,
+            rootId,
+            initialPosts: familyPosts,
+            initialPostId: postId,
+          })
+        }
+        onRecordView={handleRecordView}
+        siteAuth={settings.siteAuth}
         collections={collections}
+        getPostCollectionIds={(uid) =>
+          favourites.find((f) => f.uid === uid)?.collectionIds || []
+        }
         postCollectionIds={
           lightboxIndex !== null && displayedPosts[lightboxIndex]
             ? favourites.find((f) => f.uid === displayedPosts[lightboxIndex].uid)
@@ -2443,11 +3409,26 @@ export default function App() {
             displayedPosts[lightboxIndex] &&
             downloadedIds.has(displayedPosts[lightboxIndex].uid)
         )}
+        downloadedIds={downloadedIds}
         onToggleDownload={handleToggleDownload}
+        hideDownloadsFromGallery={settings.hideDownloadsFromGallery}
+      />
+
+      <PoolReaderModal
+        target={poolReaderTarget}
+        siteAuth={settings.siteAuth}
+        favouriteIds={favouriteIds}
+        downloadedIds={downloadedIds}
+        defaultVideoQuality={settings.videoQuality}
+        onToggleFavourite={handleToggleFavourite}
+        onToggleDownload={handleToggleDownload}
+        onRecordView={handleRecordView}
+        onClose={() => setPoolReaderTarget(null)}
       />
 
       <TagActionMenu
         menu={tagMenu}
+        siteAuth={settings.siteAuth}
         onSelectAction={handleTagMenuAction}
         onClose={() => setTagMenu(null)}
       />

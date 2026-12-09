@@ -11,10 +11,14 @@ import type {
   SourceFilter,
 } from './src/types/post';
 import {
+  checkPostLinks,
   evictCachedVideoHead,
   fetchBoardPosts,
+  fetchPoolPosts,
   fetchPostCategorizedTags,
+  fetchPostFamily,
   fetchTagSuggestions,
+  fetchTagWiki,
   fetchVideoQualities,
   getCachedPostTagsForVideoUrl,
   getCachedVideoHead,
@@ -111,6 +115,7 @@ async function startServer() {
   const PORT = Number(process.env.PORT) || 3000;
 
   app.disable('x-powered-by');
+  app.use(express.json({ limit: '64kb' }));
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -241,6 +246,88 @@ async function startServer() {
       res.json(result);
     } catch {
       res.status(502).json({ error: 'Unable to load post tags' });
+    }
+  });
+
+  app.get('/api/tag-wiki', async (req, res) => {
+    const rawTag = String(req.query.tag || '').trim().slice(0, 120);
+    const clientAuth = parseClientBoardAuth(req);
+    if (!rawTag) {
+      res.json({ tag: '', title: '', summary: '', otherNames: [], wikiUrl: null, found: false });
+      return;
+    }
+    try {
+      const result = await fetchTagWiki(rawTag, clientAuth);
+      res.setHeader('Cache-Control', 'public, max-age=600');
+      res.json(result);
+    } catch {
+      res.json({ tag: rawTag, title: rawTag, summary: '', otherNames: [], wikiUrl: null, found: false });
+    }
+  });
+
+  app.get('/api/post-family', async (req, res) => {
+    const rawSource = String(req.query.source || '').toLowerCase() as BoardSource;
+    const id = String(req.query.id || '').trim().slice(0, 64);
+    const parentId = req.query.parentId ? String(req.query.parentId).trim().slice(0, 64) : null;
+    const clientAuth = parseClientBoardAuth(req);
+    if (!VALID_BOARD_SOURCES.has(rawSource) || !id) {
+      res.status(400).json({ error: 'Invalid post family parameters' });
+      return;
+    }
+    try {
+      const result = await fetchPostFamily(rawSource, id, parentId, clientAuth);
+      res.setHeader('Cache-Control', 'private, max-age=120');
+      res.json(result);
+    } catch {
+      res.status(502).json({ source: rawSource, rootId: parentId || id, posts: [] });
+    }
+  });
+
+  app.get('/api/pool', async (req, res) => {
+    const rawSource = String(req.query.source || '').toLowerCase() as BoardSource;
+    const poolId = String(req.query.poolId || '').trim().slice(0, 64);
+    const clientAuth = parseClientBoardAuth(req);
+    if (!VALID_BOARD_SOURCES.has(rawSource) || !poolId) {
+      res.status(400).json({ error: 'Invalid pool parameters' });
+      return;
+    }
+    try {
+      const result = await fetchPoolPosts(rawSource, poolId, clientAuth);
+      res.setHeader('Cache-Control', 'private, max-age=180');
+      res.json(result);
+    } catch {
+      res.status(502).json({
+        source: rawSource,
+        poolId,
+        name: `Pool #${poolId}`,
+        description: '',
+        posts: [],
+      });
+    }
+  });
+
+  app.post('/api/check-links', async (req, res) => {
+    const clientAuth = parseClientBoardAuth(req);
+    const body = req.body as { items?: unknown };
+    const rawItems = Array.isArray(body?.items) ? body.items : [];
+    const safeItems = rawItems
+      .filter(
+        (it): it is { uid: string; source: BoardSource; id: string; postUrl: string } =>
+          Boolean(it) &&
+          typeof it === 'object' &&
+          typeof (it as { uid?: unknown }).uid === 'string' &&
+          typeof (it as { id?: unknown }).id === 'string' &&
+          typeof (it as { postUrl?: unknown }).postUrl === 'string' &&
+          VALID_BOARD_SOURCES.has((it as { source?: BoardSource }).source as BoardSource)
+      )
+      .slice(0, 25);
+
+    try {
+      const results = await checkPostLinks(safeItems, clientAuth);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ results });
+    } catch {
+      res.status(502).json({ results: [] });
     }
   });
 

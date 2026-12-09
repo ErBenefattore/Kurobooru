@@ -739,6 +739,13 @@ function parseDanbooruFamilyPostsJson(
       parentId,
       hasChildren,
       poolIds: poolIds && poolIds.length > 0 ? poolIds : undefined,
+      md5: extractMd5Hash(
+        typeof (item as { md5?: unknown }).md5 === 'string'
+          ? String((item as { md5?: unknown }).md5)
+          : null,
+        full,
+        preview
+      ),
     });
   }
 
@@ -839,6 +846,7 @@ export function parsePahealXml(xml: string): BoardPost[] {
       height: Number.isFinite(heightVal) && heightVal > 0 ? heightVal : null,
       score: Number.isFinite(scoreVal) ? scoreVal : null,
       rating: rawRating && rawRating !== '?' ? rawRating : null,
+      md5: extractMd5Hash(getXmlAttr(chunk, 'md5'), fileUrl, previewUrl),
     });
   }
 
@@ -856,6 +864,10 @@ interface GelbooruFamilyApiItem {
   score?: number;
   rating?: string;
   owner?: string;
+  hash?: string;
+  md5?: string;
+  parent_id?: number | string;
+  has_children?: boolean | string;
 }
 
 export function parseRule34XxxJson(data: unknown): BoardPost[] {
@@ -924,6 +936,12 @@ export function parseRule34XxxJson(data: unknown): BoardPost[] {
       height: typeof item.height === 'number' ? item.height : null,
       score: typeof item.score === 'number' ? item.score : null,
       rating: item.rating ? String(item.rating) : null,
+      parentId:
+        Number.isFinite(Number(item.parent_id)) && Number(item.parent_id) > 0
+          ? String(Number(item.parent_id))
+          : null,
+      hasChildren: item.has_children === true || item.has_children === 'true',
+      md5: extractMd5Hash(item.hash, item.md5, full, preview),
     });
   }
 
@@ -1018,6 +1036,7 @@ export function parseGelbooruJson(data: unknown): BoardPost[] {
       rating: item.rating ? String(item.rating) : null,
       parentId,
       hasChildren,
+      md5: extractMd5Hash(item.md5, item.hash, full, preview),
     });
   }
 
@@ -1103,6 +1122,12 @@ export function parseTbibXml(xml: string): BoardPost[] {
       height: Number.isFinite(heightVal) && heightVal > 0 ? heightVal : null,
       score: Number.isFinite(scoreVal) ? scoreVal : null,
       rating: rawRating ? TBIB_RATING_MAP[rawRating] || rawRating : null,
+      parentId: (() => {
+        const p = Number.parseInt(getXmlAttr(chunk, 'parent_id'), 10);
+        return Number.isFinite(p) && p > 0 ? String(p) : null;
+      })(),
+      hasChildren: getXmlAttr(chunk, 'has_children').toLowerCase() === 'true',
+      md5: extractMd5Hash(getXmlAttr(chunk, 'md5'), fileUrl, previewRaw),
     });
   }
 
@@ -1785,4 +1810,73 @@ export function parseRule34VideoAutocompleteJson(
     });
   }
   return out;
+}
+
+const MD5_TOKEN_RE = /^[0-9a-f]{32}$/i;
+const MD5_EMBEDDED_RE = /(?:^|[^0-9a-f])([0-9a-f]{32})(?:[^0-9a-f]|$)/i;
+
+export function extractMd5Hash(
+  ...candidates: Array<string | null | undefined>
+): string | null {
+  for (const raw of candidates) {
+    if (!raw || typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (MD5_TOKEN_RE.test(trimmed)) {
+      return trimmed.toLowerCase();
+    }
+    const embedded = trimmed.match(MD5_EMBEDDED_RE);
+    if (embedded?.[1]) {
+      return embedded[1].toLowerCase();
+    }
+  }
+  return null;
+}
+
+/**
+ * Strips Danbooru DText markup into a crisp plain-text summary for Tag Wiki tooltips.
+ */
+export function cleanDanbooruWikiText(rawBody: string, maxLen = 340): string {
+  if (!rawBody) return '';
+  let text = rawBody.replace(/\r\n/g, '\n');
+
+  // Drop collapsible expand blocks and thumb/table blocks
+  text = text.replace(/\[expand[^\]]*\][\s\S]*?\[\/expand\]/gi, ' ');
+  text = text.replace(/\[table\][\s\S]*?\[\/table\]/gi, ' ');
+  text = text.replace(/\[quote\][\s\S]*?\[\/quote\]/gi, ' ');
+  text = text.replace(/thumb #\d+/gi, ' ');
+
+  // Stop before "See also" / "External links" headings
+  const stopIdx = text.search(/^h[1-6]\.\s*(?:see also|external links|related|list of|gallery)/im);
+  if (stopIdx > 20) {
+    text = text.slice(0, stopIdx);
+  }
+
+  // Strip headings like "h4. Description"
+  text = text.replace(/^h[1-6]\.\s*.*$/gim, ' ');
+  // Strip bullet markers
+  text = text.replace(/^\*+\s+/gm, '• ');
+
+  // DText wiki links: [[target|display]] -> display, [[target]] -> target
+  text = text.replace(/\[\[([^|\]]+)\|([^\]]+)\]\]/g, '$2');
+  text = text.replace(/\[\[([^\]]+)\]\]/g, (_m, inner: string) =>
+    inner.replace(/#.*$/, '').replace(/_/g, ' ')
+  );
+
+  // DText external links: "label":[url] or "label":url
+  text = text.replace(/"([^"]+)":\[[^\]]+\]/g, '$1');
+  text = text.replace(/"([^"]+)":https?:\/\/\S+/g, '$1');
+
+  // Strip BBCode style tags: [b], [i], [u], [s], [tn], [spoiler], [code]
+  text = text.replace(/\[\/?(?:b|i|u|s|tn|spoiler|code|nodtext|spoilers)\]/gi, '');
+  text = text.replace(/https?:\/\/\S+/g, '');
+
+  text = decodeHtmlEntities(text)
+    .replace(/\s*\n+\s*/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  if (text.length <= maxLen) return text;
+  const sliced = text.slice(0, maxLen);
+  const lastSpace = sliced.lastIndexOf(' ');
+  return `${(lastSpace > maxLen * 0.6 ? sliced.slice(0, lastSpace) : sliced).trim()}…`;
 }

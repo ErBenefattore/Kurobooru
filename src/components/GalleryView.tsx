@@ -30,7 +30,8 @@ interface GalleryViewProps {
   videoQuality?: VideoQualityPreference;
   highlightedTags?: ReadonlySet<string>;
   mobileColumns?: MobileGridColumns;
-  onQuickSearch?: (query: string) => void;
+  onQuickSearch?: (query: string, targetSource?: BoardSource) => void;
+  onOpenPoolReader?: (source: BoardSource, poolId: string, postId?: string) => void;
 }
 
 const SOURCE_LABEL: Record<BoardSource, string> = {
@@ -67,6 +68,7 @@ export const GalleryView = memo(function GalleryView({
   highlightedTags,
   mobileColumns = 1,
   onQuickSearch,
+  onOpenPoolReader,
 }: GalleryViewProps) {
   const [layoutState, setLayoutState] = useState<{
     columnCount: number;
@@ -252,11 +254,17 @@ export const GalleryView = memo(function GalleryView({
                           )}
                         </>
                       )}
-                      {!isCompactMobile && post.poolIds && post.poolIds.length > 0 && onQuickSearch && (
+                      {!isCompactMobile && post.poolIds && post.poolIds.length > 0 && (onOpenPoolReader || onQuickSearch) && (
                         <button
                           type="button"
-                          onClick={() => onQuickSearch(`pool:${post.poolIds![0]}`)}
-                          title={`Pool #${post.poolIds[0]}`}
+                          onClick={() => {
+                            if (onOpenPoolReader) {
+                              onOpenPoolReader(post.source, post.poolIds![0], post.id);
+                            } else if (onQuickSearch) {
+                              onQuickSearch(`pool:${post.poolIds![0]}`, post.source);
+                            }
+                          }}
+                          title={`Read Pool #${post.poolIds[0]}`}
                           className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-md-surface-high px-1.5 py-0.5 text-[10px] text-md-primary hover:bg-md-surface-highest"
                         >
                           <Layers className="h-2.5 w-2.5" aria-hidden="true" />
@@ -267,7 +275,7 @@ export const GalleryView = memo(function GalleryView({
                         <button
                           type="button"
                           onClick={() =>
-                            onQuickSearch(`parent:${post.parentId || post.id}`)
+                            onQuickSearch(`parent:${post.parentId || post.id}`, post.source)
                           }
                           title="View related posts"
                           className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-md-surface-high px-1.5 py-0.5 text-[10px] text-md-on-surface-variant hover:bg-md-surface-highest"

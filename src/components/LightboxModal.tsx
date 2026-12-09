@@ -7,9 +7,11 @@ import {
   type TouchEvent,
 } from 'react';
 import {
+  BookOpen,
   Check,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Download,
   ExternalLink,
   FolderHeart,
@@ -25,12 +27,20 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import type {
+  BoardAuthMap,
   BoardPost,
   BoardSource,
   FavouriteCollection,
+  PostFamilyResponse,
   VideoQualityPreference,
 } from '../types/post';
-import { prefetchImageUrl, warmVideoStream } from '../utils/authHeader';
+import {
+  buildAuthHeaders,
+  prefetchImageUrl,
+  resolveDirectCdnImageUrl,
+  toShardedImageProxyUrl,
+  warmVideoStream,
+} from '../utils/authHeader';
 import { triggerHaptic } from '../utils/haptics';
 import { downloadPostMedia, sharePostMedia } from '../utils/userData';
 import { CategorizedTagList } from './CategorizedTagList';
@@ -50,8 +60,18 @@ interface LightboxModalProps {
   onNavigate: (nextIndex: number) => void;
   onTagClick?: (tag: string, rect: DOMRect) => void;
   onHydratePostTags?: (post: BoardPost) => void;
-  onSearchQuery?: (query: string) => void;
+  onSearchQuery?: (query: string, targetSource?: BoardSource) => void;
+  onOpenPoolReader?: (source: BoardSource, poolId: string, initialPostId?: string) => void;
+  onOpenFamilyReader?: (
+    source: BoardSource,
+    rootId: string,
+    familyPosts: BoardPost[],
+    initialPostId?: string
+  ) => void;
+  onRecordView?: (post: BoardPost) => void;
+  siteAuth?: BoardAuthMap;
   collections?: FavouriteCollection[];
+  getPostCollectionIds?: (uid: string) => string[];
   postCollectionIds?: string[];
   onTogglePostCollection?: (uid: string, collectionId: string) => void;
   tagsDrawerOpen?: boolean;
@@ -60,7 +80,9 @@ interface LightboxModalProps {
   isArtistSubscribed?: boolean;
   onToggleSubscribeTag?: (tag: string) => void;
   isDownloaded?: boolean;
+  downloadedIds?: Set<string>;
   onToggleDownload?: (post: BoardPost) => void;
+  hideDownloadsFromGallery?: boolean;
 }
 
 const SOURCE_LABEL: Record<BoardSource, string> = {
@@ -95,7 +117,12 @@ export function LightboxModal({
   onTagClick,
   onHydratePostTags,
   onSearchQuery,
+  onOpenPoolReader,
+  onOpenFamilyReader,
+  onRecordView,
+  siteAuth,
   collections = [],
+  getPostCollectionIds,
   postCollectionIds = [],
   onTogglePostCollection,
   tagsDrawerOpen,
@@ -104,11 +131,17 @@ export function LightboxModal({
   isArtistSubscribed = false,
   onToggleSubscribeTag,
   isDownloaded = false,
+  downloadedIds,
   onToggleDownload,
+  hideDownloadsFromGallery = false,
 }: LightboxModalProps) {
   const [zoomed, setZoomed] = useState(false);
   const [localTagsOpen, setLocalTagsOpen] = useState(false);
   const [downloadFeedback, setDownloadFeedback] = useState<string | null>(null);
+  const [familyPosts, setFamilyPosts] = useState<BoardPost[]>([]);
+  const [familyRootId, setFamilyRootId] = useState<string | null>(null);
+  const [variantOverride, setVariantOverride] = useState<BoardPost | null>(null);
+  const familyCacheRef = useRef<Map<string, PostFamilyResponse>>(new Map());
   const tagsOpen = tagsDrawerOpen ?? localTagsOpen;
   const setTagsOpen = useCallback(
     (next: boolean) => {
@@ -221,10 +254,85 @@ export function LightboxModal({
     };
   }, []);
 
-  const post =
+  const basePost =
     activeIndex !== null && activeIndex >= 0 && activeIndex < posts.length
       ? posts[activeIndex]
       : null;
+  const post = variantOverride || basePost;
+
+  useEffect(() => {
+    setVariantOverride(null);
+  }, [activeIndex, basePost?.uid]);
+
+  // Record browsing history whenever a post is viewed in fullscreen
+  useEffect(() => {
+    if (post && onRecordView) {
+      onRecordView(post);
+    }
+  }, [post, onRecordView]);
+
+  // Fetch single-board Parent/Child Variant family whenever the base post has parent or children
+  useEffect(() => {
+    if (!basePost || (!basePost.parentId && !basePost.hasChildren)) {
+      setFamilyPosts([]);
+      setFamilyRootId(null);
+      return;
+    }
+
+    const rootId = basePost.parentId || basePost.id;
+    const cacheKey = `${basePost.source}:${rootId}`;
+    const cached = familyCacheRef.current.get(cacheKey);
+    if (cached) {
+      setFamilyPosts(cached.posts);
+      setFamilyRootId(cached.rootId);
+      return;
+    }
+
+    let cancelled = false;
+    setFamilyPosts([]);
+    setFamilyRootId(rootId);
+    const controller = new AbortController();
+
+    void (async () => {
+      try {
+        const params = new URLSearchParams({
+          source: basePost.source,
+          id: basePost.id,
+        });
+        if (basePost.parentId) params.set('parentId', basePost.parentId);
+        const res = await fetch(`/api/post-family?${params.toString()}`, {
+          headers: buildAuthHeaders(siteAuth),
+          signal: controller.signal,
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as PostFamilyResponse;
+        if (!cancelled && Array.isArray(data.posts)) {
+          // Ensure the currently open basePost is present in the strip
+          const hasBase = data.posts.some((p) => p.uid === basePost.uid);
+          const merged = hasBase ? data.posts : [basePost, ...data.posts];
+          const enriched: PostFamilyResponse = {
+            source: data.source,
+            rootId: data.rootId,
+            posts: merged,
+          };
+          if (familyCacheRef.current.size > 60) {
+            const firstKey = familyCacheRef.current.keys().next().value;
+            if (firstKey !== undefined) familyCacheRef.current.delete(firstKey);
+          }
+          familyCacheRef.current.set(cacheKey, enriched);
+          setFamilyPosts(merged);
+          setFamilyRootId(data.rootId);
+        }
+      } catch {
+        // Ignore transient family lookup failures
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [basePost, siteAuth]);
 
   useEffect(() => {
     const update = () => setIsMobile(detectMobileViewport());
@@ -847,6 +955,75 @@ export function LightboxModal({
           </button>
         )}
 
+        {/* Parent / Child Variant Strip (strictly same-board family) */}
+        {!tagsOpen && !zoomed && !rotatedLandscape && familyPosts.length >= 2 && (
+          <div
+            data-testid="variant-strip"
+            onClick={(e) => e.stopPropagation()}
+            onTouchStart={(e) => e.stopPropagation()}
+            onTouchMove={(e) => e.stopPropagation()}
+            onTouchEnd={(e) => e.stopPropagation()}
+            className="absolute bottom-[calc(max(0.75rem,env(safe-area-inset-bottom))+3.35rem)] left-1/2 z-50 flex max-w-[calc(100%-1.5rem)] -translate-x-1/2 items-center gap-1.5 overflow-x-auto rounded-2xl border border-md-outline-variant/45 bg-md-surface-container/88 px-2 py-1.5 shadow-[0_10px_32px_rgba(0,0,0,0.7)] backdrop-blur-xl sm:bottom-[4.5rem]"
+            style={{ scrollbarWidth: 'none' }}
+          >
+            <span className="shrink-0 pl-1 text-[10px] font-semibold uppercase tracking-wider text-md-on-surface-variant">
+              Variants
+            </span>
+            {familyPosts.map((variant, idx) => {
+              const isSelected = variant.uid === post.uid;
+              const isParent = variant.id === familyRootId;
+              const thumbSrc =
+                resolveDirectCdnImageUrl(variant.thumbUrl) ||
+                toShardedImageProxyUrl(variant.thumbUrl);
+              return (
+                <button
+                  key={variant.uid}
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic('tap');
+                    setVariantOverride(variant.uid === basePost?.uid ? null : variant);
+                  }}
+                  title={isParent ? `Parent #${variant.id}` : `Variant #${variant.id}`}
+                  className={`relative h-10 w-10 shrink-0 overflow-hidden rounded-xl border-2 transition-all ${
+                    isSelected
+                      ? 'border-md-primary ring-2 ring-md-primary/40 scale-105'
+                      : 'border-white/15 opacity-75 hover:opacity-100'
+                  }`}
+                >
+                  <img
+                    src={thumbSrc}
+                    alt={variant.title}
+                    loading="lazy"
+                    className="h-full w-full object-cover"
+                  />
+                  <span className="absolute right-0 bottom-0 left-0 bg-black/70 text-center font-mono text-[8px] font-bold text-white">
+                    {isParent ? 'P' : `#${idx + 1}`}
+                  </span>
+                </button>
+              );
+            })}
+            {onOpenFamilyReader && familyRootId && (
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHaptic('tap');
+                  onOpenFamilyReader(
+                    post.source,
+                    familyRootId,
+                    familyPosts,
+                    post.id
+                  );
+                }}
+                title="Read variants in Comic Reader"
+                className="inline-flex h-10 shrink-0 items-center gap-1 rounded-xl bg-md-primary-container px-2.5 text-[11px] font-semibold text-md-on-primary-container hover:bg-md-primary-container-hover"
+              >
+                <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Read</span>
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Compact Material 3 Bottom Control Dock (rotates inside shell with the video screen) */}
         <div
           data-testid="viewer-bottom-controls"
@@ -934,24 +1111,30 @@ export function LightboxModal({
               if (onToggleDownload) {
                 onToggleDownload(post);
               } else {
-                void downloadPostMedia(post);
+                void downloadPostMedia(post, hideDownloadsFromGallery);
               }
             }}
-            aria-pressed={isDownloaded}
-            aria-label={isDownloaded ? 'Remove downloaded media' : 'Save media to device'}
+            aria-pressed={downloadedIds ? downloadedIds.has(post.uid) : isDownloaded}
+            aria-label={
+              (downloadedIds ? downloadedIds.has(post.uid) : isDownloaded)
+                ? 'Remove downloaded media'
+                : 'Save media to device'
+            }
             className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-md-primary ${
-              isDownloaded
+              (downloadedIds ? downloadedIds.has(post.uid) : isDownloaded)
                 ? 'bg-md-primary-container text-md-on-primary-container'
                 : 'text-md-on-surface hover:bg-md-surface-high hover:text-md-primary'
             }`}
           >
-            {isDownloaded ? (
+            {(downloadedIds ? downloadedIds.has(post.uid) : isDownloaded) ? (
               <Check className="h-3.5 w-3.5" aria-hidden="true" />
             ) : (
               <Download className="h-3.5 w-3.5" aria-hidden="true" />
             )}
             <span className="hidden sm:inline">
-              {isDownloaded ? 'Saved' : 'Save'}
+              {(downloadedIds ? downloadedIds.has(post.uid) : isDownloaded)
+                ? 'Saved'
+                : 'Save'}
             </span>
           </button>
 
@@ -1116,41 +1299,103 @@ export function LightboxModal({
                   key={poolId}
                   type="button"
                   onClick={() => {
-                    if (!onSearchQuery) return;
                     setTagsOpen(false);
-                    onClose();
-                    onSearchQuery(`pool:${poolId}`);
+                    if (onOpenPoolReader) {
+                      onOpenPoolReader(post.source, poolId, post.id);
+                    } else if (onSearchQuery) {
+                      onClose();
+                      onSearchQuery(`pool:${poolId}`, post.source);
+                    }
                   }}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-md-surface-high px-3 py-1 text-xs font-medium text-md-on-surface hover:bg-md-surface-highest"
+                  className="inline-flex items-center gap-1.5 rounded-full bg-md-primary-container/80 px-3 py-1 text-xs font-semibold text-md-on-primary-container hover:bg-md-primary-container"
                 >
-                  <Layers className="h-3.5 w-3.5 text-md-primary" aria-hidden="true" />
-                  <span>Pool #{poolId}</span>
+                  <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Read Pool #{poolId}</span>
                 </button>
               ))}
-              {(post.parentId || post.hasChildren) && onSearchQuery && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setTagsOpen(false);
-                    onClose();
-                    onSearchQuery(`parent:${post.parentId || post.id}`);
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-md-surface-high px-3 py-1 text-xs font-medium text-md-on-surface hover:bg-md-surface-highest"
-                >
-                  <GitBranch className="h-3.5 w-3.5 text-md-primary" aria-hidden="true" />
-                  <span>{post.parentId ? `Parent #${post.parentId}` : 'Related posts'}</span>
-                </button>
+              {(post.parentId || post.hasChildren) && (
+                <>
+                  {onOpenFamilyReader && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTagsOpen(false);
+                        onOpenFamilyReader(
+                          post.source,
+                          post.parentId || post.id,
+                          familyPosts.length > 0 ? familyPosts : [post],
+                          post.id
+                        );
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-md-primary-container/70 px-3 py-1 text-xs font-semibold text-md-on-primary-container hover:bg-md-primary-container"
+                    >
+                      <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Read Related ({familyPosts.length || '…'})</span>
+                    </button>
+                  )}
+                  {onSearchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTagsOpen(false);
+                        onClose();
+                        onSearchQuery(`parent:${post.parentId || post.id}`, post.source);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-md-surface-high px-3 py-1 text-xs font-medium text-md-on-surface hover:bg-md-surface-highest"
+                    >
+                      <GitBranch className="h-3.5 w-3.5 text-md-primary" aria-hidden="true" />
+                      <span>
+                        {post.parentId
+                          ? `Parent #${post.parentId} (${post.source})`
+                          : `Related (${post.source})`}
+                      </span>
+                    </button>
+                  )}
+                </>
               )}
             </div>
 
-            {favouriteIds.has(post.uid) && collections.length > 0 && onTogglePostCollection && (
+            {post.mirrors && post.mirrors.length > 0 && (
+              <div className="mb-3 flex flex-wrap items-center gap-1.5">
+                <span className="inline-flex items-center gap-1 text-[11px] text-md-on-surface-variant">
+                  <Copy className="h-3.5 w-3.5 text-md-primary" aria-hidden="true" />
+                  Also on:
+                </span>
+                {post.mirrors.map((m) => (
+                  <a
+                    key={`${m.source}:${m.id}`}
+                    href={m.postUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 rounded-full border border-md-outline-variant/60 bg-md-surface-high px-2.5 py-0.5 text-[11px] font-medium text-md-primary hover:bg-md-surface-highest"
+                  >
+                    <span>{SOURCE_LABEL[m.source]}</span>
+                    {m.width && m.height && (
+                      <span className="font-mono text-[10px] text-md-on-surface-variant">
+                        {m.width}×{m.height}
+                      </span>
+                    )}
+                  </a>
+                ))}
+              </div>
+            )}
+
+            {favouriteIds.has(post.uid) &&
+              collections.some((c) => !c.smartQuery) &&
+              onTogglePostCollection && (
               <div className="mb-3 flex flex-wrap items-center gap-1.5">
                 <span className="inline-flex items-center gap-1 text-[11px] text-md-on-surface-variant">
                   <FolderHeart className="h-3.5 w-3.5 text-rose-300" aria-hidden="true" />
                   Collections:
                 </span>
-                {collections.map((col) => {
-                  const active = postCollectionIds.includes(col.id);
+                {collections
+                  .filter((c) => !c.smartQuery)
+                  .map((col) => {
+                    const active = (
+                      getPostCollectionIds
+                        ? getPostCollectionIds(post.uid)
+                        : postCollectionIds
+                    ).includes(col.id);
                   return (
                     <button
                       key={col.id}

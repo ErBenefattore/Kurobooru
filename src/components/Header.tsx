@@ -9,6 +9,7 @@ import {
   Rss,
   Search,
   Settings,
+  Sparkles,
 } from 'lucide-react';
 import type { SourceFilter } from '../types/post';
 import { isAndroidAppEnvironment } from '../android/androidApiShim';
@@ -25,6 +26,11 @@ interface HeaderProps {
   showFollowing?: boolean;
   subscriptionsCount?: number;
   onToggleFollowing?: () => void;
+  showForYou?: boolean;
+  onToggleForYou?: () => void;
+  showHistory?: boolean;
+  historyCount?: number;
+  onExitHistory?: () => void;
   isLoading: boolean;
   showSearchTrigger?: boolean;
   searchDrawerOpen?: boolean;
@@ -113,6 +119,11 @@ export function Header({
   showFollowing = false,
   subscriptionsCount = 0,
   onToggleFollowing,
+  showForYou = false,
+  onToggleForYou,
+  showHistory = false,
+  historyCount = 0,
+  onExitHistory,
   isLoading,
   showSearchTrigger = false,
   searchDrawerOpen = false,
@@ -272,6 +283,8 @@ export function Header({
               onClick={() => {
                 if (showFavourites) onToggleFavourites();
                 if (showFollowing && onToggleFollowing) onToggleFollowing();
+                if (showForYou && onToggleForYou) onToggleForYou();
+                if (showHistory && onExitHistory) onExitHistory();
                 onSelectSource('all');
               }}
               className="font-display block truncate text-left text-base font-semibold tracking-tight text-md-on-surface hover:text-md-primary focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-md-primary transition-colors sm:text-xl"
@@ -279,11 +292,15 @@ export function Header({
               Kurobooru
             </button>
             <p className="truncate text-[11px] leading-tight text-md-on-surface-variant">
-              {showFavourites
-                ? `Favourites · ${currentSite.label}`
-                : showFollowing
-                  ? `Following · ${currentSite.label}`
-                  : `${currentSite.label} · ${currentSite.domain}`}
+              {showHistory
+                ? `Browsing History · ${historyCount} viewed`
+                : showFavourites
+                  ? `Favourites · ${currentSite.label}`
+                  : showFollowing
+                    ? `Following · ${currentSite.label}`
+                    : showForYou
+                      ? `For You · ${currentSite.label}`
+                      : `${currentSite.label} · ${currentSite.domain}`}
             </p>
           </div>
         </div>
@@ -312,6 +329,24 @@ export function Header({
                   className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-md-primary"
                 />
               )}
+            </button>
+          )}
+
+          {onToggleForYou && (
+            <button
+              type="button"
+              data-testid="foryou-toggle-button"
+              onClick={onToggleForYou}
+              aria-pressed={showForYou}
+              aria-label={showForYou ? 'Exit For You feed' : 'View local For You feed'}
+              className={`relative inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-md-primary sm:h-10 sm:px-3.5 ${
+                showForYou
+                  ? 'border-amber-400/60 bg-amber-500/20 text-amber-200'
+                  : 'border-md-outline-variant/60 bg-md-surface-container text-md-on-surface-variant hover:bg-md-surface-high hover:text-md-on-surface'
+              }`}
+            >
+              <Sparkles className="h-4 w-4" aria-hidden="true" />
+              <span className="hidden md:inline">For You</span>
             </button>
           )}
 

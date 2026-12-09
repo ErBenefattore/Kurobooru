@@ -10,11 +10,14 @@ import {
   Ban,
   Check,
   ChevronDown,
+  Copy,
   Download,
   Eye,
   EyeOff,
   HardDrive,
+  History,
   KeyRound,
+  Link2Off,
   Loader2,
   Lock,
   Palette,
@@ -24,6 +27,7 @@ import {
   Shield,
   SlidersHorizontal,
   Smartphone,
+  Sparkles,
   Trash2,
   Upload,
   X,
@@ -33,6 +37,7 @@ import type {
   AuthStatusResponse,
   BoardAuthMap,
   BoardSource,
+  LinkCheckResult,
   MobileGridColumns,
   SiteCredentials,
   SourceFilter,
@@ -44,12 +49,25 @@ import type {
 import { APP_VERSION, type GithubReleaseUpdate } from '../utils/userData';
 import { formatTagCount, normalizeTag } from '../utils/tagQuery';
 import { LUSH_GREEN_SEED } from '../utils/m3Theme';
-import { hasAnyCredentials } from '../utils/authHeader';
+import { buildAuthHeaders, hasAnyCredentials } from '../utils/authHeader';
+import {
+  deduplicateFavourites,
+  findDuplicateFavouriteGroups,
+  type DuplicateFavouriteGroup,
+} from '../utils/dedup';
+import { MAX_FAVOURITES, type FavouritePost } from '../utils/favourites';
 import { triggerHaptic } from '../utils/haptics';
 import { isAndroidAppEnvironment } from '../android/androidApiShim';
 import { PWAInstallButton } from './PWAInstallButton';
 
 export type SettingsTab = 'general' | 'blacklist' | 'accounts';
+
+export interface InAppUpdateState {
+  active: boolean;
+  percent: number;
+  status: 'idle' | 'downloading' | 'installing' | 'permission_required' | 'error';
+  message: string;
+}
 
 interface SettingsPageProps {
   settings: AppSettings;
@@ -63,6 +81,13 @@ interface SettingsPageProps {
   updateInfo?: GithubReleaseUpdate | null;
   isCheckingUpdates?: boolean;
   onCheckUpdates?: () => void;
+  updateState?: InAppUpdateState;
+  onStartInAppUpdate?: () => void;
+  historyCount?: number;
+  onOpenHistory?: () => void;
+  onClearHistory?: () => void;
+  favourites?: FavouritePost[];
+  onReplaceFavourites?: (next: FavouritePost[]) => void;
 }
 
 const THEME_PRESETS: Array<{ label: string; hex: string }> = [
@@ -235,11 +260,147 @@ export function SettingsPage({
   updateInfo = null,
   isCheckingUpdates = false,
   onCheckUpdates,
+  updateState,
+  onStartInAppUpdate,
+  historyCount = 0,
+  onOpenHistory,
+  onClearHistory,
+  favourites = [],
+  onReplaceFavourites,
 }: SettingsPageProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [blacklistScope, setBlacklistScope] = useState<SourceFilter>('all');
   const [cacheBytes, setCacheBytes] = useState<number | null>(null);
   const [cacheClearedToast, setCacheClearedToast] = useState(false);
+  const [historyClearedToast, setHistoryClearedToast] = useState(false);
+
+  // Dead-link & Duplicate Favourites Cleaner state
+  const [dupGroups, setDupGroups] = useState<DuplicateFavouriteGroup[] | null>(null);
+  const [cleanerMessage, setCleanerMessage] = useState<string | null>(null);
+  const [isScanningDead, setIsScanningDead] = useState(false);
+  const [scanProgress, setScanProgress] = useState<{ checked: number; total: number }>({
+    checked: 0,
+    total: 0,
+  });
+  const [deadFavs, setDeadFavs] = useState<FavouritePost[] | null>(null);
+  const scanAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      scanAbortRef.current?.abort();
+    };
+  }, []);
+
+  const handleScanDuplicates = () => {
+    const groups = findDuplicateFavouriteGroups(favourites);
+    setDupGroups(groups);
+    const totalDups = groups.reduce((acc, g) => acc + g.duplicates.length, 0);
+    setCleanerMessage(
+      totalDups === 0
+        ? 'No duplicate favourites found.'
+        : `Found ${totalDups} duplicate${totalDups === 1 ? '' : 's'} across ${groups.length} group${groups.length === 1 ? '' : 's'}.`
+    );
+  };
+
+  const handleCleanDuplicates = () => {
+    if (!onReplaceFavourites) return;
+    const { cleaned, removedCount } = deduplicateFavourites(favourites);
+    onReplaceFavourites(cleaned);
+    setDupGroups([]);
+    setCleanerMessage(
+      removedCount > 0
+        ? `Merged & removed ${removedCount} duplicate favourite${removedCount === 1 ? '' : 's'} (collections preserved).`
+        : 'No duplicates to remove.'
+    );
+  };
+
+  const handleScanDeadLinks = async () => {
+    if (isScanningDead) {
+      scanAbortRef.current?.abort();
+      setIsScanningDead(false);
+      return;
+    }
+    if (favourites.length === 0) {
+      setDeadFavs([]);
+      setCleanerMessage('No favourites to scan.');
+      return;
+    }
+
+    const controller = new AbortController();
+    scanAbortRef.current = controller;
+    setIsScanningDead(true);
+    setDeadFavs(null);
+    setCleanerMessage(null);
+    setScanProgress({ checked: 0, total: favourites.length });
+
+    const foundDead: FavouritePost[] = [];
+    const BATCH_SIZE = 20;
+    let checked = 0;
+    let unknownCount = 0;
+
+    try {
+      for (let i = 0; i < favourites.length; i += BATCH_SIZE) {
+        if (controller.signal.aborted) break;
+        const batch = favourites.slice(i, i + BATCH_SIZE);
+        const res = await fetch('/api/check-links', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...buildAuthHeaders(settings.siteAuth),
+          },
+          body: JSON.stringify({
+            items: batch.map((f) => ({
+              uid: f.uid,
+              source: f.source,
+              id: f.id,
+              postUrl: f.postUrl,
+            })),
+          }),
+          signal: controller.signal,
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { results?: LinkCheckResult[] };
+          const map = new Map((data.results || []).map((r) => [r.uid, r]));
+          for (const fav of batch) {
+            const r = map.get(fav.uid);
+            if (r?.status === 'dead') {
+              foundDead.push(fav);
+            } else if (!r || r.status === 'unknown') {
+              unknownCount++;
+            }
+          }
+        } else {
+          unknownCount += batch.length;
+        }
+        checked += batch.length;
+        setScanProgress({ checked, total: favourites.length });
+      }
+      if (!controller.signal.aborted) {
+        setDeadFavs(foundDead);
+        setCleanerMessage(
+          foundDead.length === 0
+            ? `Scan complete — all reachable favourites are alive${unknownCount > 0 ? ` (${unknownCount} skipped due to board rate limit / auth)` : ''}.`
+            : `Found ${foundDead.length} dead/deleted favourite${foundDead.length === 1 ? '' : 's'}${unknownCount > 0 ? ` (${unknownCount} skipped)` : ''}.`
+        );
+      }
+    } catch {
+      if (!controller.signal.aborted) {
+        setCleanerMessage('Dead-link scan interrupted.');
+      }
+    } finally {
+      setIsScanningDead(false);
+    }
+  };
+
+  const handleRemoveDeadFavs = () => {
+    if (!onReplaceFavourites || !deadFavs || deadFavs.length === 0) return;
+    const deadUids = new Set(deadFavs.map((d) => d.uid));
+    const next = favourites.filter((f) => !deadUids.has(f.uid));
+    onReplaceFavourites(next);
+    const removed = favourites.length - next.length;
+    setDeadFavs([]);
+    setCleanerMessage(`Removed ${removed} dead favourite${removed === 1 ? '' : 's'}.`);
+  };
 
   useEffect(() => {
     window.__kurobooruOnCacheSize = (bytes: number) => {
@@ -657,6 +818,19 @@ export function SettingsPage({
                     onChange({
                       ...settings,
                       blockAiPosts: !settings.blockAiPosts,
+                    })
+                  }
+                />
+
+                <SettingsSwitchRow
+                  id="dedup-cross-board"
+                  label="Cross-Board Deduplication"
+                  description="Collapse duplicate posts (matched by MD5) across boards in All Sites, keeping the highest resolution copy and linking mirrors."
+                  checked={settings.deduplicateCrossBoard}
+                  onToggle={() =>
+                    onChange({
+                      ...settings,
+                      deduplicateCrossBoard: !settings.deduplicateCrossBoard,
                     })
                   }
                 />
@@ -1120,6 +1294,68 @@ export function SettingsPage({
               </div>
             </section>
 
+            {/* Browsing History & Seen Posts */}
+            <section className="rounded-[24px] border border-md-outline-variant/45 bg-md-surface-low p-6">
+              <div className="flex items-center gap-2.5">
+                <History className="h-5 w-5 text-md-primary" aria-hidden="true" />
+                <h2 className="font-display text-lg font-semibold text-md-on-surface">
+                  Browsing History &amp; Seen Posts
+                </h2>
+              </div>
+              <div className="mt-2 divide-y divide-md-outline-variant/35">
+                <SettingsSwitchRow
+                  id="record-history"
+                  label="Record Browsing History"
+                  description="Remember posts you open in fullscreen, Reels, or the Comic Reader (also powers local For You suggestions)."
+                  checked={settings.recordHistory}
+                  onToggle={() =>
+                    onChange({
+                      ...settings,
+                      recordHistory: !settings.recordHistory,
+                    })
+                  }
+                />
+                <SettingsSwitchRow
+                  id="hide-seen-posts"
+                  label="Hide Seen Posts"
+                  description="Automatically hide posts you have already viewed from browse, Following, and For You feeds."
+                  checked={settings.hideSeenPosts}
+                  onToggle={() =>
+                    onChange({
+                      ...settings,
+                      hideSeenPosts: !settings.hideSeenPosts,
+                    })
+                  }
+                />
+              </div>
+              <div className="mt-3 flex flex-wrap items-center gap-2.5">
+                {onOpenHistory && (
+                  <button
+                    type="button"
+                    onClick={onOpenHistory}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-full bg-md-primary-container px-4 text-xs font-semibold text-md-on-primary-container hover:bg-md-primary-container-hover"
+                  >
+                    <History className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>View History ({historyCount})</span>
+                  </button>
+                )}
+                {onClearHistory && historyCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClearHistory();
+                      setHistoryClearedToast(true);
+                      window.setTimeout(() => setHistoryClearedToast(false), 2000);
+                    }}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-full border border-md-outline-variant bg-md-surface-container px-4 text-xs font-semibold text-md-on-surface hover:bg-md-error-container hover:text-md-on-error-container"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{historyClearedToast ? 'History Cleared' : 'Clear History'}</span>
+                  </button>
+                )}
+              </div>
+            </section>
+
             {/* Privacy & Security */}
             <section className="rounded-[24px] border border-md-outline-variant/45 bg-md-surface-low p-6">
               <div className="flex items-center gap-2.5">
@@ -1136,6 +1372,18 @@ export function SettingsPage({
                   checked={settings.privacyMode}
                   onToggle={() =>
                     onChange({ ...settings, privacyMode: !settings.privacyMode })
+                  }
+                />
+                <SettingsSwitchRow
+                  id="hide-from-gallery"
+                  label="Hide Downloads from Gallery"
+                  description="Save downloaded images and videos to a private .nomedia folder so they stay hidden from your phone's Gallery and Photos apps."
+                  checked={settings.hideDownloadsFromGallery}
+                  onToggle={() =>
+                    onChange({
+                      ...settings,
+                      hideDownloadsFromGallery: !settings.hideDownloadsFromGallery,
+                    })
                   }
                 />
                 <div className="py-4">
@@ -1288,6 +1536,118 @@ export function SettingsPage({
                   </span>
                 )}
               </div>
+
+              {/* Dead-Link & Duplicate Favourites Cleaner */}
+              <div className="mt-5 border-t border-md-outline-variant/35 pt-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="flex items-center gap-1.5 text-sm font-semibold text-md-on-surface">
+                      <Sparkles className="h-4 w-4 text-md-primary" aria-hidden="true" />
+                      <span>Favourites Cleaner</span>
+                    </h3>
+                    <p className="mt-0.5 text-xs text-md-on-surface-variant">
+                      {favourites.length.toLocaleString()} / {MAX_FAVOURITES.toLocaleString()} saved favourites. Find duplicate MD5 copies or deleted/404 posts.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleScanDuplicates}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-full bg-md-surface-high px-4 text-xs font-semibold text-md-on-surface hover:bg-md-surface-highest"
+                  >
+                    <Copy className="h-3.5 w-3.5 text-md-primary" aria-hidden="true" />
+                    <span>Find Duplicates</span>
+                  </button>
+
+                  {dupGroups && dupGroups.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleCleanDuplicates}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-full bg-md-primary px-4 text-xs font-semibold text-md-on-primary hover:bg-md-primary-hover"
+                    >
+                      <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>
+                        Merge &amp; Remove (
+                        {dupGroups.reduce((s, g) => s + g.duplicates.length, 0)})
+                      </span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => void handleScanDeadLinks()}
+                    className={`inline-flex h-9 items-center gap-1.5 rounded-full px-4 text-xs font-semibold transition-colors ${
+                      isScanningDead
+                        ? 'bg-md-error-container text-md-on-error-container'
+                        : 'border border-md-outline-variant bg-md-surface-container text-md-on-surface hover:bg-md-surface-high'
+                    }`}
+                  >
+                    {isScanningDead ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Link2Off className="h-3.5 w-3.5 text-md-primary" aria-hidden="true" />
+                    )}
+                    <span>
+                      {isScanningDead
+                        ? `Cancel (${scanProgress.checked}/${scanProgress.total})`
+                        : 'Scan Dead Links'}
+                    </span>
+                  </button>
+
+                  {deadFavs && deadFavs.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleRemoveDeadFavs}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-full bg-md-error px-4 text-xs font-semibold text-md-on-error"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Remove Dead ({deadFavs.length})</span>
+                    </button>
+                  )}
+                </div>
+
+                {isScanningDead && scanProgress.total > 0 && (
+                  <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-md-surface-highest">
+                    <div
+                      className="h-full rounded-full bg-md-primary transition-all duration-200"
+                      style={{
+                        width: `${Math.round((scanProgress.checked / scanProgress.total) * 100)}%`,
+                      }}
+                    />
+                  </div>
+                )}
+
+                {cleanerMessage && (
+                  <p className="mt-2 text-xs font-medium text-md-primary">
+                    {cleanerMessage}
+                  </p>
+                )}
+
+                {deadFavs && deadFavs.length > 0 && (
+                  <div className="mt-2 max-h-36 space-y-1 overflow-y-auto rounded-xl border border-md-outline-variant/40 bg-md-surface-container p-2 text-[11px]">
+                    {deadFavs.slice(0, 25).map((d) => (
+                      <div
+                        key={d.uid}
+                        className="flex items-center justify-between gap-2 text-md-on-surface-variant"
+                      >
+                        <span className="truncate font-mono text-md-on-surface">
+                          {d.source} #{d.id}
+                        </span>
+                        <span className="truncate text-[10px] opacity-75">
+                          {d.title}
+                        </span>
+                      </div>
+                    ))}
+                    {deadFavs.length > 25 && (
+                      <p className="text-[10px] text-md-outline">
+                        +{deadFavs.length - 25} more dead posts…
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
             </section>
 
             {/* App Updates */}
@@ -1328,18 +1688,59 @@ export function SettingsPage({
                 />
               </div>
               {updateInfo && (
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-md-primary/40 bg-md-primary-container/25 px-4 py-3 text-xs">
-                  <span className="font-medium text-md-on-surface">
-                    New version available: <strong className="text-md-primary">{updateInfo.version}</strong>
-                  </span>
-                  <a
-                    href={updateInfo.apkUrl || updateInfo.htmlUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="rounded-full bg-md-primary px-3.5 py-1.5 font-semibold text-md-on-primary hover:bg-md-primary-hover"
-                  >
-                    Download
-                  </a>
+                <div className="mt-3 space-y-2 rounded-2xl border border-md-primary/40 bg-md-primary-container/25 px-4 py-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <span className="font-medium text-md-on-surface">
+                      New version available: <strong className="text-md-primary">{updateInfo.version}</strong>
+                    </span>
+                    {isAndroidAppEnvironment() && updateInfo.apkUrl && onStartInAppUpdate ? (
+                      <button
+                        type="button"
+                        disabled={updateState?.active}
+                        onClick={onStartInAppUpdate}
+                        className="inline-flex items-center gap-1.5 rounded-full bg-md-primary px-3.5 py-1.5 font-semibold text-md-on-primary hover:bg-md-primary-hover disabled:opacity-60"
+                      >
+                        {updateState?.active && (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        )}
+                        <span>
+                          {updateState?.active
+                            ? `${updateState.percent}%`
+                            : 'Install Update'}
+                        </span>
+                      </button>
+                    ) : (
+                      <a
+                        href={updateInfo.apkUrl || updateInfo.htmlUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="rounded-full bg-md-primary px-3.5 py-1.5 font-semibold text-md-on-primary hover:bg-md-primary-hover"
+                      >
+                        Download
+                      </a>
+                    )}
+                  </div>
+                  {updateState && updateState.status !== 'idle' && (
+                    <div className="space-y-1.5">
+                      {updateState.active && (
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-md-surface-highest">
+                          <div
+                            className="h-full rounded-full bg-md-primary transition-all duration-150"
+                            style={{ width: `${Math.max(4, updateState.percent)}%` }}
+                          />
+                        </div>
+                      )}
+                      <p
+                        className={`text-[11px] ${
+                          updateState.status === 'error'
+                            ? 'text-md-error'
+                            : 'text-md-on-surface-variant'
+                        }`}
+                      >
+                        {updateState.message}
+                      </p>
+                    </div>
+                  )}
                 </div>
               )}
             </section>
