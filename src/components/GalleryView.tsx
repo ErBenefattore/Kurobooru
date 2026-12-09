@@ -32,6 +32,8 @@ interface GalleryViewProps {
   mobileColumns?: MobileGridColumns;
   onQuickSearch?: (query: string, targetSource?: BoardSource) => void;
   onOpenPoolReader?: (source: BoardSource, poolId: string, postId?: string) => void;
+  onPostImageFailed?: (uid: string) => void;
+  onPrefetchTags?: (post: BoardPost) => void;
 }
 
 const SOURCE_LABEL: Record<BoardSource, string> = {
@@ -69,6 +71,8 @@ export const GalleryView = memo(function GalleryView({
   mobileColumns = 1,
   onQuickSearch,
   onOpenPoolReader,
+  onPostImageFailed,
+  onPrefetchTags,
 }: GalleryViewProps) {
   const [layoutState, setLayoutState] = useState<{
     columnCount: number;
@@ -203,11 +207,20 @@ export const GalleryView = memo(function GalleryView({
                     containerClassName="w-full"
                     className="block h-auto w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
                     onImageClick={() => onOpenLightbox(index)}
-                    onPrefetch={
-                      post.fullUrl !== imageSrc
-                        ? () => prefetchImageUrl(post.fullUrl)
+                    onPrefetch={() => {
+                      if (post.fullUrl !== imageSrc) {
+                        prefetchImageUrl(post.fullUrl);
+                      }
+                      if (post.tagsLoaded === false && onPrefetchTags) {
+                        onPrefetchTags(post);
+                      }
+                    }}
+                    onPermanentError={
+                      onPostImageFailed
+                        ? () => onPostImageFailed(post.uid)
                         : undefined
                     }
+                    hideOnPermanentError={Boolean(onPostImageFailed)}
                     imageAriaLabel={`Open post from ${SOURCE_LABEL[post.source]}: ${post.title}`}
                     overlay={
                       pauseGif ? (

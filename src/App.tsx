@@ -10,11 +10,13 @@ import {
   AlertCircle,
   ArrowUp,
   ChevronDown,
+  Download,
   FolderPlus,
   Heart,
   History,
   KeyRound,
   Loader2,
+  Lock,
   Plus,
   RefreshCw,
   Rss,
@@ -30,11 +32,13 @@ import type {
   BoardAuthMap,
   BoardPost,
   BoardSource,
+  DownloadedPostEntry,
   FavouriteCollection,
   HistoryEntry,
   MediaFilter,
   MinScoreFilter,
   MobileGridColumns,
+  NativeDownloadedFileInfo,
   PostsResponse,
   PostTagsResponse,
   SavedSearch,
@@ -56,7 +60,7 @@ import {
   filterPostsByRatings,
   filterPostsBySiteBlacklists,
   getEffectiveBlacklistForSource,
-  interleavePosts,
+  mixBoardPostsOrganic,
   parseTagQuery,
   removeTagFromQuery,
   serializeRatingFilter,
@@ -92,24 +96,31 @@ import { deduplicatePosts, extractPostMd5 } from './utils/dedup';
 import { buildForYouProfile, rankPostsForYou } from './utils/forYou';
 import {
   buildBackupPayload,
+  buildOfflineVaultPosts,
   checkLatestGithubRelease,
   createCollection,
   deleteCollection,
   downloadPostMedia,
+  formatBytes,
+  listNativeDownloadedFiles,
   loadCollections,
   loadDownloadedMap,
+  loadDownloadedPosts,
   loadHistory,
   loadRecentSearches,
   loadSavedSearches,
   loadSubscriptions,
   parseBackupPayload,
+  recordDownloadedPost,
   recordHistoryEntry,
   recordRecentSearch,
+  removeDownloadedPostEntry,
   removeDownloadedPostMedia,
   removeRecentSearch,
   removeSubscription,
   saveCollections,
   saveDownloadedMap,
+  saveDownloadedPosts,
   saveHistory,
   saveRecentSearches,
   saveSavedSearches,
@@ -118,6 +129,7 @@ import {
   toggleSubscription,
   triggerJsonDownload,
   type GithubReleaseUpdate,
+  type OfflineVaultPost,
 } from './utils/userData';
 import { isAndroidAppEnvironment } from './android/androidApiShim';
 import { AppLockScreen } from './components/AppLockScreen';
@@ -355,18 +367,17 @@ function findPostCardElement(uid: string): HTMLElement | null {
   return null;
 }
 
-function scrollPostIntoView(uid: string): void {
+function scrollPostIntoView(uid: string, keepBodyLocked: boolean): void {
   const el = findPostCardElement(uid);
   if (!el) return;
-  const prevOverflow = document.body.style.overflow;
-  if (prevOverflow === 'hidden') {
+  if (document.body.style.overflow === 'hidden') {
     document.body.style.overflow = '';
   }
   const rect = el.getBoundingClientRect();
   const targetY = Math.max(0, window.scrollY + rect.top - 72);
   window.scrollTo({ top: targetY, behavior: 'auto' });
-  if (prevOverflow === 'hidden') {
-    document.body.style.overflow = prevOverflow;
+  if (keepBodyLocked) {
+    document.body.style.overflow = 'hidden';
   }
 }
 
@@ -458,10 +469,31 @@ export default function App() {
   const [downloadedMap, setDownloadedMap] = useState<Record<string, string>>(loadDownloadedMap);
   const downloadedMapRef = useRef(downloadedMap);
   downloadedMapRef.current = downloadedMap;
-  const downloadedIds = useMemo(
-    () => new Set(Object.keys(downloadedMap)),
-    [downloadedMap]
+  const [downloadedPosts, setDownloadedPosts] = useState<DownloadedPostEntry[]>(loadDownloadedPosts);
+  const downloadedPostsRef = useRef(downloadedPosts);
+  downloadedPostsRef.current = downloadedPosts;
+  const [nativeDownloadedFiles, setNativeDownloadedFiles] = useState<NativeDownloadedFileInfo[]>(
+    listNativeDownloadedFiles
   );
+  const [showDownloadsView, setShowDownloadsView] = useState(false);
+  const [downloadsShuffleSeed, setDownloadsShuffleSeed] = useState(0);
+  const [brokenPostUids, setBrokenPostUids] = useState<Set<string>>(() => new Set());
+  const offlineVaultPosts = useMemo(
+    () =>
+      buildOfflineVaultPosts(
+        downloadedPosts,
+        nativeDownloadedFiles,
+        isAndroidAppEnvironment()
+      ),
+    [downloadedPosts, nativeDownloadedFiles]
+  );
+  const downloadedIds = useMemo(() => {
+    const ids = new Set(Object.keys(downloadedMap));
+    for (const p of offlineVaultPosts) {
+      ids.add(p.uid);
+    }
+    return ids;
+  }, [downloadedMap, offlineVaultPosts]);
   const [showFollowingView, setShowFollowingView] = useState(false);
   const [activeSubscriptionTag, setActiveSubscriptionTag] = useState<string | null>(null);
   const [newSubTag, setNewSubTag] = useState('');
@@ -667,6 +699,11 @@ export default function App() {
   }, [downloadedMap]);
 
   useEffect(() => {
+    const timer = window.setTimeout(() => saveDownloadedPosts(downloadedPosts), 500);
+    return () => window.clearTimeout(timer);
+  }, [downloadedPosts]);
+
+  useEffect(() => {
     const timer = window.setTimeout(() => saveHistory(history), 800);
     return () => window.clearTimeout(timer);
   }, [history]);
@@ -675,10 +712,37 @@ export default function App() {
     const flush = () => {
       saveFavourites(favouritesRef.current);
       saveHistory(historyRef.current);
+      saveDownloadedPosts(downloadedPostsRef.current);
     };
     window.addEventListener('pagehide', flush);
     return () => window.removeEventListener('pagehide', flush);
   }, []);
+
+  const refreshNativeDownloads = useCallback(() => {
+    setNativeDownloadedFiles(listNativeDownloadedFiles());
+  }, []);
+
+  useEffect(() => {
+    window.__kurobooruOnDownloadSaved = (filename, sizeBytes, isPrivate) => {
+      setDownloadedPosts((prev) =>
+        prev.map((entry) =>
+          entry.filename === filename
+            ? { ...entry, sizeBytes, isPrivate }
+            : entry
+        )
+      );
+      setNativeDownloadedFiles(listNativeDownloadedFiles());
+    };
+    return () => {
+      delete window.__kurobooruOnDownloadSaved;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (showDownloadsView) {
+      refreshNativeDownloads();
+    }
+  }, [showDownloadsView, refreshNativeDownloads]);
 
   useEffect(() => {
     window.KurobooruNative?.setHideFromGallery?.(settings.hideDownloadsFromGallery);
@@ -747,7 +811,8 @@ export default function App() {
   hideFromGalleryRef.current = settings.hideDownloadsFromGallery;
 
   const handleToggleDownload = useCallback((post: BoardPost) => {
-    const existing = downloadedMapRef.current[post.uid];
+    const vaultFile = (post as Partial<OfflineVaultPost>).vaultFilename;
+    const existing = downloadedMapRef.current[post.uid] || vaultFile;
     if (existing) {
       removeDownloadedPostMedia(existing);
       setDownloadedMap((prev) => {
@@ -755,12 +820,30 @@ export default function App() {
         delete next[post.uid];
         return next;
       });
+      setDownloadedPosts((prev) => removeDownloadedPostEntry(prev, post.uid));
+      setDownloadedPosts((prev) => removeDownloadedPostEntry(prev, existing));
+      window.setTimeout(() => {
+        setNativeDownloadedFiles(listNativeDownloadedFiles());
+      }, 220);
       triggerHaptic('tap');
       return;
     }
     triggerHaptic('confirm');
-    void downloadPostMedia(post, hideFromGalleryRef.current).then((filename) => {
+    const isPrivate = hideFromGalleryRef.current;
+    void downloadPostMedia(post, isPrivate).then((filename) => {
       setDownloadedMap((prev) => ({ ...prev, [post.uid]: filename }));
+      setDownloadedPosts((prev) =>
+        recordDownloadedPost(prev, post, filename, { isPrivate })
+      );
+    });
+  }, []);
+
+  const handlePostImageFailed = useCallback((uid: string) => {
+    setBrokenPostUids((prev) => {
+      if (prev.has(uid)) return prev;
+      const next = new Set(prev);
+      next.add(uid);
+      return next;
     });
   }, []);
 
@@ -954,7 +1037,7 @@ export default function App() {
                 })
               );
               if (controller.signal.aborted) return null;
-              const merged = interleavePosts(lists);
+              const merged = mixBoardPostsOrganic(lists);
               if (merged.length === 0) return null;
               prefetchPostsMedia(merged, videoQualityRef.current, 24, preferCompactThumbRef.current());
               return { posts: merged, hasMore: anyMore, sourceStatuses: statuses };
@@ -1177,7 +1260,7 @@ export default function App() {
             if (reqId !== requestIdRef.current || controller.signal.aborted) return;
 
             const lists = allBoards.map((b) => boardPostsMap.get(b) || []);
-            const interleaved = interleavePosts(lists);
+            const interleaved = mixBoardPostsOrganic(lists);
 
             if (!hasPaintedInitial) {
               hasPaintedInitial = true;
@@ -1199,6 +1282,27 @@ export default function App() {
             setPosts(nextPosts);
             setSourceStatuses(buildStatuses());
             setHasMore(boardsWithMore.size > 0);
+          };
+
+          const appendPendingBatches: BoardPost[][] = [];
+          let appendFlushTimer: number | null = null;
+          const flushAppendBatches = () => {
+            if (appendFlushTimer !== null) {
+              window.clearTimeout(appendFlushTimer);
+              appendFlushTimer = null;
+            }
+            if (reqId !== requestIdRef.current || controller.signal.aborted) return;
+            if (appendPendingBatches.length === 0) return;
+            const batches = appendPendingBatches.splice(0, appendPendingBatches.length);
+            setPosts((prev) => {
+              const existing = new Set(prev.map((p) => p.uid));
+              const lastSrc = prev.length > 0 ? prev[prev.length - 1].source : null;
+              const mixed = mixBoardPostsOrganic(batches, lastSrc).filter(
+                (p) => !existing.has(p.uid)
+              );
+              return mixed.length > 0 ? [...prev, ...mixed] : prev;
+            });
+            setSourceStatuses(buildStatuses());
           };
 
           await Promise.all(
@@ -1243,13 +1347,13 @@ export default function App() {
 
                 if (append) {
                   if (boardPosts.length > 0) {
-                    setPosts((prev) => {
-                      const existing = new Set(prev.map((p) => p.uid));
-                      const fresh = boardPosts.filter((p) => !existing.has(p.uid));
-                      return fresh.length > 0 ? [...prev, ...fresh] : prev;
-                    });
+                    appendPendingBatches.push(boardPosts);
+                    if (appendFlushTimer === null) {
+                      appendFlushTimer = window.setTimeout(flushAppendBatches, 180);
+                    }
+                  } else {
+                    setSourceStatuses(buildStatuses());
                   }
-                  setSourceStatuses(buildStatuses());
                 } else {
                   if (!hasPaintedInitial) {
                     if (boardPosts.length > 0 && paintTimer === null) {
@@ -1288,11 +1392,19 @@ export default function App() {
             window.clearTimeout(paintTimer);
             paintTimer = null;
           }
+          if (appendFlushTimer !== null) {
+            window.clearTimeout(appendFlushTimer);
+            appendFlushTimer = null;
+          }
           if (reqId !== requestIdRef.current || controller.signal.aborted) return;
+
+          if (append) {
+            flushAppendBatches();
+          }
 
           const finalStatuses = buildStatuses();
           const finalLists = allBoards.map((b) => boardPostsMap.get(b) || []);
-          const finalInterleaved = interleavePosts(finalLists);
+          const finalInterleaved = mixBoardPostsOrganic(finalLists);
 
           if (!append) {
             if (!hasPaintedInitial) {
@@ -1652,7 +1764,7 @@ export default function App() {
         const collected: BoardPost[][] = [];
         const flushForYou = () => {
           if (controller.signal.aborted) return;
-          const combined = interleavePosts(collected);
+          const combined = mixBoardPostsOrganic(collected);
           const ranked = rankPostsForYou(combined, profile, seenUids);
           setForYouPosts(ranked);
           if (ranked.length > 0) {
@@ -1754,6 +1866,9 @@ export default function App() {
       if (opts.allowDedup && settings.deduplicateCrossBoard) {
         list = deduplicatePosts(list);
       }
+      if (brokenPostUids.size > 0) {
+        list = list.filter((p) => !brokenPostUids.has(p.uid));
+      }
       if (opts.allowHideSeen && settings.hideSeenPosts && seenSnapshot.uids.size > 0) {
         list = list.filter((p) => {
           if (seenSnapshot.uids.has(p.uid)) return false;
@@ -1774,6 +1889,7 @@ export default function App() {
       effectiveTokens,
       matchesMediaAndScore,
       seenSnapshot,
+      brokenPostUids,
     ]
   );
 
@@ -1795,13 +1911,37 @@ export default function App() {
   );
 
   const displayedPosts = useMemo(() => {
+    if (showDownloadsView) {
+      const vaultFiltered = filterFavourites(
+        offlineVaultPosts.map((p) => ({ ...p, favouritedAt: p.vaultDownloadedAt })),
+        activeSource,
+        activeQuery,
+        null
+      ).filter(matchesMediaAndScore);
+      if (downloadsShuffleSeed === 0 || vaultFiltered.length <= 1) {
+        return vaultFiltered;
+      }
+      const copy = [...vaultFiltered];
+      let s = (downloadsShuffleSeed * 2654435761) >>> 0;
+      for (let i = copy.length - 1; i > 0; i--) {
+        s = (Math.imul(s ^ (s >>> 15), 2246822519) + 1) >>> 0;
+        const j = s % (i + 1);
+        const tmp = copy[i];
+        copy[i] = copy[j];
+        copy[j] = tmp;
+      }
+      return copy;
+    }
+
     if (showHistoryView) {
       return filterFavourites(
         history.map((h) => ({ ...h.post, favouritedAt: h.viewedAt })),
         activeSource,
         activeQuery,
         null
-      ).filter(matchesMediaAndScore);
+      )
+        .filter(matchesMediaAndScore)
+        .filter((p) => !brokenPostUids.has(p.uid));
     }
 
     if (showFavouritesView) {
@@ -1841,8 +1981,12 @@ export default function App() {
 
     return visiblePosts;
   }, [
+    showDownloadsView,
+    offlineVaultPosts,
+    downloadsShuffleSeed,
     showHistoryView,
     history,
+    brokenPostUids,
     showFavouritesView,
     showFollowingView,
     showForYouView,
@@ -1860,6 +2004,7 @@ export default function App() {
 
   const handleLoadMore = useCallback(() => {
     if (
+      showDownloadsView ||
       showFavouritesView ||
       showHistoryView ||
       showForYouView ||
@@ -1880,6 +2025,7 @@ export default function App() {
       true
     );
   }, [
+    showDownloadsView,
     showFavouritesView,
     showHistoryView,
     showForYouView,
@@ -1898,7 +2044,7 @@ export default function App() {
 
   useEffect(() => {
     const node = sentinelRef.current;
-    if (!node || settingsOpen || showFavouritesView) return;
+    if (!node || settingsOpen || showFavouritesView || showDownloadsView) return;
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries[0]?.isIntersecting) {
@@ -1909,7 +2055,17 @@ export default function App() {
     );
     observer.observe(node);
     return () => observer.disconnect();
-  }, [handleLoadMore, settingsOpen, showFavouritesView]);
+  }, [handleLoadMore, settingsOpen, showFavouritesView, showDownloadsView]);
+
+  const stickySearchOpenRef = useRef(stickySearchOpen);
+  stickySearchOpenRef.current = stickySearchOpen;
+  const stickySearchOpenedScrollYRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (stickySearchOpen) {
+      stickySearchOpenedScrollYRef.current = window.scrollY;
+    }
+  }, [stickySearchOpen]);
 
   useEffect(() => {
     let rafId: number | null = null;
@@ -1923,6 +2079,14 @@ export default function App() {
         setIsScrolledPastSearch(past);
         if (!past) {
           setStickySearchOpen(false);
+        } else if (
+          stickySearchOpenRef.current &&
+          Math.abs(y - stickySearchOpenedScrollYRef.current) > 45
+        ) {
+          setStickySearchOpen(false);
+          if (document.activeElement instanceof HTMLInputElement) {
+            document.activeElement.blur();
+          }
         }
       });
     };
@@ -2134,6 +2298,56 @@ export default function App() {
     }
   }, [activeQuery, posts, isLoading]);
 
+  // Centralized single-owner scroll lock: eliminates ALL nested/overlapping prevOverflow races
+  // across LightboxModal, PoolReaderModal, and ReelsView that could permanently freeze scrolling!
+  const hasActiveLightbox =
+    lightboxIndex !== null &&
+    lightboxIndex >= 0 &&
+    lightboxIndex < displayedPosts.length;
+  const hasActivePoolReader = poolReaderTarget !== null;
+  const hasActiveReels = viewMode === 'reels' && displayedPosts.length > 0;
+  const isOverlayOpen =
+    !settingsOpen &&
+    !isLocked &&
+    (hasActiveLightbox || hasActivePoolReader || hasActiveReels);
+  const isOverlayOpenRef = useRef(isOverlayOpen);
+  isOverlayOpenRef.current = isOverlayOpen;
+
+  useEffect(() => {
+    if (lightboxIndex !== null && displayedPosts.length === 0) {
+      setLightboxIndex(null);
+      setLightboxTagsOpen(false);
+    } else if (lightboxIndex !== null && lightboxIndex >= displayedPosts.length) {
+      setLightboxIndex(Math.max(0, displayedPosts.length - 1));
+    }
+  }, [lightboxIndex, displayedPosts.length]);
+
+  useEffect(() => {
+    if (isOverlayOpen) {
+      document.body.style.overflow = 'hidden';
+      document.documentElement.classList.add('kuro-hide-scrollbar');
+      document.body.classList.add('kuro-hide-scrollbar');
+      window.KurobooruNative?.setScrollbarsVisible?.(false);
+    } else {
+      document.body.style.overflow = '';
+      document.body.style.overflowY = '';
+      document.documentElement.style.overflow = '';
+      document.documentElement.style.overflowY = '';
+      document.documentElement.classList.remove('kuro-hide-scrollbar');
+      document.body.classList.remove('kuro-hide-scrollbar');
+      window.KurobooruNative?.setScrollbarsVisible?.(true);
+    }
+    return () => {
+      document.body.style.overflow = '';
+      document.body.style.overflowY = '';
+      document.documentElement.style.overflow = '';
+      document.documentElement.style.overflowY = '';
+      document.documentElement.classList.remove('kuro-hide-scrollbar');
+      document.body.classList.remove('kuro-hide-scrollbar');
+      window.KurobooruNative?.setScrollbarsVisible?.(true);
+    };
+  }, [isOverlayOpen]);
+
   // Sync feed/gallery scroll position live while navigating in fullscreen so exiting is seamless
   useLayoutEffect(() => {
     if (lightboxIndex !== null) {
@@ -2147,7 +2361,7 @@ export default function App() {
       track.currentUid = uid;
       if (uid && track.openedIndex !== null && lightboxIndex !== track.openedIndex) {
         const timer = window.setTimeout(() => {
-          scrollPostIntoView(uid);
+          scrollPostIntoView(uid, isOverlayOpenRef.current);
         }, 120);
         return () => window.clearTimeout(timer);
       }
@@ -2190,6 +2404,7 @@ export default function App() {
     tagMenu,
     stickySearchOpen,
     settingsOpen,
+    showDownloadsView,
     showHistoryView,
     showFavouritesView,
     showFollowingView,
@@ -2204,6 +2419,7 @@ export default function App() {
     tagMenu,
     stickySearchOpen,
     settingsOpen,
+    showDownloadsView,
     showHistoryView,
     showFavouritesView,
     showFollowingView,
@@ -2240,6 +2456,10 @@ export default function App() {
       }
       if (st.settingsOpen) {
         setSettingsOpen(false);
+        return true;
+      }
+      if (st.showDownloadsView) {
+        setShowDownloadsView(false);
         return true;
       }
       if (st.showHistoryView) {
@@ -2282,8 +2502,11 @@ export default function App() {
     setTagMenu(null);
   };
 
+  const hydratingUidsRef = useRef<Set<string>>(new Set());
+
   const hydratePostTags = useCallback(async (post: BoardPost) => {
-    if (post.tagsLoaded) return;
+    if (post.tagsLoaded || hydratingUidsRef.current.has(post.uid)) return;
+    hydratingUidsRef.current.add(post.uid);
 
     setLoadingTagPosts((prev) => {
       if (prev.has(post.uid)) return prev;
@@ -2304,23 +2527,29 @@ export default function App() {
       });
       if (!res.ok) return;
       const data = (await res.json()) as PostTagsResponse;
-      const applyHydrated = <T extends BoardPost>(list: T[]): T[] =>
-        list.map((p) =>
-          p.uid === post.uid
-            ? {
-                ...p,
-                tags: data.tags.length > 0 ? data.tags : p.tags,
-                categorizedTags: data.categorizedTags,
-                author: data.author || p.author,
-                tagsLoaded: true,
-              }
-            : p
-        );
+      const applyHydrated = <T extends BoardPost>(list: T[]): T[] => {
+        let changed = false;
+        const mapped = list.map((p) => {
+          if (p.uid !== post.uid) return p;
+          changed = true;
+          return {
+            ...p,
+            tags: data.tags.length > 0 ? data.tags : p.tags,
+            categorizedTags: data.categorizedTags,
+            author: data.author || p.author,
+            tagsLoaded: true,
+          };
+        });
+        return changed ? mapped : list;
+      };
       setPosts(applyHydrated);
       setFavourites(applyHydrated);
+      setFollowingPosts(applyHydrated);
+      setForYouPosts(applyHydrated);
     } catch {
       // Leave existing tags intact
     } finally {
+      hydratingUidsRef.current.delete(post.uid);
       setLoadingTagPosts((prev) => {
         if (!prev.has(post.uid)) return prev;
         const next = new Set(prev);
@@ -2329,6 +2558,72 @@ export default function App() {
       });
     }
   }, []);
+
+  // Silently categorize visible un-hydrated posts in the background so opening any tag drawer
+  // shows neatly sorted Artists / Series / Characters / General / Meta immediately.
+  useEffect(() => {
+    if (displayedPosts.length === 0 || showDownloadsView) return;
+    const candidates = displayedPosts
+      .slice(0, 14)
+      .filter((p) => p.tagsLoaded === false && !hydratingUidsRef.current.has(p.uid));
+    if (candidates.length === 0) return;
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        const CONCURRENCY = 2;
+        for (let i = 0; i < candidates.length; i += CONCURRENCY) {
+          if (cancelled) return;
+          const batch = candidates.slice(i, i + CONCURRENCY);
+          await Promise.all(batch.map((p) => hydratePostTags(p)));
+        }
+      })();
+    }, 650);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [displayedPosts, showDownloadsView, hydratePostTags]);
+
+  // Build an instant 0ms local tag pool from loaded posts, favourites, subscriptions & recent searches
+  const localTagPool = useMemo(() => {
+    const counts = new Map<string, number>();
+    const bump = (raw: string, weight: number) => {
+      const clean = raw.trim().toLowerCase().replace(/\s+/g, '_');
+      if (!clean || clean.length < 2 || clean.includes(':')) return;
+      counts.set(clean, (counts.get(clean) || 0) + weight);
+    };
+    for (const s of subscriptions) bump(s.tag, 6);
+    for (const q of recentSearches) {
+      for (const tok of parseTagQuery(q)) {
+        if (!tok.excluded) bump(tok.tag, 5);
+      }
+    }
+    const sourceFilteredPosts =
+      activeSource === 'all'
+        ? displayedPosts
+        : displayedPosts.filter((p) => p.source === activeSource);
+    for (let i = 0; i < Math.min(sourceFilteredPosts.length, 40); i++) {
+      const p = sourceFilteredPosts[i];
+      if (p.author) bump(p.author, 3);
+      for (let j = 0; j < Math.min(p.tags.length, 25); j++) {
+        bump(p.tags[j], 1);
+      }
+    }
+    for (let i = 0; i < Math.min(favourites.length, 40); i++) {
+      const f = favourites[i];
+      if (activeSource !== 'all' && f.source !== activeSource) continue;
+      if (f.author) bump(f.author, 2);
+      for (let j = 0; j < Math.min(f.tags.length, 15); j++) {
+        bump(f.tags[j], 1);
+      }
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 400)
+      .map(([tag]) => tag);
+  }, [displayedPosts, favourites, subscriptions, recentSearches, activeSource]);
 
   const handleTogglePostTags = useCallback(
     (post: BoardPost) => {
@@ -2460,11 +2755,26 @@ export default function App() {
     []
   );
 
+  const handleCloseLightbox = useCallback(() => {
+    setLightboxTagsOpen(false);
+    setLightboxIndex(null);
+    setTagMenu(null);
+  }, []);
+
+  const handleNavigateLightbox = useCallback((nextIdx: number) => {
+    const list = viewSnapshotRef.current.displayedPosts;
+    lightboxTrackRef.current.currentIndex = nextIdx;
+    lightboxTrackRef.current.currentUid = list[nextIdx]?.uid ?? null;
+    setLightboxIndex(nextIdx);
+    setTagMenu(null);
+  }, []);
+
   const handleQuickSearch = useCallback(
     (query: string, targetSource?: BoardSource) => {
       if (targetSource) {
         setActiveSource(targetSource);
       }
+      setShowDownloadsView(false);
       setShowFavouritesView(false);
       setShowFollowingView(false);
       setShowForYouView(false);
@@ -2483,12 +2793,13 @@ export default function App() {
       recentSearches,
       subscriptions,
       history,
+      downloadedPosts,
     });
     triggerJsonDownload(
       `kurobooru-backup-${new Date().toISOString().slice(0, 10)}.json`,
       payload
     );
-  }, [settings, favourites, collections, savedSearches, recentSearches, subscriptions, history]);
+  }, [settings, favourites, collections, savedSearches, recentSearches, subscriptions, history, downloadedPosts]);
 
   const handleImportBackup = useCallback((rawJson: string): boolean => {
     const parsed = parseBackupPayload(rawJson);
@@ -2513,6 +2824,9 @@ export default function App() {
     }
     if (parsed.history) {
       setHistory(parsed.history);
+    }
+    if (parsed.downloadedPosts) {
+      setDownloadedPosts(parsed.downloadedPosts);
     }
     return true;
   }, []);
@@ -2551,26 +2865,40 @@ export default function App() {
         onOpenHistory={() => {
           setSettingsOpen(false);
           setShowHistoryView(true);
+          setShowDownloadsView(false);
           setShowFavouritesView(false);
           setShowFollowingView(false);
           setShowForYouView(false);
           window.scrollTo({ top: 0, behavior: 'auto' });
         }}
         onClearHistory={() => setHistory([])}
+        downloadsCount={offlineVaultPosts.length}
+        onOpenDownloads={() => {
+          setSettingsOpen(false);
+          setShowDownloadsView(true);
+          setShowHistoryView(false);
+          setShowFavouritesView(false);
+          setShowFollowingView(false);
+          setShowForYouView(false);
+          refreshNativeDownloads();
+          window.scrollTo({ top: 0, behavior: 'auto' });
+        }}
         favourites={favourites}
         onReplaceFavourites={setFavourites}
       />
     );
   }
 
-  const isOverlayOpen =
-    lightboxIndex !== null || poolReaderTarget !== null || viewMode === 'reels';
   const activeSourceFailure =
     activeSource !== 'all'
       ? sourceStatuses.find((s) => s.source === activeSource && !s.ok)
       : sourceStatuses.length > 0 && sourceStatuses.every((s) => !s.ok)
         ? sourceStatuses[0]
         : null;
+  const totalVaultBytes = offlineVaultPosts.reduce(
+    (sum, p) => sum + (p.vaultSizeBytes || 0),
+    0
+  );
 
   return (
     <div className="min-h-screen overflow-x-clip bg-md-surface text-md-on-surface">
@@ -2598,6 +2926,7 @@ export default function App() {
             setShowFavouritesView((prev) => {
               const next = !prev;
               if (next) {
+                setShowDownloadsView(false);
                 setShowFollowingView(false);
                 setShowForYouView(false);
                 setShowHistoryView(false);
@@ -2614,6 +2943,7 @@ export default function App() {
             setShowFollowingView((prev) => {
               const next = !prev;
               if (next) {
+                setShowDownloadsView(false);
                 setShowFavouritesView(false);
                 setShowForYouView(false);
                 setShowHistoryView(false);
@@ -2629,6 +2959,7 @@ export default function App() {
             setShowForYouView((prev) => {
               const next = !prev;
               if (next) {
+                setShowDownloadsView(false);
                 setShowFavouritesView(false);
                 setShowFollowingView(false);
                 setShowHistoryView(false);
@@ -2643,6 +2974,7 @@ export default function App() {
           historyCount={history.length}
           onOpenHistory={() => {
             setShowHistoryView(true);
+            setShowDownloadsView(false);
             setShowFavouritesView(false);
             setShowFollowingView(false);
             setShowForYouView(false);
@@ -2650,7 +2982,21 @@ export default function App() {
             setTagMenu(null);
             setStickySearchOpen(false);
           }}
+          showDownloads={showDownloadsView}
+          downloadsCount={offlineVaultPosts.length}
+          onOpenDownloads={() => {
+            setShowDownloadsView(true);
+            setShowHistoryView(false);
+            setShowFavouritesView(false);
+            setShowFollowingView(false);
+            setShowForYouView(false);
+            setLightboxIndex(null);
+            setTagMenu(null);
+            setStickySearchOpen(false);
+            refreshNativeDownloads();
+          }}
           onExitSpecialViews={() => {
+            setShowDownloadsView(false);
             setShowHistoryView(false);
             setShowFavouritesView(false);
             setShowFollowingView(false);
@@ -2737,6 +3083,7 @@ export default function App() {
           onToggleSubscribe={(q) =>
             setSubscriptions((prev) => toggleSubscription(prev, q))
           }
+          localTagPool={localTagPool}
         />
 
         {updateInfo && !updateBannerDismissed && (
@@ -2796,6 +3143,78 @@ export default function App() {
                   />
                 </div>
               )}
+            </div>
+          </div>
+        )}
+
+        {showDownloadsView && (
+          <div className="mx-auto mt-3 flex max-w-[1440px] flex-wrap items-center justify-between gap-2 px-3 sm:px-6">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-md-on-surface-variant">
+              <span className="inline-flex h-8 items-center gap-1.5 rounded-full bg-emerald-500/15 px-3 font-semibold text-emerald-200">
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Downloads Vault ({offlineVaultPosts.length})</span>
+              </span>
+              {totalVaultBytes > 0 && (
+                <span className="rounded-full bg-md-surface-low px-2.5 py-1 font-mono text-[11px] text-md-on-surface-variant">
+                  {formatBytes(totalVaultBytes)}
+                </span>
+              )}
+              {settings.hideDownloadsFromGallery && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-md-surface-high px-2.5 py-1 text-[11px] text-md-primary">
+                  <Lock className="h-3 w-3" aria-hidden="true" />
+                  <span>Private (.nomedia)</span>
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5">
+              {offlineVaultPosts.length > 1 && (
+                <div className="inline-flex items-center">
+                  <button
+                    type="button"
+                    onClick={() => setDownloadsShuffleSeed((s) => s + 1)}
+                    className={`inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium transition-colors ${
+                      downloadsShuffleSeed > 0
+                        ? 'rounded-l-full bg-md-primary-container text-md-on-primary-container'
+                        : 'rounded-full bg-md-surface-high text-md-on-surface hover:bg-md-surface-highest'
+                    }`}
+                  >
+                    <Shuffle className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Shuffle</span>
+                  </button>
+                  {downloadsShuffleSeed > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setDownloadsShuffleSeed(0)}
+                      aria-label="Reset downloads order"
+                      className="flex h-8 w-7 items-center justify-center rounded-r-full bg-md-primary-container/80 text-md-on-primary-container hover:bg-md-error-container hover:text-md-on-error-container"
+                    >
+                      <X className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+              )}
+              {isAndroidAppEnvironment() && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic('tap');
+                    refreshNativeDownloads();
+                  }}
+                  aria-label="Rescan device downloads"
+                  className="inline-flex h-8 items-center gap-1 rounded-full bg-md-surface-high px-3 text-xs font-medium text-md-on-surface hover:bg-md-surface-highest"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">Rescan</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowDownloadsView(false)}
+                className="inline-flex h-8 items-center gap-1 rounded-full bg-md-primary-container px-3 text-xs font-semibold text-md-on-primary-container"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Done</span>
+              </button>
             </div>
           </div>
         )}
@@ -3143,7 +3562,8 @@ export default function App() {
         )}
 
         <main className="min-h-[65vh] pb-20">
-          {!showFavouritesView &&
+          {!showDownloadsView &&
+            !showFavouritesView &&
             !showHistoryView &&
             (isLoading || (showForYouView && isForYouLoading)) &&
             displayedPosts.length === 0 && (
@@ -3161,7 +3581,8 @@ export default function App() {
             </div>
           )}
 
-          {!showFavouritesView &&
+          {!showDownloadsView &&
+            !showFavouritesView &&
             !showHistoryView &&
             !showForYouView &&
             !isLoading &&
@@ -3203,6 +3624,42 @@ export default function App() {
                 </div>
               </div>
             )}
+
+          {showDownloadsView && displayedPosts.length === 0 && (
+            <div className="mx-auto flex max-w-md flex-col items-center justify-center px-6 py-20 text-center">
+              <div className="flex h-14 w-14 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-300">
+                <Download className="h-6 w-6" aria-hidden="true" />
+              </div>
+              <h1 className="font-display mt-4 text-lg font-semibold text-md-on-surface">
+                {offlineVaultPosts.length === 0
+                  ? 'Your Downloads Vault is empty'
+                  : 'No matching downloads'}
+              </h1>
+              <p className="mt-1.5 text-sm text-md-on-surface-variant">
+                {offlineVaultPosts.length === 0
+                  ? 'Tap the download icon on any image or video to save it here for instant offline browsing — even when hidden from your phone Gallery.'
+                  : 'Try clearing your search filter or switching to All Sites.'}
+              </p>
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+                {activeQuery && (
+                  <button
+                    type="button"
+                    onClick={handleClearSearch}
+                    className="rounded-full border border-md-outline-variant bg-md-surface-container px-5 py-2 text-sm font-medium text-md-on-surface hover:bg-md-surface-high"
+                  >
+                    Clear filter
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowDownloadsView(false)}
+                  className="rounded-full bg-md-primary px-5 py-2 text-sm font-semibold text-md-on-primary hover:bg-md-primary-hover"
+                >
+                  Browse posts
+                </button>
+              </div>
+            </div>
+          )}
 
           {showHistoryView && displayedPosts.length === 0 && (
             <div className="mx-auto flex max-w-md flex-col items-center justify-center px-6 py-20 text-center">
@@ -3285,7 +3742,8 @@ export default function App() {
             </div>
           )}
 
-          {!showFavouritesView &&
+          {!showDownloadsView &&
+            !showFavouritesView &&
             !showHistoryView &&
             !showForYouView &&
             !showFollowingView &&
@@ -3352,6 +3810,12 @@ export default function App() {
                       initialPostId: postId,
                     })
                   }
+                  onPostImageFailed={
+                    !showFavouritesView && !showDownloadsView
+                      ? handlePostImageFailed
+                      : undefined
+                  }
+                  onPrefetchTags={hydratePostTags}
                 />
               ) : (
                 <FeedView
@@ -3379,10 +3843,17 @@ export default function App() {
                   }
                   downloadedIds={downloadedIds}
                   onToggleDownload={handleToggleDownload}
+                  onPostImageFailed={
+                    !showFavouritesView && !showDownloadsView
+                      ? handlePostImageFailed
+                      : undefined
+                  }
+                  onPrefetchTags={hydratePostTags}
                 />
               )}
 
-              {!showFavouritesView &&
+              {!showDownloadsView &&
+                !showFavouritesView &&
                 !showHistoryView &&
                 !showForYouView &&
                 !showFollowingView && (
@@ -3441,6 +3912,7 @@ export default function App() {
           defaultVideoQuality={settings.videoQuality}
           hasMore={
             hasMore &&
+            !showDownloadsView &&
             !showFavouritesView &&
             !showHistoryView &&
             !showForYouView &&
@@ -3473,6 +3945,11 @@ export default function App() {
               initialPostId: postId,
             })
           }
+          onPostImageFailed={
+            !showFavouritesView && !showDownloadsView
+              ? handlePostImageFailed
+              : undefined
+          }
           onRecordView={handleRecordView}
           onExitReels={() => setViewMode(lastStandardViewMode)}
         />
@@ -3485,6 +3962,7 @@ export default function App() {
         defaultVideoQuality={settings.videoQuality}
         hasMore={
           hasMore &&
+          !showDownloadsView &&
           !showFavouritesView &&
           !showHistoryView &&
           !showForYouView &&
@@ -3493,18 +3971,8 @@ export default function App() {
         isLoadingMore={isLoadingMore}
         onLoadMore={handleLoadMore}
         onToggleFavourite={handleToggleFavourite}
-        onClose={() => {
-          setLightboxTagsOpen(false);
-          setLightboxIndex(null);
-          setTagMenu(null);
-        }}
-        onNavigate={(nextIdx) => {
-          lightboxTrackRef.current.currentIndex = nextIdx;
-          lightboxTrackRef.current.currentUid =
-            displayedPosts[nextIdx]?.uid ?? null;
-          setLightboxIndex(nextIdx);
-          setTagMenu(null);
-        }}
+        onClose={handleCloseLightbox}
+        onNavigate={handleNavigateLightbox}
         onTagClick={handleTagClick}
         onHydratePostTags={hydratePostTags}
         onSearchQuery={handleQuickSearch}

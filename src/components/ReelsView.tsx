@@ -48,6 +48,7 @@ interface ReelsViewProps {
   onQuickSearch: (query: string, targetSource?: BoardSource) => void;
   onOpenLightbox: (index: number) => void;
   onOpenPoolReader?: (source: BoardSource, poolId: string, postId?: string) => void;
+  onPostImageFailed?: (uid: string) => void;
   onRecordView?: (post: BoardPost) => void;
   onExitReels: () => void;
 }
@@ -81,6 +82,7 @@ export function ReelsView({
   onQuickSearch,
   onOpenLightbox,
   onOpenPoolReader,
+  onPostImageFailed,
   onRecordView,
   onExitReels,
 }: ReelsViewProps) {
@@ -100,18 +102,10 @@ export function ReelsView({
     }
   }, [posts.length, activeIndex]);
 
-  // Lock background page scroll & hide all OS/WebView scrollbars while in Reels
+  // Body scroll lock & native scrollbar visibility are centrally managed by App.tsx;
+  // clean up local RAF/tap timers on unmount.
   useEffect(() => {
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    document.documentElement.classList.add('kuro-hide-scrollbar');
-    document.body.classList.add('kuro-hide-scrollbar');
-    window.KurobooruNative?.setScrollbarsVisible?.(false);
     return () => {
-      document.body.style.overflow = prevOverflow;
-      document.documentElement.classList.remove('kuro-hide-scrollbar');
-      document.body.classList.remove('kuro-hide-scrollbar');
-      window.KurobooruNative?.setScrollbarsVisible?.(true);
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
       if (tapTimerRef.current !== null) window.clearTimeout(tapTimerRef.current);
     };
@@ -143,12 +137,20 @@ export function ReelsView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activePostUid]);
 
-  // Hydrate tags when drawer opens
+  // Proactively hydrate tag categories for active & upcoming slides before user opens tag drawer
   useEffect(() => {
-    if (tagsOpen && activePost && !activePost.tagsLoaded && onHydratePostTags) {
+    if (!onHydratePostTags) return;
+    if (activePost && activePost.tagsLoaded === false) {
       onHydratePostTags(activePost);
     }
-  }, [tagsOpen, activePost, onHydratePostTags]);
+    const nextPost = posts[activeIndex + 1];
+    if (nextPost && nextPost.tagsLoaded === false) {
+      const timer = window.setTimeout(() => {
+        onHydratePostTags(nextPost);
+      }, 220);
+      return () => window.clearTimeout(timer);
+    }
+  }, [activePost, activeIndex, posts, onHydratePostTags]);
 
   // Aggressive lookahead: preload next 5 fast previews + warm next 2 videos immediately
   useEffect(() => {
@@ -333,6 +335,12 @@ export function ReelsView({
                     loadingMinHeightClass=""
                     containerClassName="bg-transparent"
                     className="max-h-[100dvh] max-w-full object-contain select-none"
+                    onPermanentError={
+                      onPostImageFailed
+                        ? () => onPostImageFailed(post.uid)
+                        : undefined
+                    }
+                    hideOnPermanentError={Boolean(onPostImageFailed)}
                   />
                 )
               ) : (

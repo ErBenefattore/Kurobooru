@@ -86,12 +86,16 @@ export function toShardedProxyUrl(
 
 export function toShardedImageProxyUrl(url?: string | null): string {
   if (!url) return '';
-  return url.startsWith('/api/image?') ? toShardedProxyUrl(url, 'image') : url;
+  return url.startsWith('/api/image?') || url.startsWith('/api/local-media?')
+    ? toShardedProxyUrl(url, 'image')
+    : url;
 }
 
 export function toShardedVideoProxyUrl(url?: string | null): string {
   if (!url) return '';
-  return url.startsWith('/api/video?') ? toShardedProxyUrl(url, 'video') : url;
+  return url.startsWith('/api/video?') || url.startsWith('/api/local-media?')
+    ? toShardedProxyUrl(url, 'video')
+    : url;
 }
 
 export function toShardedApiProxyUrl(

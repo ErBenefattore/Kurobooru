@@ -1,5 +1,5 @@
 import type { MouseEvent } from 'react';
-import { Loader2, Search } from 'lucide-react';
+import { Search } from 'lucide-react';
 import type { BoardPost, CategorizedTags } from '../types/post';
 
 interface CategorizedTagListProps {
@@ -78,22 +78,43 @@ export function CategorizedTagList({
 
   if (isLoading && post.tags.length === 0) {
     return (
-      <div className="flex items-center gap-2 py-2 text-xs text-md-on-surface-variant">
-        <Loader2
-          className="h-3.5 w-3.5 animate-spin text-md-primary"
-          aria-hidden="true"
-        />
-        <span>Loading categorized tags…</span>
+      <div className="flex flex-wrap gap-1.5 py-1" aria-label="Loading tags">
+        {Array.from({ length: 8 }).map((_, i) => (
+          <span
+            key={i}
+            className="m3-skeleton h-5 rounded-full"
+            style={{ width: `${48 + (i % 4) * 18}px` }}
+          />
+        ))}
       </div>
     );
   }
 
-  const categorized: CategorizedTags = post.categorizedTags || {
+  const rawCategorized: CategorizedTags = post.categorizedTags || {
     artists: [],
     copyrights: [],
     characters: [],
     general: post.tags,
     meta: [],
+  };
+
+  // Sort tags neatly within each category (searched matches first, then alphabetical)
+  const sortSectionTags = (tags: string[]): string[] => {
+    if (tags.length <= 1) return tags;
+    return [...tags].sort((a, b) => {
+      const am = isTagHighlighted(a, highlightedTags) ? 0 : 1;
+      const bm = isTagHighlighted(b, highlightedTags) ? 0 : 1;
+      if (am !== bm) return am - bm;
+      return a.localeCompare(b);
+    });
+  };
+
+  const categorized: CategorizedTags = {
+    artists: sortSectionTags(rawCategorized.artists),
+    copyrights: sortSectionTags(rawCategorized.copyrights),
+    characters: sortSectionTags(rawCategorized.characters),
+    general: sortSectionTags(rawCategorized.general),
+    meta: sortSectionTags(rawCategorized.meta),
   };
 
   const nonEmptySections = SECTIONS.filter(
@@ -115,16 +136,6 @@ export function CategorizedTagList({
         compact ? 'max-h-64 overflow-y-auto pr-0.5' : ''
       }`}
     >
-      {isLoading && (
-        <div className="flex items-center gap-1.5 text-[11px] text-md-on-surface-variant">
-          <Loader2
-            className="h-3 w-3 animate-spin text-md-primary"
-            aria-hidden="true"
-          />
-          <span>Organizing categories…</span>
-        </div>
-      )}
-
       {nonEmptySections.map((section) => {
         const items = categorized[section.key];
         return (

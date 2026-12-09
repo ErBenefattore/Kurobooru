@@ -349,6 +349,125 @@ export function interleavePosts(groups: BoardPost[][]): BoardPost[] {
   return result;
 }
 
+/**
+ * Organically mixes posts across multiple boards:
+ * - Preserves each board's internal sort order (newest/highest-score first)
+ * - Avoids mechanical 1-per-board round-robin by varying board order and allowing occasional pairs
+ * - Caps consecutive posts from the same board at 2 (as long as another board has posts)
+ * - Weights selection by remaining queue size so larger boards drain evenly and never dump 10+ in a row at the tail
+ */
+export function mixBoardPostsOrganic(
+  groups: BoardPost[][],
+  initialLastSource: BoardSource | null = null
+): BoardPost[] {
+  const seen = new Set<string>();
+  const buckets = new Map<BoardSource, BoardPost[]>();
+
+  for (const group of groups) {
+    for (const post of group) {
+      if (!post || seen.has(post.uid)) continue;
+      seen.add(post.uid);
+      let list = buckets.get(post.source);
+      if (!list) {
+        list = [];
+        buckets.set(post.source, list);
+      }
+      list.push(post);
+    }
+  }
+
+  const queues = Array.from(buckets.entries()).map(([source, posts]) => ({
+    source,
+    posts,
+    cursor: 0,
+  }));
+
+  if (queues.length === 0) return [];
+  if (queues.length === 1) return queues[0].posts;
+
+  // Deterministic PRNG seeded from the first UIDs so progressive coalescing stays stable
+  let seed = 2166136261;
+  for (const q of queues) {
+    const key = q.posts[0]?.uid || q.source;
+    for (let i = 0; i < key.length; i++) {
+      seed ^= key.charCodeAt(i);
+      seed = Math.imul(seed, 16777619);
+    }
+  }
+  const nextRand = (): number => {
+    seed = (Math.imul(seed ^ (seed >>> 15), 2246822519) + 0x9e3779b9) >>> 0;
+    return seed / 4294967296;
+  };
+
+  const result: BoardPost[] = [];
+  let lastSource: BoardSource | null = initialLastSource;
+  let runLength = initialLastSource ? 1 : 0;
+
+  while (true) {
+    const active = queues.filter((q) => q.cursor < q.posts.length);
+    if (active.length === 0) break;
+
+    if (active.length === 1) {
+      const sole = active[0];
+      while (sole.cursor < sole.posts.length) {
+        result.push(sole.posts[sole.cursor++]);
+      }
+      break;
+    }
+
+    const lastBucket = lastSource
+      ? active.find((q) => q.source === lastSource)
+      : undefined;
+    const otherBuckets = active.filter((q) => q.source !== lastSource);
+
+    let chosen = otherBuckets[0];
+
+    // Allow a natural 2-post mini-cluster ~26% of the time (more if this board has much more remaining)
+    // while strictly capping runs at 2 whenever another board still has posts
+    if (lastBucket && runLength === 1 && otherBuckets.length > 0) {
+      const lastRem = lastBucket.posts.length - lastBucket.cursor;
+      const avgOtherRem =
+        otherBuckets.reduce((sum, q) => sum + (q.posts.length - q.cursor), 0) /
+        otherBuckets.length;
+      const pairChance = lastRem > avgOtherRem * 1.4 ? 0.34 : 0.22;
+      if (nextRand() < pairChance) {
+        chosen = lastBucket;
+      }
+    }
+
+    if (chosen !== lastBucket) {
+      // Weighted random pick among the other boards so larger boards drain proportionally
+      let totalWeight = 0;
+      const weights = otherBuckets.map((q) => {
+        const rem = q.posts.length - q.cursor;
+        const w = Math.pow(rem, 1.35);
+        totalWeight += w;
+        return w;
+      });
+      let pick = nextRand() * totalWeight;
+      chosen = otherBuckets[otherBuckets.length - 1];
+      for (let i = 0; i < otherBuckets.length; i++) {
+        pick -= weights[i];
+        if (pick <= 0) {
+          chosen = otherBuckets[i];
+          break;
+        }
+      }
+    }
+
+    const post = chosen.posts[chosen.cursor++];
+    result.push(post);
+    if (chosen.source === lastSource) {
+      runLength += 1;
+    } else {
+      lastSource = chosen.source;
+      runLength = 1;
+    }
+  }
+
+  return result;
+}
+
 export function extractActiveSearchFragment(input: string): {
   prefix: string;
   term: string;

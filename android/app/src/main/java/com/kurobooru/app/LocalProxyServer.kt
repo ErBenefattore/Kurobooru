@@ -1,6 +1,10 @@
 package com.kurobooru.app
 
 import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.util.LruCache
 import android.webkit.CookieManager
 import fi.iki.elonen.NanoHTTPD
@@ -14,6 +18,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -314,6 +320,7 @@ class LocalProxyServer(
             when {
                 uri == "/__relay" -> handleRelay(session)
                 uri == "/api/image" -> handleImage(session)
+                uri == "/api/local-media" -> handleLocalMedia(session)
                 uri == "/api/video-warm" -> handleVideoWarm(session)
                 uri == "/api/video-qualities" -> handleVideoQualities(session)
                 uri == "/api/video" -> handleVideo(session)
@@ -1469,6 +1476,187 @@ class LocalProxyServer(
         } finally {
             callRef?.set(null)
         }
+    }
+
+    // ── /api/local-media: 100% Offline Downloads Vault media streamer (with full HTTP Range support) ──
+
+    private fun guessLocalMediaMime(filename: String): String {
+        val lower = filename.lowercase()
+        return when {
+            lower.endsWith(".mp4") || lower.endsWith(".m4v") -> "video/mp4"
+            lower.endsWith(".webm") -> "video/webm"
+            lower.endsWith(".mov") -> "video/quicktime"
+            lower.endsWith(".gif") -> "image/gif"
+            lower.endsWith(".png") -> "image/png"
+            lower.endsWith(".webp") -> "image/webp"
+            lower.endsWith(".avif") -> "image/avif"
+            else -> "image/jpeg"
+        }
+    }
+
+    private fun resolveMediaStoreUriByName(safeName: String): Uri? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val isVideo = guessLocalMediaMime(safeName).startsWith("video/")
+        val collection = if (isVideo) {
+            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        } else {
+            MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        }
+        val projection = arrayOf(MediaStore.MediaColumns._ID)
+        val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+        val selectionArgs = arrayOf(safeName, "%Kurobooru%")
+        return try {
+            context.contentResolver.query(collection, projection, selection, selectionArgs, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val id = cursor.getLong(0)
+                    Uri.withAppendedPath(collection, id.toString())
+                } else {
+                    null
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun serveLocalStreamWithRange(
+        session: IHTTPSession,
+        stream: InputStream,
+        totalLength: Long,
+        mime: String
+    ): Response {
+        val rangeHeader = session.headers["range"]
+        if (!rangeHeader.isNullOrBlank() && rangeHeader.startsWith("bytes=") && totalLength > 0L) {
+            val rangeSpec = rangeHeader.removePrefix("bytes=").substringBefore(',').trim()
+            val dashIdx = rangeSpec.indexOf('-')
+            if (dashIdx >= 0) {
+                val startStr = rangeSpec.substring(0, dashIdx).trim()
+                val endStr = rangeSpec.substring(dashIdx + 1).trim()
+                var start = if (startStr.isEmpty()) {
+                    val suffix = endStr.toLongOrNull() ?: 0L
+                    (totalLength - suffix).coerceAtLeast(0L)
+                } else {
+                    startStr.toLongOrNull() ?: 0L
+                }
+                var end = if (startStr.isEmpty() || endStr.isEmpty()) {
+                    totalLength - 1L
+                } else {
+                    endStr.toLongOrNull() ?: (totalLength - 1L)
+                }
+                if (start < 0L) start = 0L
+                if (end >= totalLength) end = totalLength - 1L
+                if (start > end || start >= totalLength) {
+                    try {
+                        stream.close()
+                    } catch (_: Exception) {
+                    }
+                    val resp = newFixedLengthResponse(Response.Status.RANGE_NOT_SATISFIABLE, "text/plain", "")
+                    resp.addHeader("Content-Range", "bytes */$totalLength")
+                    return resp
+                }
+
+                var remainingSkip = start
+                while (remainingSkip > 0L) {
+                    val skipped = stream.skip(remainingSkip)
+                    if (skipped <= 0L) {
+                        if (stream.read() < 0) break
+                        remainingSkip--
+                    } else {
+                        remainingSkip -= skipped
+                    }
+                }
+                val contentLen = end - start + 1L
+                val bounded = object : FilterInputStream(stream) {
+                    private var left = contentLen
+                    override fun read(): Int {
+                        if (left <= 0L) return -1
+                        val b = super.read()
+                        if (b >= 0) left--
+                        return b
+                    }
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        if (left <= 0L) return -1
+                        val toRead = minOf(len.toLong(), left).toInt()
+                        val n = super.read(b, off, toRead)
+                        if (n > 0) left -= n.toLong()
+                        return n
+                    }
+                }
+                val resp = newFixedLengthResponse(Response.Status.PARTIAL_CONTENT, mime, bounded, contentLen)
+                resp.addHeader("Accept-Ranges", "bytes")
+                resp.addHeader("Content-Range", "bytes $start-$end/$totalLength")
+                resp.addHeader("Cache-Control", "no-store")
+                return resp
+            }
+        }
+
+        val resp = if (totalLength > 0L) {
+            newFixedLengthResponse(Response.Status.OK, mime, stream, totalLength)
+        } else {
+            newChunkedResponse(Response.Status.OK, mime, stream)
+        }
+        resp.addHeader("Accept-Ranges", "bytes")
+        resp.addHeader("Cache-Control", if (mime.startsWith("video/")) "no-store" else "public, max-age=3600")
+        return resp
+    }
+
+    private fun handleLocalMedia(session: IHTTPSession): Response {
+        val rawFile = session.parameters["file"]?.firstOrNull()?.trim() ?: ""
+        if (rawFile.isEmpty() || rawFile.contains('/') || rawFile.contains('\\') || rawFile.contains("..")) {
+            return newFixedLengthResponse(Response.Status.BAD_REQUEST, "text/plain", "Invalid file")
+        }
+        val safeName = rawFile.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        if (safeName.isEmpty() || safeName == ".nomedia") {
+            return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "Not Found")
+        }
+
+        val mime = guessLocalMediaMime(safeName)
+        val prefs = context.getSharedPreferences("kurobooru_downloads", Context.MODE_PRIVATE)
+        val stored = prefs.getString(safeName, null)
+
+        // 1. Check file: entry in SharedPreferences or private .nomedia vault directory
+        val candidateFile: File? = when {
+            stored != null && stored.startsWith("file:") -> {
+                val f = File(stored.removePrefix("file:"))
+                if (f.exists() && f.isFile) f else null
+            }
+            else -> {
+                val base = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: context.filesDir
+                val f = File(File(base, "KurobooruPrivate"), safeName)
+                if (f.exists() && f.isFile) f else null
+            }
+        }
+        if (candidateFile != null) {
+            return try {
+                serveLocalStreamWithRange(session, FileInputStream(candidateFile), candidateFile.length(), mime)
+            } catch (_: Exception) {
+                newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "Unable to read local file")
+            }
+        }
+
+        // 2. Check MediaStore content:// URI (stored or scanned from Pictures/Movies/Kurobooru)
+        val contentUri: Uri? = when {
+            stored != null && stored.startsWith("content://") -> Uri.parse(stored)
+            else -> resolveMediaStoreUriByName(safeName)
+        }
+        if (contentUri != null) {
+            return try {
+                val afd = context.contentResolver.openAssetFileDescriptor(contentUri, "r")
+                val length = afd?.length ?: -1L
+                val stream: InputStream? = afd?.createInputStream()
+                    ?: context.contentResolver.openInputStream(contentUri)
+                if (stream == null) {
+                    afd?.close()
+                    newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "Media unavailable")
+                } else {
+                    serveLocalStreamWithRange(session, stream, length, mime)
+                }
+            } catch (_: Exception) {
+                newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "Media unavailable")
+            }
+        }
+
+        return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "Not Found")
     }
 
     // ── Static SPA assets from assets/www/ ──

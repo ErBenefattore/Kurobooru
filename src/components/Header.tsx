@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   Compass,
+  Download,
   Globe,
   Heart,
   History,
@@ -33,6 +34,9 @@ interface HeaderProps {
   showHistory?: boolean;
   historyCount?: number;
   onOpenHistory?: () => void;
+  showDownloads?: boolean;
+  downloadsCount?: number;
+  onOpenDownloads?: () => void;
   onExitSpecialViews?: () => void;
   isLoading: boolean;
   showSearchTrigger?: boolean;
@@ -127,6 +131,9 @@ export function Header({
   showHistory = false,
   historyCount = 0,
   onOpenHistory,
+  showDownloads = false,
+  downloadsCount = 0,
+  onOpenDownloads,
   onExitSpecialViews,
   isLoading,
   showSearchTrigger = false,
@@ -167,18 +174,27 @@ export function Header({
     };
   }, [siteMenuOpen, feedMenuOpen]);
 
-  const activeFeedKind = showHistory
-    ? 'history'
-    : showFavourites
-      ? 'favourites'
-      : showFollowing
-        ? 'following'
-        : showForYou
-          ? 'foryou'
-          : 'browse';
+  const activeFeedKind = showDownloads
+    ? 'downloads'
+    : showHistory
+      ? 'history'
+      : showFavourites
+        ? 'favourites'
+        : showFollowing
+          ? 'following'
+          : showForYou
+            ? 'foryou'
+            : 'browse';
 
   const feedMeta =
-    activeFeedKind === 'favourites'
+    activeFeedKind === 'downloads'
+      ? {
+          label: 'Downloads',
+          Icon: Download,
+          pillClass: 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200',
+          iconClass: '',
+        }
+      : activeFeedKind === 'favourites'
       ? {
           label: 'Favourites',
           Icon: Heart,
@@ -451,6 +467,17 @@ export function Header({
                       if (!showFavourites) onToggleFavourites();
                     },
                   },
+                  ...(onOpenDownloads
+                    ? [
+                        {
+                          id: 'downloads',
+                          label: 'Downloads',
+                          count: downloadsCount,
+                          Icon: Download,
+                          onClick: () => onOpenDownloads(),
+                        },
+                      ]
+                    : []),
                   ...(onOpenHistory
                     ? [
                         {
@@ -511,7 +538,7 @@ export function Header({
             <Settings className="h-4 w-4" aria-hidden="true" />
           </button>
 
-          {!showFavourites && !showHistory && (
+          {!showFavourites && !showHistory && !showDownloads && (
             <button
               type="button"
               onClick={onRefresh}

@@ -199,15 +199,26 @@ async function startServer() {
       return;
     }
 
+    const controller = new AbortController();
+    req.on('close', () => controller.abort());
+
     try {
-      const result = await fetchTagSuggestions(rawQuery, source, clientAuth);
+      const result = await fetchTagSuggestions(
+        rawQuery,
+        source,
+        clientAuth,
+        controller.signal
+      );
+      if (controller.signal.aborted) return;
       res.setHeader(
         'Cache-Control',
-        clientAuth ? 'private, max-age=60' : 'public, max-age=60'
+        clientAuth ? 'private, max-age=120' : 'public, max-age=120'
       );
       res.json(result);
     } catch {
-      res.json({ query: rawQuery, suggestions: [] });
+      if (!controller.signal.aborted) {
+        res.json({ query: rawQuery, suggestions: [] });
+      }
     }
   });
 

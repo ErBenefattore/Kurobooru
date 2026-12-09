@@ -72,6 +72,22 @@ export interface HistoryEntry {
   viewedAt: number;
 }
 
+export interface DownloadedPostEntry {
+  post: BoardPost;
+  filename: string;
+  downloadedAt: number;
+  sizeBytes?: number;
+  isPrivate?: boolean;
+}
+
+export interface NativeDownloadedFileInfo {
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  modifiedAt: number;
+  isPrivate: boolean;
+}
+
 export interface LinkCheckResult {
   uid: string;
   status: 'alive' | 'dead' | 'unknown';

@@ -34,6 +34,11 @@ declare global {
     __kurobooruOnSiteVerified?: (siteId: string, cookie: string) => void;
     __kurobooruOnDeviceUnlocked?: (ok: boolean) => void;
     __kurobooruOnCacheSize?: (bytes: number) => void;
+    __kurobooruOnDownloadSaved?: (
+      filename: string,
+      sizeBytes: number,
+      isPrivate: boolean
+    ) => void;
     __kurobooruUpdateProgress?: (
       percent: number,
       status: 'downloading' | 'installing' | 'permission_required' | 'error',
@@ -48,6 +53,7 @@ declare global {
       saveMedia?: (rawUrl: string, filename: string, mimeType: string) => void;
       saveMediaPrivate?: (rawUrl: string, filename: string, mimeType: string) => void;
       removeMedia?: (filename: string) => boolean;
+      listDownloadedMediaJson?: () => string;
       shareLink?: (title: string, url: string) => void;
       requestCacheSize?: () => void;
       getCacheSizeBytes?: () => number;
@@ -360,7 +366,12 @@ export function installAndroidApiShim(): void {
         return jsonResponse({ query: '', suggestions: [] });
       }
       try {
-        const result = await fetchTagSuggestions(rawQuery, source, clientAuth);
+        const result = await fetchTagSuggestions(
+          rawQuery,
+          source,
+          clientAuth,
+          init?.signal ?? undefined
+        );
         return jsonResponse(result);
       } catch {
         return jsonResponse({ query: rawQuery, suggestions: [] });

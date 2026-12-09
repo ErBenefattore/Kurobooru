@@ -82,6 +82,7 @@ interface SearchToolbarProps {
   onChangeMinScore?: (score: MinScoreFilter) => void;
   isSubscribed?: boolean;
   onToggleSubscribe?: (query: string) => void;
+  localTagPool?: string[];
 }
 
 const SOURCE_NAME: Record<SourceFilter, string> = {
@@ -127,6 +128,95 @@ const CATEGORY_DOT: Record<TagCategory, string> = {
   meta: 'bg-amber-300/80',
 };
 
+// Client-side LRU cache for 0ms repeat, backspace, and prefix autocomplete hits
+const CLIENT_TAG_CACHE_MAX = 400;
+const CLIENT_TAG_CACHE_TTL_MS = 10 * 60 * 1000;
+const clientTagCache = new Map<
+  string,
+  { suggestions: TagSuggestion[]; expiresAt: number }
+>();
+
+function getClientCachedTags(
+  source: SourceFilter,
+  term: string
+): { exact: TagSuggestion[] | null; prefixMatches: TagSuggestion[] } {
+  const norm = term.trim().toLowerCase().replace(/\s+/g, '_');
+  if (!norm) return { exact: null, prefixMatches: [] };
+  const now = Date.now();
+  const exactKey = `${source}|${norm}`;
+  const exactHit = clientTagCache.get(exactKey);
+  if (exactHit && exactHit.expiresAt > now) {
+    return { exact: exactHit.suggestions, prefixMatches: exactHit.suggestions };
+  }
+
+  // Try progressively shorter prefixes (e.g. "rem_" -> "rem" -> "re") for instant 0ms preview
+  for (let len = norm.length - 1; len >= 1; len--) {
+    const parentKey = `${source}|${norm.slice(0, len)}`;
+    const parentHit = clientTagCache.get(parentKey);
+    if (parentHit && parentHit.expiresAt > now && parentHit.suggestions.length > 0) {
+      const spaced = norm.replace(/_/g, ' ');
+      const filtered = parentHit.suggestions.filter((s) => {
+        const t = s.tag.toLowerCase();
+        return t.includes(norm) || t.replace(/_/g, ' ').includes(spaced);
+      });
+      if (filtered.length > 0) {
+        return { exact: null, prefixMatches: filtered };
+      }
+    }
+  }
+
+  return { exact: null, prefixMatches: [] };
+}
+
+function setClientCachedTags(
+  source: SourceFilter,
+  term: string,
+  suggestions: TagSuggestion[]
+): void {
+  if (suggestions.length === 0) return;
+  const norm = term.trim().toLowerCase().replace(/\s+/g, '_');
+  if (!norm) return;
+  const key = `${source}|${norm}`;
+  if (clientTagCache.size >= CLIENT_TAG_CACHE_MAX) {
+    const oldest = clientTagCache.keys().next().value;
+    if (oldest !== undefined) clientTagCache.delete(oldest);
+  }
+  clientTagCache.set(key, {
+    suggestions,
+    expiresAt: Date.now() + CLIENT_TAG_CACHE_TTL_MS,
+  });
+}
+
+function matchLocalTagPool(
+  pool: string[] | undefined,
+  term: string
+): TagSuggestion[] {
+  if (!pool || pool.length === 0) return [];
+  const norm = term.trim().toLowerCase().replace(/\s+/g, '_');
+  if (!norm) return [];
+  const spaced = norm.replace(/_/g, ' ');
+  const prefix: string[] = [];
+  const contains: string[] = [];
+  for (let i = 0; i < pool.length; i++) {
+    const tag = pool[i];
+    const lower = tag.toLowerCase();
+    if (lower.startsWith(norm) || lower.replace(/_/g, ' ').startsWith(spaced)) {
+      prefix.push(tag);
+      if (prefix.length >= 10) break;
+    } else if (
+      contains.length < 6 &&
+      (lower.includes(norm) || lower.replace(/_/g, ' ').includes(spaced))
+    ) {
+      contains.push(tag);
+    }
+  }
+  return [...prefix, ...contains].slice(0, 10).map((tag) => ({
+    tag,
+    count: 0,
+    sources: [],
+  }));
+}
+
 export function SearchToolbar({
   activeQuery,
   canStepBack = false,
@@ -160,11 +250,13 @@ export function SearchToolbar({
   onChangeMinScore,
   isSubscribed = false,
   onToggleSubscribe,
+  localTagPool,
 }: SearchToolbarProps) {
   const tokens = parseTagQuery(activeQuery);
   const failedSources = sourceStatuses.filter((s) => !s.ok);
   const hasAuthFailure = failedSources.some((s) => s.authRequired);
 
+  const sectionRef = useRef<HTMLElement | null>(null);
   const formWrapperRef = useRef<HTMLDivElement | null>(null);
   const sortWrapperRef = useRef<HTMLDivElement | null>(null);
   const mediaWrapperRef = useRef<HTMLDivElement | null>(null);
@@ -219,6 +311,11 @@ export function SearchToolbar({
     setHighlightedIdx(-1);
   }, [activeSource]);
 
+  const localTagPoolRef = useRef(localTagPool);
+  localTagPoolRef.current = localTagPool;
+  const siteAuthRef = useRef(siteAuth);
+  siteAuthRef.current = siteAuth;
+
   useEffect(() => {
     if (!isFocused || lookupTerm.length < 1) {
       setSuggestions([]);
@@ -227,9 +324,30 @@ export function SearchToolbar({
       return;
     }
 
+    // 1. Instant 0ms lookup from client LRU cache (exact hit or filtered prefix hit) or loaded local tags
+    const { exact, prefixMatches } = getClientCachedTags(activeSource, lookupTerm);
+    if (exact) {
+      setSuggestions(exact);
+      setIsLoadingTags(false);
+      setHighlightedIdx(-1);
+      return;
+    }
+
+    if (prefixMatches.length > 0) {
+      setSuggestions(prefixMatches);
+      setHighlightedIdx(-1);
+    } else {
+      const instantLocal = matchLocalTagPool(localTagPoolRef.current, lookupTerm);
+      if (instantLocal.length > 0) {
+        setSuggestions(instantLocal);
+        setHighlightedIdx(-1);
+      }
+    }
+
     const controller = new AbortController();
     setIsLoadingTags(true);
 
+    // Tight 45ms debounce so typing feels seamless while still coalescing fast taps
     const timer = window.setTimeout(async () => {
       try {
         const params = new URLSearchParams({
@@ -238,19 +356,22 @@ export function SearchToolbar({
         });
         const res = await fetch(`/api/tags?${params.toString()}`, {
           signal: controller.signal,
-          headers: buildAuthHeaders(siteAuth),
+          headers: buildAuthHeaders(siteAuthRef.current),
         });
         if (!res.ok) {
-          setSuggestions([]);
           return;
         }
         const data = (await res.json()) as TagSuggestionsResponse;
         if (!controller.signal.aborted) {
-          setSuggestions(Array.isArray(data.suggestions) ? data.suggestions : []);
-          setHighlightedIdx(-1);
+          const fresh = Array.isArray(data.suggestions) ? data.suggestions : [];
+          setClientCachedTags(activeSource, lookupTerm, fresh);
+          if (fresh.length > 0 || prefixMatches.length === 0) {
+            setSuggestions(fresh);
+            setHighlightedIdx(-1);
+          }
         }
       } catch (err) {
-        if ((err as Error).name !== 'AbortError') {
+        if ((err as Error).name !== 'AbortError' && prefixMatches.length === 0) {
           setSuggestions([]);
         }
       } finally {
@@ -258,13 +379,33 @@ export function SearchToolbar({
           setIsLoadingTags(false);
         }
       }
-    }, 140);
+    }, 45);
 
     return () => {
       window.clearTimeout(timer);
       controller.abort();
     };
   }, [lookupTerm, activeSource, isFocused]);
+
+  // Dismiss sticky search bar cleanly when tapping/touching outside onto the feed
+  useEffect(() => {
+    if (!stickyOverlay || !onCloseStickyOverlay) return;
+    const onOutsideInteract = (e: Event) => {
+      const target = e.target as Element | null;
+      if (!target) return;
+      if (sectionRef.current && sectionRef.current.contains(target)) return;
+      if (target.closest('[data-testid="sticky-search-trigger"]')) return;
+      setIsFocused(false);
+      inputRef.current?.blur();
+      onCloseStickyOverlay();
+    };
+    window.addEventListener('mousedown', onOutsideInteract, { passive: true });
+    window.addEventListener('touchstart', onOutsideInteract, { passive: true });
+    return () => {
+      window.removeEventListener('mousedown', onOutsideInteract);
+      window.removeEventListener('touchstart', onOutsideInteract);
+    };
+  }, [stickyOverlay, onCloseStickyOverlay]);
 
   useEffect(() => {
     const onPointerDown = (e: MouseEvent) => {
@@ -388,6 +529,7 @@ export function SearchToolbar({
 
   return (
     <section
+      ref={sectionRef}
       aria-label="Search, sort, and layout controls"
       data-sticky-overlay={stickyOverlay ? 'true' : 'false'}
       className={

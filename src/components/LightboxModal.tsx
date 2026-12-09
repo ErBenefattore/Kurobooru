@@ -139,6 +139,7 @@ export function LightboxModal({
   const [familyPosts, setFamilyPosts] = useState<BoardPost[]>([]);
   const [familyRootId, setFamilyRootId] = useState<string | null>(null);
   const [variantOverride, setVariantOverride] = useState<BoardPost | null>(null);
+  const [variantNavActive, setVariantNavActive] = useState(false);
   const familyCacheRef = useRef<Map<string, PostFamilyResponse>>(new Map());
   const tagsOpen = tagsDrawerOpen ?? localTagsOpen;
   const setTagsOpen = useCallback(
@@ -260,6 +261,7 @@ export function LightboxModal({
 
   useEffect(() => {
     setVariantOverride(null);
+    setVariantNavActive(false);
   }, [activeIndex, basePost?.uid]);
 
   // Record browsing history once per unique viewed post UID
@@ -365,14 +367,21 @@ export function LightboxModal({
     }
   }, [activeIndex, posts.length, hasMore, isLoadingMore, onLoadMore]);
 
-  // Hydrate tags when opening the in-fullscreen tag drawer
+  // Proactively hydrate tag categories in the background as soon as a post opens in Lightbox
+  // (plus immediate neighbors) so the tag drawer is already neatly categorized before it opens.
   useEffect(() => {
-    if (!tagsOpen || activeIndex === null) return;
-    const current = posts[activeIndex];
-    if (current && current.tagsLoaded === false && onHydratePostTags) {
-      onHydratePostTags(current);
+    if (activeIndex === null || !onHydratePostTags) return;
+    if (post && post.tagsLoaded === false) {
+      onHydratePostTags(post);
     }
-  }, [tagsOpen, activeIndex, posts, onHydratePostTags]);
+    const timer = window.setTimeout(() => {
+      const next = posts[activeIndex + 1];
+      const prev = posts[activeIndex - 1];
+      if (next && next.tagsLoaded === false) onHydratePostTags(next);
+      if (prev && prev.tagsLoaded === false) onHydratePostTags(prev);
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [activeIndex, post, posts, onHydratePostTags]);
 
   // Prefetch adjacent full-resolution images & warm immediate neighbor videos after a short settle delay
   // so rapid swiping or cold-loading the current video never competes for bandwidth.
@@ -398,6 +407,34 @@ export function LightboxModal({
     return () => window.clearTimeout(timer);
   }, [activeIndex, posts, defaultVideoQuality]);
 
+  const stepHorizontal = useCallback(
+    (direction: 1 | -1): boolean => {
+      if (activeIndex === null) return false;
+      if (variantNavActive && familyPosts.length >= 2 && post) {
+        const curIdx = familyPosts.findIndex((p) => p.uid === post.uid);
+        const nextFamilyIdx = (curIdx >= 0 ? curIdx : 0) + direction;
+        if (nextFamilyIdx >= 0 && nextFamilyIdx < familyPosts.length) {
+          const nextVariant = familyPosts[nextFamilyIdx];
+          setVariantOverride(nextVariant.uid === basePost?.uid ? null : nextVariant);
+          return true;
+        }
+        setVariantNavActive(false);
+      }
+      if (direction > 0 && activeIndex < posts.length - 1) {
+        onNavigate(activeIndex + 1);
+        return true;
+      }
+      if (direction < 0 && activeIndex > 0) {
+        onNavigate(activeIndex - 1);
+        return true;
+      }
+      return false;
+    },
+    [activeIndex, variantNavActive, familyPosts, post, basePost?.uid, posts.length, onNavigate]
+  );
+
+  // Body scroll lock & native scrollbar visibility are centrally managed by App.tsx;
+  // Lightbox only handles screen orientation unlock and keyboard navigation.
   useEffect(() => {
     if (activeIndex === null) {
       setIsMobileLandscape(false);
@@ -409,31 +446,21 @@ export function LightboxModal({
       return;
     }
 
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    document.documentElement.classList.add('kuro-hide-scrollbar');
-    document.body.classList.add('kuro-hide-scrollbar');
-    window.KurobooruNative?.setScrollbarsVisible?.(false);
-
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         onClose();
-      } else if (e.key === 'ArrowLeft' && activeIndex > 0) {
-        onNavigate(activeIndex - 1);
-      } else if (e.key === 'ArrowRight' && activeIndex < posts.length - 1) {
-        onNavigate(activeIndex + 1);
+      } else if (e.key === 'ArrowLeft') {
+        stepHorizontal(-1);
+      } else if (e.key === 'ArrowRight') {
+        stepHorizontal(1);
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => {
-      document.body.style.overflow = prevOverflow;
-      document.documentElement.classList.remove('kuro-hide-scrollbar');
-      document.body.classList.remove('kuro-hide-scrollbar');
-      window.KurobooruNative?.setScrollbarsVisible?.(true);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [activeIndex, posts.length, onClose, onNavigate]);
+  }, [activeIndex, onClose, stepHorizontal]);
 
   const handleToggleMobileLandscape = () => {
     setIsMobileLandscape((prev) => {
@@ -715,12 +742,15 @@ export function LightboxModal({
       Math.abs(dx) > Math.abs(dy) * 1.35
     ) {
       lastSwipeAtRef.current = Date.now();
-      if (dx < 0 && hasNext) {
-        triggerHaptic('swipe');
-        onNavigate(activeIndex + 1);
-      } else if (dx > 0 && hasPrev) {
-        triggerHaptic('swipe');
-        onNavigate(activeIndex - 1);
+      // Right-to-left (dx < 0) always advances to the post on the right
+      if (dx < 0) {
+        if (stepHorizontal(1)) {
+          triggerHaptic('swipe');
+        }
+      } else if (dx > 0) {
+        if (stepHorizontal(-1)) {
+          triggerHaptic('swipe');
+        }
       }
     }
   };
@@ -978,6 +1008,7 @@ export function LightboxModal({
                   type="button"
                   onClick={() => {
                     triggerHaptic('tap');
+                    setVariantNavActive(true);
                     setVariantOverride(variant.uid === basePost?.uid ? null : variant);
                   }}
                   title={isParent ? `Parent #${variant.id}` : `Variant #${variant.id}`}

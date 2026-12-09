@@ -14,11 +14,16 @@ import {
   type FavouritePost,
 } from './favourites';
 import { buildForYouProfile, rankPostsForYou } from './forYou';
+import { mixBoardPostsOrganic } from './tagQuery';
 import {
   buildBackupPayload,
+  buildOfflineVaultPosts,
   createCollection,
+  formatBytes,
   parseBackupPayload,
+  recordDownloadedPost,
   recordHistoryEntry,
+  removeDownloadedPostEntry,
   removeHistoryEntry,
 } from './userData';
 import {
@@ -622,4 +627,96 @@ test('fetchPostFamily resolves Gelbooru parent via native id param and walks gra
   } finally {
     setUpstreamFetch((input, init) => globalThis.fetch(input, init));
   }
+});
+
+test('mixBoardPostsOrganic avoids long same-booru streaks and rigid 1-by-1 repetition while preserving board order', () => {
+  const boards: Array<BoardPost['source']> = ['danbooru', 'gelbooru', 'rule34', 'paheal', 'tbib'];
+  const groups = boards.map((src, bIdx) =>
+    Array.from({ length: bIdx === 0 ? 18 : 12 }, (_, i) =>
+      makePost({ uid: `${src}:${100 - i}`, id: String(100 - i), source: src })
+    )
+  );
+
+  const mixed = mixBoardPostsOrganic(groups);
+  assert.equal(mixed.length, 18 + 12 * 4);
+
+  // Verify no board ever exceeds 3 consecutive posts (strictly capped at <=2 while multiple boards remain)
+  let maxStreak = 1;
+  let curStreak = 1;
+  for (let i = 1; i < mixed.length; i++) {
+    if (mixed[i].source === mixed[i - 1].source) {
+      curStreak++;
+      if (curStreak > maxStreak) maxStreak = curStreak;
+    } else {
+      curStreak = 1;
+    }
+  }
+  assert.ok(maxStreak <= 3, `Expected max same-booru streak <= 3, got ${maxStreak}`);
+
+  // Verify per-board internal ordering is strictly preserved
+  for (const src of boards) {
+    const ids = mixed.filter((p) => p.source === src).map((p) => Number(p.id));
+    for (let i = 1; i < ids.length; i++) {
+      assert.ok(ids[i] < ids[i - 1], `Expected descending order preserved for ${src}`);
+    }
+  }
+
+  // Verify it is NOT rigid A,B,C,D,E,A,B,C,D,E alternation
+  const firstTenSources = mixed.slice(0, 10).map((p) => p.source);
+  const rigidPattern = [...boards, ...boards];
+  assert.notDeepEqual(firstTenSources, rigidPattern);
+});
+
+test('Offline Downloads Vault merges metadata with native Android files and rewrites URLs to /api/local-media', () => {
+  const savedPost = makePost({
+    uid: 'danbooru:555',
+    id: '555',
+    source: 'danbooru',
+    author: 'wlop',
+    tags: ['wlop', 'night_sky'],
+  });
+  let entries = recordDownloadedPost([], savedPost, 'danbooru_555_wlop.jpg', {
+    isPrivate: true,
+    sizeBytes: 1_500_000,
+    now: 2000,
+  });
+  assert.equal(entries.length, 1);
+
+  const vault = buildOfflineVaultPosts(
+    entries,
+    [
+      {
+        filename: 'danbooru_555_wlop.jpg',
+        mimeType: 'image/jpeg',
+        sizeBytes: 1_500_000,
+        modifiedAt: 2000,
+        isPrivate: true,
+      },
+      {
+        filename: 'rule34_999_legacy_artist.mp4',
+        mimeType: 'video/mp4',
+        sizeBytes: 8_400_000,
+        modifiedAt: 3000,
+        isPrivate: false,
+      },
+    ],
+    true
+  );
+
+  assert.equal(vault.length, 2);
+  // Most recent download first (modifiedAt 3000)
+  assert.equal(vault[0].uid, 'rule34:999');
+  assert.equal(vault[0].mediaType, 'video');
+  assert.equal(vault[0].videoUrl, '/api/local-media?file=rule34_999_legacy_artist.mp4');
+  assert.equal(vault[0].author, 'legacy artist');
+
+  // Metadata-backed entry keeps its full tags while loading locally offline
+  assert.equal(vault[1].uid, 'danbooru:555');
+  assert.deepEqual(vault[1].tags, ['wlop', 'night_sky']);
+  assert.equal(vault[1].fullUrl, '/api/local-media?file=danbooru_555_wlop.jpg');
+  assert.equal(vault[1].vaultIsPrivate, true);
+  assert.equal(formatBytes(1_500_000), '1.4 MB');
+
+  entries = removeDownloadedPostEntry(entries, 'danbooru:555');
+  assert.equal(entries.length, 0);
 });

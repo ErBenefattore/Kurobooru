@@ -1,8 +1,11 @@
 import type {
   AppSettings,
   BoardPost,
+  BoardSource,
+  DownloadedPostEntry,
   FavouriteCollection,
   HistoryEntry,
+  NativeDownloadedFileInfo,
   SavedSearch,
   SourceFilter,
   TagSubscription,
@@ -10,13 +13,14 @@ import type {
 import type { FavouritePost } from './favourites';
 import { resolveDirectCdnImageUrl } from './authHeader';
 
-export const APP_VERSION = '1.4.1';
+export const APP_VERSION = '1.5.0';
 
 const SAVED_SEARCHES_KEY = 'kurobooru_saved_searches_v1';
 const RECENT_SEARCHES_KEY = 'kurobooru_recent_searches_v1';
 const COLLECTIONS_KEY = 'kurobooru_collections_v1';
 const SUBSCRIPTIONS_KEY = 'kurobooru_subscriptions_v1';
 const DOWNLOADED_KEY = 'kurobooru_downloaded_v1';
+const DOWNLOADED_POSTS_KEY = 'kurobooru_downloaded_posts_v1';
 const HISTORY_KEY = 'kurobooru_history_v1';
 const POOL_PROGRESS_KEY = 'kurobooru_pool_progress_v1';
 
@@ -394,6 +398,7 @@ export interface KurobooruBackupPayload {
   recentSearches?: string[];
   subscriptions?: TagSubscription[];
   history?: HistoryEntry[];
+  downloadedPosts?: DownloadedPostEntry[];
 }
 
 export function buildBackupPayload(data: {
@@ -404,9 +409,10 @@ export function buildBackupPayload(data: {
   recentSearches: string[];
   subscriptions?: TagSubscription[];
   history?: HistoryEntry[];
+  downloadedPosts?: DownloadedPostEntry[];
 }): KurobooruBackupPayload {
   return {
-    version: 2,
+    version: 3,
     exportedAt: new Date().toISOString(),
     ...data,
   };
@@ -454,6 +460,9 @@ export function parseBackupPayload(rawJson: string): KurobooruBackupPayload | nu
         : undefined,
       history: Array.isArray(parsed.history)
         ? (parsed.history as HistoryEntry[])
+        : undefined,
+      downloadedPosts: Array.isArray(parsed.downloadedPosts)
+        ? (parsed.downloadedPosts as DownloadedPostEntry[])
         : undefined,
     };
   } catch {
@@ -583,6 +592,259 @@ export function removeDownloadedPostMedia(filename: string): void {
   if (typeof window !== 'undefined' && window.KurobooruNative?.removeMedia) {
     window.KurobooruNative.removeMedia(filename);
   }
+}
+
+// ── In-App Offline Downloads Vault ──
+
+const VALID_BOARD_SOURCES_SET = new Set<BoardSource>([
+  'danbooru',
+  'paheal',
+  'rule34',
+  'gelbooru',
+  'tbib',
+  'allthefallen',
+  'rule34video',
+]);
+
+export function loadDownloadedPosts(): DownloadedPostEntry[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(DOWNLOADED_POSTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is DownloadedPostEntry =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof item.filename === 'string' &&
+          typeof item.downloadedAt === 'number' &&
+          Boolean(item.post) &&
+          typeof item.post.uid === 'string' &&
+          typeof item.post.source === 'string'
+      )
+      .slice(0, MAX_DOWNLOADED);
+  } catch {
+    return [];
+  }
+}
+
+export function saveDownloadedPosts(entries: DownloadedPostEntry[]): void {
+  if (typeof window === 'undefined') return;
+  const compacted = entries.slice(0, MAX_DOWNLOADED).map((entry) => ({
+    ...entry,
+    post: compactPostForHistory(entry.post),
+  }));
+  try {
+    window.localStorage.setItem(DOWNLOADED_POSTS_KEY, JSON.stringify(compacted));
+  } catch {
+    let limit = Math.floor(compacted.length * 0.8);
+    while (limit > 0) {
+      try {
+        window.localStorage.setItem(
+          DOWNLOADED_POSTS_KEY,
+          JSON.stringify(compacted.slice(0, limit))
+        );
+        return;
+      } catch {
+        limit = Math.floor(limit * 0.75);
+      }
+    }
+  }
+}
+
+export function recordDownloadedPost(
+  entries: DownloadedPostEntry[],
+  post: BoardPost,
+  filename: string,
+  opts?: { isPrivate?: boolean; sizeBytes?: number; now?: number }
+): DownloadedPostEntry[] {
+  const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const filtered = entries.filter(
+    (e) => e.post.uid !== post.uid && e.filename !== safeName
+  );
+  const nextEntry: DownloadedPostEntry = {
+    post: compactPostForHistory(post),
+    filename: safeName,
+    downloadedAt: opts?.now ?? Date.now(),
+    sizeBytes: opts?.sizeBytes,
+    isPrivate: opts?.isPrivate,
+  };
+  return [nextEntry, ...filtered].slice(0, MAX_DOWNLOADED);
+}
+
+export function removeDownloadedPostEntry(
+  entries: DownloadedPostEntry[],
+  uidOrFilename: string
+): DownloadedPostEntry[] {
+  return entries.filter(
+    (e) => e.post.uid !== uidOrFilename && e.filename !== uidOrFilename
+  );
+}
+
+export function listNativeDownloadedFiles(): NativeDownloadedFileInfo[] {
+  if (
+    typeof window === 'undefined' ||
+    typeof window.KurobooruNative?.listDownloadedMediaJson !== 'function'
+  ) {
+    return [];
+  }
+  try {
+    const raw = window.KurobooruNative.listDownloadedMediaJson();
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is NativeDownloadedFileInfo =>
+        Boolean(item) &&
+        typeof item === 'object' &&
+        typeof item.filename === 'string' &&
+        item.filename.length > 0
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function buildLocalMediaUrl(filename: string): string {
+  return `/api/local-media?file=${encodeURIComponent(filename)}`;
+}
+
+function parseFilenameToFallbackPost(
+  file: NativeDownloadedFileInfo,
+  localUrl: string
+): BoardPost {
+  const baseName = file.filename.replace(/\.[^.]+$/, '');
+  const parts = baseName.split('_');
+  const rawSrc = (parts[0] || '').toLowerCase() as BoardSource;
+  const source: BoardSource = VALID_BOARD_SOURCES_SET.has(rawSrc)
+    ? rawSrc
+    : 'danbooru';
+  const id = parts[1] && /^\d+$/.test(parts[1]) ? parts[1] : baseName;
+  const authorRaw = parts.length >= 3 ? parts.slice(2).join(' ') : null;
+  const author =
+    authorRaw && authorRaw !== 'art' && authorRaw !== 'unknown'
+      ? authorRaw
+      : null;
+  const isVideo =
+    file.mimeType.startsWith('video/') ||
+    /\.(mp4|webm|m4v|mov)$/i.test(file.filename);
+  const isGif =
+    file.mimeType === 'image/gif' || /\.gif$/i.test(file.filename);
+
+  return {
+    uid: VALID_BOARD_SOURCES_SET.has(rawSrc) && /^\d+$/.test(id)
+      ? `${source}:${id}`
+      : `local:${file.filename}`,
+    id,
+    source,
+    mediaType: isVideo ? 'video' : 'image',
+    title: author ? `${author} #${id}` : file.filename,
+    author,
+    tags: author ? [author.replace(/\s+/g, '_')] : [],
+    tagsLoaded: true,
+    isAnimatedGif: isGif,
+    previewUrl: isVideo ? '' : localUrl,
+    fullUrl: localUrl,
+    thumbUrl: isVideo ? '' : localUrl,
+    videoUrl: isVideo ? localUrl : null,
+    previewVideoUrl: isVideo ? localUrl : null,
+    postUrl: localUrl,
+    width: null,
+    height: null,
+    score: null,
+    rating: null,
+  };
+}
+
+export interface OfflineVaultPost extends BoardPost {
+  vaultFilename: string;
+  vaultDownloadedAt: number;
+  vaultSizeBytes: number;
+  vaultIsPrivate: boolean;
+}
+
+/**
+ * Merges persisted downloaded post metadata with on-device scanned files (both public and .nomedia private)
+ * and rewrites media URLs on Android to /api/local-media?file=... for 100% offline browsing and playback.
+ */
+export function buildOfflineVaultPosts(
+  savedEntries: DownloadedPostEntry[],
+  nativeFiles: NativeDownloadedFileInfo[],
+  isAndroid: boolean
+): OfflineVaultPost[] {
+  const byFilename = new Map<string, DownloadedPostEntry>();
+  for (const entry of savedEntries) {
+    byFilename.set(entry.filename, entry);
+  }
+
+  const results: OfflineVaultPost[] = [];
+  const usedFilenames = new Set<string>();
+
+  if (isAndroid && nativeFiles.length > 0) {
+    for (const nf of nativeFiles) {
+      usedFilenames.add(nf.filename);
+      const localUrl = buildLocalMediaUrl(nf.filename);
+      const meta = byFilename.get(nf.filename);
+      if (meta) {
+        const isVideo =
+          meta.post.mediaType === 'video' || nf.mimeType.startsWith('video/');
+        results.push({
+          ...meta.post,
+          mediaType: isVideo ? 'video' : 'image',
+          previewUrl: isVideo ? meta.post.previewUrl : localUrl,
+          fullUrl: localUrl,
+          thumbUrl: isVideo ? meta.post.thumbUrl : localUrl,
+          videoUrl: isVideo ? localUrl : null,
+          previewVideoUrl: isVideo ? localUrl : null,
+          vaultFilename: nf.filename,
+          vaultDownloadedAt: meta.downloadedAt || nf.modifiedAt,
+          vaultSizeBytes: nf.sizeBytes || meta.sizeBytes || 0,
+          vaultIsPrivate: nf.isPrivate,
+        });
+      } else {
+        const fallback = parseFilenameToFallbackPost(nf, localUrl);
+        results.push({
+          ...fallback,
+          vaultFilename: nf.filename,
+          vaultDownloadedAt: nf.modifiedAt,
+          vaultSizeBytes: nf.sizeBytes || 0,
+          vaultIsPrivate: nf.isPrivate,
+        });
+      }
+    }
+  }
+
+  // Include saved metadata entries (e.g. desktop/web browser or just-triggered download still writing)
+  for (const entry of savedEntries) {
+    if (usedFilenames.has(entry.filename)) continue;
+    const localUrl = isAndroid ? buildLocalMediaUrl(entry.filename) : null;
+    const isVideo = entry.post.mediaType === 'video';
+    results.push({
+      ...entry.post,
+      previewUrl: localUrl && !isVideo ? localUrl : entry.post.previewUrl,
+      fullUrl: localUrl || entry.post.fullUrl,
+      thumbUrl: localUrl && !isVideo ? localUrl : entry.post.thumbUrl,
+      videoUrl: isVideo ? localUrl || entry.post.videoUrl : null,
+      previewVideoUrl: isVideo ? localUrl || entry.post.previewVideoUrl : null,
+      vaultFilename: entry.filename,
+      vaultDownloadedAt: entry.downloadedAt,
+      vaultSizeBytes: entry.sizeBytes || 0,
+      vaultIsPrivate: Boolean(entry.isPrivate),
+    });
+  }
+
+  results.sort((a, b) => b.vaultDownloadedAt - a.vaultDownloadedAt);
+  return results;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 export async function downloadPostMedia(

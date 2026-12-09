@@ -43,6 +43,8 @@ interface FeedViewProps {
   onOpenPoolReader?: (source: BoardSource, poolId: string, postId?: string) => void;
   downloadedIds?: Set<string>;
   onToggleDownload?: (post: BoardPost) => void;
+  onPostImageFailed?: (uid: string) => void;
+  onPrefetchTags?: (post: BoardPost) => void;
 }
 
 const SOURCE_LABEL: Record<BoardSource, string> = {
@@ -73,6 +75,8 @@ export const FeedView = memo(function FeedView({
   onOpenPoolReader,
   downloadedIds,
   onToggleDownload,
+  onPostImageFailed,
+  onPrefetchTags,
 }: FeedViewProps) {
   return (
     <div
@@ -278,11 +282,20 @@ export const FeedView = memo(function FeedView({
                   containerClassName="w-full"
                   className="mx-auto block max-h-[78vh] w-auto max-w-full object-contain"
                   onImageClick={() => onOpenLightbox(index)}
-                  onPrefetch={
-                    post.fullUrl !== imageSrc
-                      ? () => prefetchImageUrl(post.fullUrl)
+                  onPrefetch={() => {
+                    if (post.fullUrl !== imageSrc) {
+                      prefetchImageUrl(post.fullUrl);
+                    }
+                    if (post.tagsLoaded === false && onPrefetchTags) {
+                      onPrefetchTags(post);
+                    }
+                  }}
+                  onPermanentError={
+                    onPostImageFailed
+                      ? () => onPostImageFailed(post.uid)
                       : undefined
                   }
+                  hideOnPermanentError={Boolean(onPostImageFailed)}
                   imageAriaLabel={`View full-resolution artwork: ${post.title}`}
                   buttonClassName="group relative block w-full focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-md-primary"
                   overlay={

@@ -38,6 +38,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONArray
 import org.json.JSONObject
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResultLauncher
@@ -545,10 +546,12 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                         conn.disconnect()
+                        val savedBytes = outFile.length()
                         getSharedPreferences("kurobooru_downloads", MODE_PRIVATE)
                             .edit()
                             .putString(safeName, "file:${outFile.absolutePath}")
                             .apply()
+                        emitDownloadSaved(safeName, savedBytes, true)
                         return@Thread
                     }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -576,9 +579,10 @@ class MainActivity : AppCompatActivity() {
                             conn.connectTimeout = 15_000
                             conn.readTimeout = 45_000
                             conn.connect()
+                            var writtenBytes = 0L
                             conn.inputStream.use { input ->
                                 resolver.openOutputStream(uri)?.use { output ->
-                                    input.copyTo(output)
+                                    writtenBytes = input.copyTo(output)
                                 }
                             }
                             conn.disconnect()
@@ -589,6 +593,7 @@ class MainActivity : AppCompatActivity() {
                                 .edit()
                                 .putString(safeName, uri.toString())
                                 .apply()
+                            emitDownloadSaved(safeName, writtenBytes, false)
                             return@Thread
                         }
                     }
@@ -625,11 +630,132 @@ class MainActivity : AppCompatActivity() {
                         if (privateFile.exists()) {
                             privateFile.delete()
                         }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            val collections = listOf(
+                                MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+                                MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                            )
+                            val sel = "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+                            val args = arrayOf(safeName, "%Kurobooru%")
+                            for (col in collections) {
+                                try {
+                                    contentResolver.delete(col, sel, args)
+                                } catch (_: Exception) {
+                                }
+                            }
+                        }
                     }
                 } catch (_: Exception) {
                 }
             }.start()
             return true
+        }
+
+        @JavascriptInterface
+        fun listDownloadedMediaJson(): String {
+            val found = LinkedHashMap<String, JSONObject>()
+
+            fun guessMime(name: String): String {
+                val lower = name.lowercase()
+                return when {
+                    lower.endsWith(".mp4") || lower.endsWith(".m4v") -> "video/mp4"
+                    lower.endsWith(".webm") -> "video/webm"
+                    lower.endsWith(".mov") -> "video/quicktime"
+                    lower.endsWith(".gif") -> "image/gif"
+                    lower.endsWith(".png") -> "image/png"
+                    lower.endsWith(".webp") -> "image/webp"
+                    else -> "image/jpeg"
+                }
+            }
+
+            // 1. Scan private .nomedia downloads directory
+            try {
+                val privateDir = getPrivateDownloadsDir()
+                privateDir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.name != ".nomedia" && f.length() > 0L) {
+                        found[f.name] = JSONObject()
+                            .put("filename", f.name)
+                            .put("mimeType", guessMime(f.name))
+                            .put("sizeBytes", f.length())
+                            .put("modifiedAt", f.lastModified())
+                            .put("isPrivate", true)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+
+            // 2. Scan MediaStore Pictures/Kurobooru and Movies/Kurobooru (Android Q+)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val collections = listOf(
+                    MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+                    MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                )
+                val projection = arrayOf(
+                    MediaStore.MediaColumns.DISPLAY_NAME,
+                    MediaStore.MediaColumns.MIME_TYPE,
+                    MediaStore.MediaColumns.SIZE,
+                    MediaStore.MediaColumns.DATE_MODIFIED
+                )
+                val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+                val args = arrayOf("%Kurobooru%")
+                for (col in collections) {
+                    try {
+                        contentResolver.query(
+                            col,
+                            projection,
+                            selection,
+                            args,
+                            "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+                        )?.use { cursor ->
+                            val nameIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                            val mimeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
+                            val sizeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                            val modIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                            while (cursor.moveToNext()) {
+                                val name = if (nameIdx >= 0) cursor.getString(nameIdx) else null
+                                if (name.isNullOrBlank() || found.containsKey(name)) continue
+                                val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
+                                if (size <= 0L) continue
+                                val mime = (if (mimeIdx >= 0) cursor.getString(mimeIdx) else null) ?: guessMime(name)
+                                val modSec = if (modIdx >= 0) cursor.getLong(modIdx) else 0L
+                                found[name] = JSONObject()
+                                    .put("filename", name)
+                                    .put("mimeType", mime)
+                                    .put("sizeBytes", size)
+                                    .put("modifiedAt", if (modSec > 0L) modSec * 1000L else System.currentTimeMillis())
+                                    .put("isPrivate", false)
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+
+            // 3. Check SharedPreferences map for any remaining tracked file: entries
+            try {
+                val prefs = getSharedPreferences("kurobooru_downloads", MODE_PRIVATE)
+                for ((name, rawVal) in prefs.all) {
+                    if (found.containsKey(name)) continue
+                    val uriStr = rawVal as? String ?: continue
+                    if (uriStr.startsWith("file:")) {
+                        val f = File(uriStr.removePrefix("file:"))
+                        if (f.exists() && f.isFile && f.length() > 0L) {
+                            found[name] = JSONObject()
+                                .put("filename", name)
+                                .put("mimeType", guessMime(name))
+                                .put("sizeBytes", f.length())
+                                .put("modifiedAt", f.lastModified())
+                                .put("isPrivate", true)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+
+            val sorted = found.values.sortedByDescending { it.optLong("modifiedAt", 0L) }
+            val arr = JSONArray()
+            for (item in sorted) arr.put(item)
+            return arr.toString()
         }
 
         @JavascriptInterface
@@ -858,6 +984,13 @@ class MainActivity : AppCompatActivity() {
                 host == "github-releases.githubusercontent.com"
         } catch (_: Exception) {
             false
+        }
+    }
+
+    private fun emitDownloadSaved(filename: String, sizeBytes: Long, isPrivate: Boolean) {
+        runOnUiThread {
+            val js = "window.__kurobooruOnDownloadSaved && window.__kurobooruOnDownloadSaved(${JSONObject.quote(filename)}, $sizeBytes, $isPrivate);"
+            webView.evaluateJavascript(js, null)
         }
     }
 

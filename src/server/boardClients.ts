@@ -72,6 +72,7 @@ import {
   filterPostsByRatings,
   interleavePosts,
   mergeAndSortTagSuggestions,
+  mixBoardPostsOrganic,
   parseTagQuery,
   serializeRatingFilter,
 } from '../utils/tagQuery';
@@ -672,18 +673,18 @@ const deferredTagWarmSet = new Set<string>();
 
 function scheduleDeferredTagWarm(tags: string[]): void {
   for (const t of tags) {
-    if (deferredTagWarmSet.size >= 100) break;
+    if (deferredTagWarmSet.size >= 200) break;
     deferredTagWarmSet.add(t);
   }
   if (deferredTagWarmTimer !== null || deferredTagWarmSet.size === 0) return;
   deferredTagWarmTimer = setTimeout(() => {
     deferredTagWarmTimer = null;
-    const batch = Array.from(deferredTagWarmSet).slice(0, 100);
+    const batch = Array.from(deferredTagWarmSet).slice(0, 200);
     deferredTagWarmSet.clear();
     if (batch.length > 0) {
-      void lookupTagTypesBatch(batch, 100).catch(() => undefined);
+      void lookupTagTypesBatch(batch, 200).catch(() => undefined);
     }
-  }, 1800);
+  }, 350);
 }
 
 function enrichBooruPostsTagCategoriesFast(posts: BoardPost[]): BoardPost[] {
@@ -2481,10 +2482,22 @@ export async function fetchBoardPosts(
     authRequired: r.authRequired,
   }));
 
-  const mergedPosts =
+  let mergedPosts =
     source === 'all'
-      ? interleavePosts(results.map((r) => r.posts))
+      ? mixBoardPostsOrganic(results.map((r) => r.posts))
       : results[0]?.posts || [];
+
+  // For parent:<id> family searches on a single board, sort left-to-right (Parent first,
+  // then children ascending by ID) so Lightbox swipe right-to-left matches the Variant Strip!
+  const parentMatch = rawTags.trim().match(/^parent:(\d+)$/i);
+  if (parentMatch && sort === 'recent' && mergedPosts.length >= 2) {
+    const rootId = parentMatch[1];
+    mergedPosts = [...mergedPosts].sort((a, b) => {
+      if (a.id === rootId && b.id !== rootId) return -1;
+      if (b.id === rootId && a.id !== rootId) return 1;
+      return Number(a.id) - Number(b.id);
+    });
+  }
 
   const response: PostsResponse = {
     posts: mergedPosts,
@@ -3129,24 +3142,31 @@ export async function fetchProxiedImage(
 
 // ── Strictly Site-Scoped Autocomplete ──
 
-async function queryRule34Autocomplete(term: string): Promise<RawTagSuggestion[]> {
+async function queryRule34Autocomplete(
+  term: string,
+  parentSignal?: AbortSignal
+): Promise<RawTagSuggestion[]> {
+  const { signal, cleanup } = createLinkedTimeoutSignal(1800, parentSignal);
   try {
     const res = await upstreamFetch(
       `https://api.rule34.xxx/autocomplete.php?q=${encodeURIComponent(term)}`,
       {
         headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' },
-        signal: AbortSignal.timeout(3500),
+        signal,
       }
     );
     return res.ok ? parseRule34AutocompleteJson(await res.json()) : [];
   } catch {
     return [];
+  } finally {
+    cleanup();
   }
 }
 
 async function queryTbibAutocomplete(
   term: string,
-  includeWildcard = true
+  includeWildcard = true,
+  parentSignal?: AbortSignal
 ): Promise<RawTagSuggestion[]> {
   const cleanTerm = term.trim().replace(/\s+/g, '_');
   if (!cleanTerm) return [];
@@ -3157,17 +3177,19 @@ async function queryTbibAutocomplete(
   };
 
   // 1. Fast prefix autocomplete (~190ms, sorted by count)
+  const prefixTimeout = createLinkedTimeoutSignal(1500, parentSignal);
   const prefixTask = upstreamFetch(
     `https://tbib.org/autocomplete.php?q=${encodeURIComponent(cleanTerm)}`,
     {
       headers: { ...headers, Accept: 'application/json' },
-      signal: AbortSignal.timeout(2500),
+      signal: prefixTimeout.signal,
     }
   )
     .then(async (res) =>
       res.ok ? parseTbibAutocompleteJson(await res.json()) : []
     )
-    .catch(() => [] as RawTagSuggestion[]);
+    .catch(() => [] as RawTagSuggestion[])
+    .finally(() => prefixTimeout.cleanup());
 
   if (!includeWildcard || cleanTerm.length < 2) {
     return prefixTask;
@@ -3181,14 +3203,16 @@ async function queryTbibAutocomplete(
   wildcardListUrl.searchParams.set('sort', 'desc');
   wildcardListUrl.searchParams.set('order_by', 'index_count');
 
+  const wildcardTimeout = createLinkedTimeoutSignal(1500, parentSignal);
   const wildcardTask = upstreamFetch(wildcardListUrl.toString(), {
     headers: { ...headers, Accept: 'text/html,*/*' },
-    signal: AbortSignal.timeout(2400),
+    signal: wildcardTimeout.signal,
   })
     .then(async (res) =>
       res.ok ? parseTbibTagListHtml(await res.text()) : []
     )
-    .catch(() => [] as RawTagSuggestion[]);
+    .catch(() => [] as RawTagSuggestion[])
+    .finally(() => wildcardTimeout.cleanup());
 
   const [prefixHits, wildcardHits] = await Promise.all([
     prefixTask,
@@ -3197,7 +3221,8 @@ async function queryTbibAutocomplete(
   const combined = [...prefixHits, ...wildcardHits];
 
   // Fallback to DAPI wildcard XML only when both returned sparse hits (e.g. >1000 matches refine notice)
-  if (combined.length < 5 && cleanTerm.length >= 3) {
+  if (combined.length < 5 && cleanTerm.length >= 3 && !parentSignal?.aborted) {
+    const xmlTimeout = createLinkedTimeoutSignal(1400, parentSignal);
     try {
       const xmlUrl = new URL('https://tbib.org/index.php');
       xmlUrl.searchParams.set('page', 'dapi');
@@ -3207,13 +3232,15 @@ async function queryTbibAutocomplete(
       xmlUrl.searchParams.set('name_pattern', `%${cleanTerm}%`);
       const xmlRes = await upstreamFetch(xmlUrl.toString(), {
         headers: { ...headers, Accept: 'application/xml,text/xml,*/*' },
-        signal: AbortSignal.timeout(1800),
+        signal: xmlTimeout.signal,
       });
       if (xmlRes.ok) {
         combined.push(...parseTbibTagsXml(await xmlRes.text()));
       }
     } catch {
       // Ignore fallback timeout
+    } finally {
+      xmlTimeout.cleanup();
     }
   }
 
@@ -3222,8 +3249,10 @@ async function queryTbibAutocomplete(
 
 async function queryAllTheFallenAutocomplete(
   term: string,
-  clientCreds?: SiteCredentials
+  clientCreds?: SiteCredentials,
+  parentSignal?: AbortSignal
 ): Promise<RawTagSuggestion[]> {
+  const { signal, cleanup } = createLinkedTimeoutSignal(1600, parentSignal);
   try {
     const auth = resolveAllTheFallenAuth(clientCreds);
     const url = new URL('https://booru.allthefallen.moe/autocomplete.json');
@@ -3252,7 +3281,7 @@ async function queryAllTheFallenAutocomplete(
 
     const res = await upstreamFetch(url.toString(), {
       headers,
-      signal: AbortSignal.timeout(3000),
+      signal,
     });
     if (!res.ok) return [];
     const ct = (res.headers.get('content-type') || '').toLowerCase();
@@ -3260,12 +3289,16 @@ async function queryAllTheFallenAutocomplete(
     return parseAllTheFallenAutocompleteJson(await res.json());
   } catch {
     return [];
+  } finally {
+    cleanup();
   }
 }
 
 async function queryGelbooruAutocomplete(
-  term: string
+  term: string,
+  parentSignal?: AbortSignal
 ): Promise<RawTagSuggestion[]> {
+  const { signal, cleanup } = createLinkedTimeoutSignal(1800, parentSignal);
   try {
     const url = new URL('https://gelbooru.com/index.php');
     url.searchParams.set('page', 'autocomplete2');
@@ -3279,17 +3312,21 @@ async function queryGelbooruAutocomplete(
         Referer: 'https://gelbooru.com/',
         Accept: 'application/json',
       },
-      signal: AbortSignal.timeout(3500),
+      signal,
     });
     return res.ok ? parseGelbooruAutocompleteJson(await res.json()) : [];
   } catch {
     return [];
+  } finally {
+    cleanup();
   }
 }
 
 async function queryDanbooruAutocomplete(
-  term: string
+  term: string,
+  parentSignal?: AbortSignal
 ): Promise<RawTagSuggestion[]> {
+  const { signal, cleanup } = createLinkedTimeoutSignal(1800, parentSignal);
   try {
     const url = new URL('https://danbooru.donmai.us/autocomplete.json');
     url.searchParams.set('search[query]', term);
@@ -3298,17 +3335,21 @@ async function queryDanbooruAutocomplete(
 
     const res = await upstreamFetch(url.toString(), {
       headers: { 'User-Agent': DANBOORU_UA, Accept: 'application/json' },
-      signal: AbortSignal.timeout(3500),
+      signal,
     });
     return res.ok ? parseDanbooruAutocompleteJson(await res.json()) : [];
   } catch {
     return [];
+  } finally {
+    cleanup();
   }
 }
 
 async function queryPahealAutocomplete(
-  term: string
+  term: string,
+  parentSignal?: AbortSignal
 ): Promise<RawTagSuggestion[]> {
+  const { signal, cleanup } = createLinkedTimeoutSignal(1600, parentSignal);
   try {
     const res = await upstreamFetch(
       `https://rule34.paheal.net/api/internal/autocomplete?s=${encodeURIComponent(
@@ -3320,12 +3361,14 @@ async function queryPahealAutocomplete(
           Referer: 'https://rule34.paheal.net/',
           Accept: 'application/json',
         },
-        signal: AbortSignal.timeout(3500),
+        signal,
       }
     );
     return res.ok ? parsePahealAutocompleteJson(await res.json()) : [];
   } catch {
     return [];
+  } finally {
+    cleanup();
   }
 }
 
@@ -3344,10 +3387,13 @@ async function queryRule34VideoAutocomplete(
   return [...tags, ...cats, ...models];
 }
 
+const inFlightTagQueries = new Map<string, Promise<TagSuggestionsResponse>>();
+
 export async function fetchTagSuggestions(
   rawQuery: string,
   source: SourceFilter,
-  clientAuth?: BoardAuthMap
+  clientAuth?: BoardAuthMap,
+  parentSignal?: AbortSignal
 ): Promise<TagSuggestionsResponse> {
   const query = rawQuery.trim();
   if (!query) {
@@ -3364,73 +3410,152 @@ export async function fetchTagSuggestions(
     return cached.data;
   }
 
-  const booruQuery = query.replace(/\s+/g, '_');
-  const words = query.replace(/_/g, ' ').split(/\s+/).filter(Boolean);
-  const queryVariants = [booruQuery];
-  if (words.length === 2) {
-    const reversed = `${words[1]}_${words[0]}`;
-    if (reversed.toLowerCase() !== booruQuery.toLowerCase()) {
-      queryVariants.push(reversed);
-    }
+  const existingInFlight = inFlightTagQueries.get(cacheKey);
+  if (existingInFlight) {
+    return existingInFlight;
   }
 
-  const tasks: Array<Promise<RawTagSuggestion[]>> = [];
-
-  // Strict single-site isolation so tags NEVER mix across platforms when viewing a specific site
-  if (source === 'danbooru') {
-    for (const q of queryVariants) tasks.push(queryDanbooruAutocomplete(q));
-  } else if (source === 'paheal') {
-    for (const q of queryVariants) tasks.push(queryPahealAutocomplete(q));
-  } else if (source === 'rule34') {
-    for (const q of queryVariants) tasks.push(queryRule34Autocomplete(q));
-  } else if (source === 'gelbooru') {
-    for (const q of queryVariants) tasks.push(queryGelbooruAutocomplete(q));
-  } else if (source === 'tbib') {
-    for (const q of queryVariants) tasks.push(queryTbibAutocomplete(q, true));
-  } else if (source === 'allthefallen') {
-    for (const q of queryVariants)
-      tasks.push(queryAllTheFallenAutocomplete(q, clientAuth?.allthefallen));
-  } else if (source === 'rule34video') {
-    tasks.push(queryRule34VideoAutocomplete(query));
-  } else {
-    for (const q of queryVariants) {
-      tasks.push(queryDanbooruAutocomplete(q));
-      tasks.push(queryRule34Autocomplete(q));
-      tasks.push(queryGelbooruAutocomplete(q));
-      tasks.push(queryTbibAutocomplete(q, false));
+  const taskPromise = (async (): Promise<TagSuggestionsResponse> => {
+    const booruQuery = query.replace(/\s+/g, '_');
+    const words = query.replace(/_/g, ' ').split(/\s+/).filter(Boolean);
+    const queryVariants = [booruQuery];
+    if (words.length === 2) {
+      const reversed = `${words[1]}_${words[0]}`;
+      if (reversed.toLowerCase() !== booruQuery.toLowerCase()) {
+        queryVariants.push(reversed);
+      }
     }
-    tasks.push(
-      queryAllTheFallenAutocomplete(booruQuery, clientAuth?.allthefallen)
-    );
-    tasks.push(queryPahealAutocomplete(booruQuery));
-    tasks.push(queryRule34VideoAutocomplete(query));
-  }
 
-  const allRaw = (await Promise.all(tasks)).flat();
-  const scopedRaw =
-    source === 'all' ? allRaw : allRaw.filter((item) => item.source === source);
+    const tasks: Array<Promise<RawTagSuggestion[]>> = [];
 
-  const preserveExact = source === 'rule34video' || source === 'paheal';
-  const suggestions = mergeAndSortTagSuggestions(
-    scopedRaw,
-    query,
-    15,
-    preserveExact
-  );
-  const response: TagSuggestionsResponse = { query, suggestions };
-
-  if (suggestions.length > 0) {
-    if (tagsCache.size >= MAX_TAGS_CACHE) {
-      const oldest = tagsCache.keys().next().value;
-      if (oldest !== undefined) tagsCache.delete(oldest);
+    // Strict single-site isolation so tags NEVER mix across platforms when viewing a specific site
+    if (source === 'danbooru') {
+      for (const q of queryVariants) tasks.push(queryDanbooruAutocomplete(q, parentSignal));
+    } else if (source === 'paheal') {
+      for (const q of queryVariants) tasks.push(queryPahealAutocomplete(q, parentSignal));
+    } else if (source === 'rule34') {
+      for (const q of queryVariants) tasks.push(queryRule34Autocomplete(q, parentSignal));
+    } else if (source === 'gelbooru') {
+      for (const q of queryVariants) tasks.push(queryGelbooruAutocomplete(q, parentSignal));
+    } else if (source === 'tbib') {
+      for (const q of queryVariants) tasks.push(queryTbibAutocomplete(q, true, parentSignal));
+    } else if (source === 'allthefallen') {
+      for (const q of queryVariants) {
+        tasks.push(queryAllTheFallenAutocomplete(q, clientAuth?.allthefallen, parentSignal));
+      }
+    } else if (source === 'rule34video') {
+      tasks.push(queryRule34VideoAutocomplete(query));
+    } else {
+      // All Sites: query primary boards fast without blocking on the slowest straggler
+      tasks.push(queryDanbooruAutocomplete(booruQuery, parentSignal));
+      tasks.push(queryRule34Autocomplete(booruQuery, parentSignal));
+      tasks.push(queryGelbooruAutocomplete(booruQuery, parentSignal));
+      tasks.push(queryTbibAutocomplete(booruQuery, false, parentSignal));
+      tasks.push(queryPahealAutocomplete(booruQuery, parentSignal));
+      tasks.push(
+        queryAllTheFallenAutocomplete(booruQuery, clientAuth?.allthefallen, parentSignal)
+      );
+      if (queryVariants.length > 1) {
+        tasks.push(queryDanbooruAutocomplete(queryVariants[1], parentSignal));
+        tasks.push(queryRule34Autocomplete(queryVariants[1], parentSignal));
+      }
+      if (query.length >= 2) {
+        tasks.push(queryRule34VideoAutocomplete(query));
+      }
     }
-    tagsCache.set(cacheKey, {
-      expiresAt: Date.now() + TAGS_CACHE_TTL_MS,
-      data: response,
-    });
-  }
 
-  return response;
+    const preserveExact = source === 'rule34video' || source === 'paheal';
+    const buildResponse = (raw: RawTagSuggestion[]): TagSuggestionsResponse => {
+      const scopedRaw =
+        source === 'all' ? raw : raw.filter((item) => item.source === source);
+      const suggestions = mergeAndSortTagSuggestions(
+        scopedRaw,
+        query,
+        15,
+        preserveExact
+      );
+      return { query, suggestions };
+    };
+
+    const writeCache = (response: TagSuggestionsResponse) => {
+      if (response.suggestions.length === 0) return;
+      if (tagsCache.size >= MAX_TAGS_CACHE) {
+        const oldest = tagsCache.keys().next().value;
+        if (oldest !== undefined) tagsCache.delete(oldest);
+      }
+      tagsCache.set(cacheKey, {
+        expiresAt: Date.now() + TAGS_CACHE_TTL_MS,
+        data: response,
+      });
+    };
+
+    let allRaw: RawTagSuggestion[];
+
+    if (source === 'all' && tasks.length > 1) {
+      // Fast-return race: once fast boards respond (e.g. Danbooru/Rule34/Gelbooru in ~150ms),
+      // wait at most 220ms for other fast peers instead of blocking 2-3s on a slow straggler!
+      // Any late stragglers still upgrade the cache in the background for the next keystroke.
+      allRaw = await new Promise<RawTagSuggestion[]>((resolve) => {
+        const collected: RawTagSuggestion[] = [];
+        let settledCount = 0;
+        let nonEmptyBoards = 0;
+        let resolved = false;
+        let graceTimer: ReturnType<typeof setTimeout> | null = null;
+        let hardTimer: ReturnType<typeof setTimeout> | null = null;
+
+        const finishEarly = () => {
+          if (resolved) return;
+          resolved = true;
+          if (graceTimer !== null) clearTimeout(graceTimer);
+          if (hardTimer !== null) clearTimeout(hardTimer);
+          resolve([...collected]);
+        };
+
+        const onAbort = () => finishEarly();
+        parentSignal?.addEventListener('abort', onAbort, { once: true });
+
+        hardTimer = setTimeout(finishEarly, 1100);
+
+        for (const t of tasks) {
+          t.then((items) => {
+            if (items.length > 0) {
+              collected.push(...items);
+              nonEmptyBoards++;
+              if (!resolved && (nonEmptyBoards >= 2 || collected.length >= 8) && graceTimer === null) {
+                graceTimer = setTimeout(finishEarly, 220);
+              }
+            }
+          })
+            .catch(() => undefined)
+            .finally(() => {
+              settledCount++;
+              if (settledCount === tasks.length) {
+                parentSignal?.removeEventListener('abort', onAbort);
+                if (!resolved) {
+                  finishEarly();
+                } else if (collected.length > 0) {
+                  // Late boards finished — enrich cache silently for instant repeat/prefix lookups
+                  writeCache(buildResponse(collected));
+                }
+              }
+            });
+        }
+      });
+    } else {
+      allRaw = (await Promise.all(tasks)).flat();
+    }
+
+    const response = buildResponse(allRaw);
+    writeCache(response);
+    return response;
+  })();
+
+  inFlightTagQueries.set(cacheKey, taskPromise);
+  try {
+    return await taskPromise;
+  } finally {
+    inFlightTagQueries.delete(cacheKey);
+  }
 }
 
 // ── Video Streaming Proxy (Redirect Cache + 768KB Head-Chunk Pre-Warm Buffer) ──

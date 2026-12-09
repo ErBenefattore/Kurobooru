@@ -81,6 +81,7 @@ export function PoolReaderModal({
   const verticalScrollRef = useRef<HTMLDivElement | null>(null);
   const pageRefs = useRef<Array<HTMLDivElement | null>>([]);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const lastSwipeAtRef = useRef<number>(0);
 
   const progressKey = target
     ? target.kind === 'pool'
@@ -198,17 +199,8 @@ export function PoolReaderModal({
     }
   }, [target, pages, currentPage, progressKey, onRecordView]);
 
-  // Lock background body scroll while open
-  useEffect(() => {
-    if (!target) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    window.KurobooruNative?.setScrollbarsVisible?.(false);
-    return () => {
-      document.body.style.overflow = prevOverflow;
-      window.KurobooruNative?.setScrollbarsVisible?.(true);
-    };
-  }, [target]);
+  // Body scroll lock & native scrollbar visibility are centrally managed by App.tsx
+  // so nested overlays (Lightbox + PoolReader) can never corrupt overflow state.
 
   // Scroll to current page when switching into vertical mode or opening at saved page
   useEffect(() => {
@@ -515,12 +507,18 @@ export function PoolReaderModal({
               const dx = e.changedTouches[0].clientX - start.x;
               const dy = e.changedTouches[0].clientY - start.y;
               if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+                lastSwipeAtRef.current = Date.now();
+                // Right-to-left (dx < 0) advances to the post on the right in LTR mode
                 const forward = rtl ? dx > 0 : dx < 0;
                 triggerHaptic('tap');
                 goToPage(forward ? currentPage + 1 : currentPage - 1);
               }
             }}
+            onTouchCancel={() => {
+              touchStartRef.current = null;
+            }}
             onClick={(e) => {
+              if (Date.now() - lastSwipeAtRef.current < 380) return;
               const rect = e.currentTarget.getBoundingClientRect();
               const relX = (e.clientX - rect.left) / rect.width;
               if (relX < 0.25) {

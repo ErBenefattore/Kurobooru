@@ -86,6 +86,8 @@ interface SettingsPageProps {
   historyCount?: number;
   onOpenHistory?: () => void;
   onClearHistory?: () => void;
+  downloadsCount?: number;
+  onOpenDownloads?: () => void;
   favourites?: FavouritePost[];
   onReplaceFavourites?: (next: FavouritePost[]) => void;
 }
@@ -265,6 +267,8 @@ export function SettingsPage({
   historyCount = 0,
   onOpenHistory,
   onClearHistory,
+  downloadsCount = 0,
+  onOpenDownloads,
   favourites = [],
   onReplaceFavourites,
 }: SettingsPageProps) {
@@ -1386,6 +1390,26 @@ export function SettingsPage({
                     })
                   }
                 />
+                {onOpenDownloads && (
+                  <div className="flex items-center justify-between gap-4 py-3.5">
+                    <div className="min-w-0">
+                      <p className="text-[15px] font-semibold text-md-on-surface">
+                        Offline Downloads Vault
+                      </p>
+                      <p className="mt-0.5 text-xs text-md-on-surface-variant">
+                        Browse and play all saved public and private media directly offline inside Kurobooru.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={onOpenDownloads}
+                      className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full bg-md-primary-container px-4 text-xs font-semibold text-md-on-primary-container hover:bg-md-primary-container-hover"
+                    >
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Open Vault{downloadsCount > 0 ? ` (${downloadsCount})` : ''}</span>
+                    </button>
+                  </div>
+                )}
                 <div className="py-4">
                   <div className="flex items-center justify-between gap-6">
                     <div className="min-w-0">

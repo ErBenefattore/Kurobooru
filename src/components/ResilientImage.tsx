@@ -103,10 +103,14 @@ interface ResilientImageProps {
   immediate?: boolean;
   onImageClick?: () => void;
   onPrefetch?: () => void;
+  onPermanentError?: () => void;
+  hideOnPermanentError?: boolean;
   imageAriaLabel?: string;
   buttonClassName?: string;
   overlay?: ReactNode;
 }
+
+const AUTO_RETRY_DELAYS_MS = [750, 1850];
 
 export const ResilientImage = memo(function ResilientImage({
   src,
@@ -121,6 +125,8 @@ export const ResilientImage = memo(function ResilientImage({
   immediate = false,
   onImageClick,
   onPrefetch,
+  onPermanentError,
+  hideOnPermanentError = false,
   imageAriaLabel,
   buttonClassName = 'relative block w-full text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-md-primary',
   overlay,
@@ -153,9 +159,13 @@ export const ResilientImage = memo(function ResilientImage({
   const imgRef = useRef<HTMLImageElement | null>(null);
   const placeholderImgRef = useRef<HTMLImageElement | null>(null);
   const prefetchTimerRef = useRef<number | null>(null);
+  const autoRetryTimerRef = useRef<number | null>(null);
   const releaseSlotRef = useRef<(() => void) | null>(null);
   const loadGenRef = useRef(0);
   const mountedRef = useRef(true);
+  const onPermanentErrorRef = useRef(onPermanentError);
+  onPermanentErrorRef.current = onPermanentError;
+  const reportedPermanentErrorRef = useRef(false);
 
   const [candidateIdx, setCandidateIdx] = useState(0);
   const [placeholderIdx, setPlaceholderIdx] = useState(0);
@@ -165,6 +175,7 @@ export const ResilientImage = memo(function ResilientImage({
   const [placeholderDismissed, setPlaceholderDismissed] = useState(false);
   const [failed, setFailed] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
+  const [autoRetryPending, setAutoRetryPending] = useState(false);
 
   const resolvedPlaceholder = placeholderCandidates[placeholderIdx];
 
@@ -180,17 +191,23 @@ export const ResilientImage = memo(function ResilientImage({
   const baseSrc = candidates[candidateIdx] || src;
   const activeSrc =
     retryCount > 0
-      ? `${src}${src.includes('?') ? '&' : '?'}retry=${retryCount}`
+      ? `${baseSrc}${baseSrc.includes('?') ? '&' : '?'}retry=${retryCount}`
       : baseSrc;
 
   useEffect(() => {
     loadGenRef.current += 1;
+    reportedPermanentErrorRef.current = false;
+    if (autoRetryTimerRef.current !== null) {
+      window.clearTimeout(autoRetryTimerRef.current);
+      autoRetryTimerRef.current = null;
+    }
     releaseSlotRef.current?.();
     releaseSlotRef.current = null;
     setCandidateIdx(0);
     setPlaceholderIdx(0);
     setFailed(false);
     setRetryCount(0);
+    setAutoRetryPending(false);
     const pImg = placeholderImgRef.current;
     setPlaceholderLoaded(Boolean(pImg && pImg.complete && pImg.naturalWidth > 0));
     setPlaceholderFailed(false);
@@ -280,6 +297,10 @@ export const ResilientImage = memo(function ResilientImage({
       if (prefetchTimerRef.current !== null) {
         window.clearTimeout(prefetchTimerRef.current);
       }
+      if (autoRetryTimerRef.current !== null) {
+        window.clearTimeout(autoRetryTimerRef.current);
+        autoRetryTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -305,16 +326,49 @@ export const ResilientImage = memo(function ResilientImage({
   };
 
   const handleError = () => {
-    if (retryCount === 0 && candidateIdx + 1 < candidates.length) {
+    // 1. Cycle through all remaining URL candidates (direct CDN, sharded proxy, fallback preview)
+    if (candidateIdx + 1 < candidates.length) {
       setCandidateIdx((idx) => idx + 1);
       return;
     }
+
+    // 2. Silently auto-retry transient load failures before treating as permanently unavailable
+    if (retryCount < AUTO_RETRY_DELAYS_MS.length) {
+      const delayMs = AUTO_RETRY_DELAYS_MS[retryCount];
+      const gen = loadGenRef.current;
+      setAutoRetryPending(true);
+      if (autoRetryTimerRef.current !== null) {
+        window.clearTimeout(autoRetryTimerRef.current);
+      }
+      autoRetryTimerRef.current = window.setTimeout(() => {
+        autoRetryTimerRef.current = null;
+        if (!mountedRef.current || loadGenRef.current !== gen) return;
+        setAutoRetryPending(false);
+        setCandidateIdx(0);
+        setUpgradeReady(true);
+        setRetryCount((c) => c + 1);
+      }, delayMs);
+      return;
+    }
+
+    // 3. All candidates & auto-retries exhausted -> genuinely unavailable
     releaseUpgradeSlot();
+    setAutoRetryPending(false);
     setFailed(true);
     setLoaded(true);
+    if (!reportedPermanentErrorRef.current) {
+      reportedPermanentErrorRef.current = true;
+      onPermanentErrorRef.current?.();
+    }
   };
 
   const handleRetry = () => {
+    if (autoRetryTimerRef.current !== null) {
+      window.clearTimeout(autoRetryTimerRef.current);
+      autoRetryTimerRef.current = null;
+    }
+    reportedPermanentErrorRef.current = false;
+    setAutoRetryPending(false);
     setFailed(false);
     setLoaded(false);
     setCandidateIdx(0);
@@ -364,6 +418,9 @@ export const ResilientImage = memo(function ResilientImage({
       : undefined;
 
   if (failed) {
+    if (hideOnPermanentError) {
+      return null;
+    }
     return (
       <div
         className={`relative overflow-hidden bg-md-surface-low ${containerClassName}`}
@@ -433,7 +490,7 @@ export const ResilientImage = memo(function ResilientImage({
         />
       )}
 
-      {upgradeReady && (
+      {upgradeReady && !autoRetryPending && (
         <img
           ref={imgRef}
           src={activeSrc}
