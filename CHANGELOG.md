@@ -4,6 +4,9 @@ All notable changes and downloadable Android APK builds of **Kurobooru** are doc
 
 ---
 
+## v1.5.1 (versionCode 28)
+- **Clean Autocomplete Counts (No `0` Flash):** Hid unknown/zero counts on instant local tag autocomplete matches and cached known tag counts/categories client-side so counts never jump from `0` to the full post count as live results arrive.
+
 ## v1.5.0 (versionCode 27)
 - **Fixed Global & Parent/Child Scroll Freezes:** Eliminated all overlapping `document.body.style.overflow` lock/restore races across `LightboxModal`, `PoolReaderModal`, `ReelsView`, and `scrollPostIntoView` by consolidating scroll locking into a single deterministic owner in `App.tsx`, memoizing Lightbox callbacks, and auto-clamping `lightboxIndex` if the post list shrinks.
 - **In-App Offline Downloads Vault:** Added a dedicated **Downloads** feed in the header Feeds menu (and Settings → Privacy) backed by a new native Android `/api/local-media` HTTP Range streaming endpoint in `LocalProxyServer.kt` and device download scanner in `MainActivity.kt` — letting you browse, filter, shuffle, and watch all saved public and private `.nomedia` images and HD videos 100% offline in Gallery, Feed, Reels, and Lightbox.

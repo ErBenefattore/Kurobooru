@@ -135,6 +135,10 @@ const clientTagCache = new Map<
   string,
   { suggestions: TagSuggestion[]; expiresAt: number }
 >();
+const knownTagMetaCache = new Map<
+  string,
+  { count: number; category?: TagCategory; translation?: string }
+>();
 
 function getClientCachedTags(
   source: SourceFilter,
@@ -185,10 +189,25 @@ function setClientCachedTags(
     suggestions,
     expiresAt: Date.now() + CLIENT_TAG_CACHE_TTL_MS,
   });
+  for (const s of suggestions) {
+    if (s.count > 0 || s.category || s.translation) {
+      const metaKey = `${source}|${s.tag.toLowerCase()}`;
+      if (knownTagMetaCache.size >= 2500) {
+        const first = knownTagMetaCache.keys().next().value;
+        if (first !== undefined) knownTagMetaCache.delete(first);
+      }
+      knownTagMetaCache.set(metaKey, {
+        count: s.count,
+        category: s.category,
+        translation: s.translation,
+      });
+    }
+  }
 }
 
 function matchLocalTagPool(
   pool: string[] | undefined,
+  source: SourceFilter,
   term: string
 ): TagSuggestion[] {
   if (!pool || pool.length === 0) return [];
@@ -210,11 +229,16 @@ function matchLocalTagPool(
       contains.push(tag);
     }
   }
-  return [...prefix, ...contains].slice(0, 10).map((tag) => ({
-    tag,
-    count: 0,
-    sources: [],
-  }));
+  return [...prefix, ...contains].slice(0, 10).map((tag) => {
+    const known = knownTagMetaCache.get(`${source}|${tag.toLowerCase()}`);
+    return {
+      tag,
+      count: known?.count ?? 0,
+      category: known?.category,
+      translation: known?.translation,
+      sources: [],
+    };
+  });
 }
 
 export function SearchToolbar({
@@ -337,7 +361,11 @@ export function SearchToolbar({
       setSuggestions(prefixMatches);
       setHighlightedIdx(-1);
     } else {
-      const instantLocal = matchLocalTagPool(localTagPoolRef.current, lookupTerm);
+      const instantLocal = matchLocalTagPool(
+        localTagPoolRef.current,
+        activeSource,
+        lookupTerm
+      );
       if (instantLocal.length > 0) {
         setSuggestions(instantLocal);
         setHighlightedIdx(-1);
@@ -887,9 +915,11 @@ export function SearchToolbar({
                                       </span>
                                     )}
                                 </div>
-                                <span className="shrink-0 font-mono text-xs tabular-nums text-md-primary">
-                                  {formatTagCount(item.count)}
-                                </span>
+                                {item.count > 0 && (
+                                  <span className="shrink-0 font-mono text-xs tabular-nums text-md-primary">
+                                    {formatTagCount(item.count)}
+                                  </span>
+                                )}
                               </button>
 
                               {!isDraftExcluded && (
