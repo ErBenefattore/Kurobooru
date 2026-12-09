@@ -167,7 +167,7 @@ class MainActivity : AppCompatActivity() {
         for (candidatePort in PREFERRED_PORT..(PREFERRED_PORT + 10)) {
             val candidate = LocalProxyServer(applicationContext, candidatePort, accentHex, webViewUserAgent)
             try {
-                candidate.start(60_000, false)
+                candidate.start(LocalProxyServer.SOCKET_IDLE_TIMEOUT_MS, false)
                 candidate.startWorkers()
                 proxyServer = candidate
                 serverPort = candidatePort
@@ -180,7 +180,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val fallback = LocalProxyServer(applicationContext, 0, accentHex, webViewUserAgent)
-        fallback.start(60_000, false)
+        fallback.start(LocalProxyServer.SOCKET_IDLE_TIMEOUT_MS, false)
         fallback.startWorkers()
         proxyServer = fallback
         serverPort = fallback.listeningPort

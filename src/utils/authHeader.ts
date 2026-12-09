@@ -50,20 +50,27 @@ export function buildAuthHeaders(
 
 export function toShardedProxyUrl(
   url: string | null | undefined,
-  lane: 'api' | 'image' | 'video',
+  lane: 'api' | 'image' | 'video' | 'warm',
   shardKey?: string
 ): string {
   if (!url) return '';
   if (typeof window === 'undefined') return url;
-  const ports = (
+  const proxyPorts = (
     window as {
       __KUROBOORU_PROXY_PORTS__?: {
         api?: number[];
         image?: number[];
         video?: number[];
+        warm?: number[];
       };
     }
-  ).__KUROBOORU_PROXY_PORTS__?.[lane];
+  ).__KUROBOORU_PROXY_PORTS__;
+  const ports =
+    lane === 'warm'
+      ? proxyPorts?.warm?.length
+        ? proxyPorts.warm
+        : proxyPorts?.api
+      : proxyPorts?.[lane];
   if (!ports || ports.length === 0) return url;
   if (!url.startsWith('/')) return url;
 
@@ -92,6 +99,13 @@ export function toShardedApiProxyUrl(
   shardKey?: string
 ): string {
   return toShardedProxyUrl(pathAndQuery, 'api', shardKey);
+}
+
+export function toShardedWarmProxyUrl(
+  pathAndQuery: string,
+  shardKey?: string
+): string {
+  return toShardedProxyUrl(pathAndQuery, 'warm', shardKey);
 }
 
 /**
@@ -123,6 +137,24 @@ export function resolveDirectCdnImageUrl(proxyUrl?: string | null): string | nul
   return null;
 }
 
+// Ref-counted guard: while an active video is cold-loading its first frame, pause
+// pumping new background image prefetches and video warmups so playback gets 100% bandwidth.
+let activeVideoColdLoads = 0;
+
+export function beginActiveVideoLoad(): () => void {
+  activeVideoColdLoads++;
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    activeVideoColdLoads = Math.max(0, activeVideoColdLoads - 1);
+    if (activeVideoColdLoads === 0) {
+      pumpVideoWarmQueue();
+      pumpImagePrefetchQueue();
+    }
+  };
+}
+
 // Client-side image prefetcher (deduplicated, concurrency-limited, low-priority)
 const prefetchedUrls = new Set<string>();
 const MAX_PREFETCHED = 180;
@@ -131,6 +163,7 @@ let activeImagePrefetches = 0;
 const imagePrefetchQueue: string[] = [];
 
 function pumpImagePrefetchQueue(): void {
+  if (activeVideoColdLoads > 0) return;
   while (
     activeImagePrefetches < MAX_CONCURRENT_IMAGE_PREFETCH &&
     imagePrefetchQueue.length > 0
@@ -174,7 +207,7 @@ export function prefetchImageUrl(url?: string | null): void {
 // Concurrency-limited video pre-warmer for redirects, initial bytes, and available tags.
 const warmedVideoUrls = new Set<string>();
 const MAX_WARMED_VIDEOS = 140;
-const MAX_CONCURRENT_VIDEO_WARMS = 3;
+const MAX_CONCURRENT_VIDEO_WARMS = 2;
 let activeVideoWarms = 0;
 const videoWarmQueue: string[] = [];
 const activeWarmControllers = new Map<string, AbortController>();
@@ -225,7 +258,7 @@ function runWarmFetch(
   activeVideoWarms++;
   const controller = new AbortController();
   activeWarmControllers.set(scopedUrl, controller);
-  fetch(toShardedApiProxyUrl(warmUrl, scopedUrl), {
+  fetch(toShardedWarmProxyUrl(warmUrl, scopedUrl), {
     priority,
     signal: controller.signal,
   } as RequestInit)
@@ -246,12 +279,13 @@ function runWarmFetch(
 }
 
 function pumpVideoWarmQueue(): void {
+  if (activeVideoColdLoads > 0) return;
   while (
     activeVideoWarms < MAX_CONCURRENT_VIDEO_WARMS &&
     videoWarmQueue.length > 0
   ) {
-    // FIFO so top-of-viewport cards warm first instead of being evicted
-    const scopedUrl = videoWarmQueue.shift();
+    // LIFO so videos near the user's current scroll position warm first instead of stale cards far above
+    const scopedUrl = videoWarmQueue.pop();
     if (!scopedUrl) continue;
     const warmUrl = scopedUrl.replace(/^\/api\/video\?/, '/api/video-warm?');
     runWarmFetch(scopedUrl, warmUrl, 'low');
@@ -290,10 +324,10 @@ export function warmVideoStream(
       const queuedIdx = videoWarmQueue.indexOf(scopedUrl);
       if (queuedIdx >= 0) {
         videoWarmQueue.splice(queuedIdx, 1);
-        if (activeVideoWarms < MAX_CONCURRENT_VIDEO_WARMS + 1) {
+        if (activeVideoColdLoads === 0 && activeVideoWarms < MAX_CONCURRENT_VIDEO_WARMS + 1) {
           runWarmFetch(scopedUrl, warmUrl, 'high');
         } else {
-          videoWarmQueue.unshift(scopedUrl);
+          videoWarmQueue.push(scopedUrl);
         }
       }
     }
@@ -306,20 +340,18 @@ export function warmVideoStream(
   }
   warmedVideoUrls.add(scopedUrl);
 
-  if (urgent && activeVideoWarms < MAX_CONCURRENT_VIDEO_WARMS + 1) {
+  if (urgent && activeVideoColdLoads === 0 && activeVideoWarms < MAX_CONCURRENT_VIDEO_WARMS + 1) {
     runWarmFetch(scopedUrl, warmUrl, 'high');
     return;
   }
 
-  if (videoWarmQueue.length >= 24) {
-    const evicted = videoWarmQueue.pop();
+  if (videoWarmQueue.length >= 12) {
+    // Evict the oldest (scrolled-past) entry from the front
+    const evicted = videoWarmQueue.shift();
     if (evicted) warmedVideoUrls.delete(evicted);
   }
-  if (urgent) {
-    videoWarmQueue.unshift(scopedUrl);
-  } else {
-    videoWarmQueue.push(scopedUrl);
-  }
+  // Push onto the top of the LIFO stack so the newest/urgent item warms next
+  videoWarmQueue.push(scopedUrl);
   pumpVideoWarmQueue();
 }
 

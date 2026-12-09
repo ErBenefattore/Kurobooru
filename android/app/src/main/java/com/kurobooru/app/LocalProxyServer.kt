@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.LruCache
 import android.webkit.CookieManager
 import fi.iki.elonen.NanoHTTPD
+import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
@@ -20,13 +21,21 @@ import java.io.SequenceInputStream
 import java.net.Socket
 import java.net.URI
 import java.security.MessageDigest
+import java.util.Collections
 import java.util.concurrent.Callable
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.Executors
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Future
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class LocalProxyServer(
     private val context: Context,
@@ -55,25 +64,114 @@ class LocalProxyServer(
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
+    // Share okHttp's ConnectionPool and HTTP/2 TLS sessions for API relays without touching imageDiskCache
+    private val apiOkHttp = okHttp.newBuilder()
+        .cache(null)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
+        .build()
+
     // Share okHttp's ConnectionPool and HTTP/2 TLS sessions for instant video handshakes
     private val videoOkHttp = okHttp.newBuilder()
         .cache(null)
         .dispatcher(Dispatcher().apply {
-            maxRequests = 40
+            maxRequests = 48
             maxRequestsPerHost = 16
         })
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
         .build()
 
-    private val probeExecutor = Executors.newCachedThreadPool()
+    // Short-lived client for background video pre-warming so dead upstreams never stall slots
+    private val warmOkHttp = videoOkHttp.newBuilder()
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(9, TimeUnit.SECONDS)
+        .build()
+
+    // Bounded probe & background-warm executor so bursts cannot spawn unbounded OS threads
+    private val probeThreadCounter = AtomicInteger(1)
+    private val probeExecutor: ExecutorService = ThreadPoolExecutor(
+        4,
+        24,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(256),
+        ThreadFactory { r ->
+            Thread(r, "KuroProxy-Probe-${probeThreadCounter.getAndIncrement()}").apply {
+                isDaemon = true
+            }
+        }
+    ).apply { allowCoreThreadTimeOut(true) }
+
+    // Pooled AsyncRunner shared across main + worker NanoHTTPD instances (replaces raw Thread-per-socket)
+    private val httpThreadCounter = AtomicInteger(1)
+    private val httpExecutor: ExecutorService = ThreadPoolExecutor(
+        8,
+        128,
+        15L,
+        TimeUnit.SECONDS,
+        SynchronousQueue(),
+        ThreadFactory { r ->
+            Thread(r, "KuroProxy-Http-${httpThreadCounter.getAndIncrement()}").apply {
+                isDaemon = true
+            }
+        }
+    ).apply { allowCoreThreadTimeOut(true) }
+
+    private inner class PooledAsyncRunner : AsyncRunner {
+        private val running = Collections.synchronizedSet(HashSet<ClientHandler>())
+
+        override fun closeAll() {
+            val snapshot = synchronized(running) { running.toList() }
+            for (handler in snapshot) {
+                try {
+                    handler.close()
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        override fun closed(clientHandler: ClientHandler) {
+            running.remove(clientHandler)
+        }
+
+        override fun exec(code: ClientHandler) {
+            running.add(code)
+            try {
+                httpExecutor.execute {
+                    try {
+                        code.run()
+                    } finally {
+                        running.remove(code)
+                    }
+                }
+            } catch (_: Throwable) {
+                running.remove(code)
+                try {
+                    code.close()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    init {
+        setAsyncRunner(PooledAsyncRunner())
+    }
 
     private val workerServers = CopyOnWriteArrayList<NanoHTTPD>()
     @Volatile private var apiWorkerPorts: List<Int> = emptyList()
     @Volatile private var imageWorkerPorts: List<Int> = emptyList()
     @Volatile private var videoWorkerPorts: List<Int> = emptyList()
+    @Volatile private var warmWorkerPorts: List<Int> = emptyList()
 
     private inner class LaneWorkerServer : NanoHTTPD("127.0.0.1", 0) {
+        init {
+            setAsyncRunner(PooledAsyncRunner())
+        }
+
         override fun createClientHandler(finalSocket: Socket, inputStream: InputStream): ClientHandler {
             try {
                 finalSocket.tcpNoDelay = true
@@ -93,7 +191,7 @@ class LocalProxyServer(
             repeat(count) {
                 try {
                     val w = LaneWorkerServer()
-                    w.start(60_000, false)
+                    w.start(SOCKET_IDLE_TIMEOUT_MS, false)
                     workerServers.add(w)
                     if (w.listeningPort > 0) ports.add(w.listeningPort)
                 } catch (_: Exception) {
@@ -101,16 +199,18 @@ class LocalProxyServer(
             }
             return ports
         }
-        apiWorkerPorts = spawn(2)
+        apiWorkerPorts = spawn(3)
         imageWorkerPorts = spawn(4)
-        videoWorkerPorts = spawn(2)
+        videoWorkerPorts = spawn(4)
+        warmWorkerPorts = spawn(2)
     }
 
     fun ownsPort(port: Int): Boolean =
         port == listeningPort ||
             port in apiWorkerPorts ||
             port in imageWorkerPorts ||
-            port in videoWorkerPorts
+            port in videoWorkerPorts ||
+            port in warmWorkerPorts
 
     override fun createClientHandler(finalSocket: Socket, inputStream: InputStream): ClientHandler {
         try {
@@ -161,6 +261,7 @@ class LocalProxyServer(
     private val inFlightQualities = ConcurrentHashMap<String, CompletableFuture<List<UrlSafety.VideoQualityVariant>?>>()
     private val inFlightVideoResolve = ConcurrentHashMap<String, CompletableFuture<String?>>()
     private val inFlightVideoWarm = ConcurrentHashMap<String, CompletableFuture<Boolean>>()
+    private val inFlightVideoTail = ConcurrentHashMap.newKeySet<String>()
 
     fun clearCaches() {
         videoHeadCache.evictAll()
@@ -234,8 +335,11 @@ class LocalProxyServer(
         workerServers.clear()
         super.stop()
         probeExecutor.shutdownNow()
+        httpExecutor.shutdownNow()
         okHttp.dispatcher.executorService.shutdown()
+        apiOkHttp.dispatcher.executorService.shutdown()
         videoOkHttp.dispatcher.executorService.shutdown()
+        warmOkHttp.dispatcher.executorService.shutdown()
     }
 
     // ── /__relay: Secure HTTPS relay for in-WebView boardClients.ts ──
@@ -321,7 +425,7 @@ class LocalProxyServer(
                 }
 
                 lastResp?.close()
-                val okResp = okHttp.newCall(reqBuilder.build()).execute()
+                val okResp = apiOkHttp.newCall(reqBuilder.build()).execute()
                 lastResp = okResp
 
                 if (redirectMode != "manual" && okResp.code in 300..399) {
@@ -478,7 +582,7 @@ class LocalProxyServer(
         return try {
             val derived = UrlSafety.deriveBooruHighResCandidates(rawUrl, mode)
             val highResCandidates = if (derived.size > 1) derived.dropLast(1) else emptyList()
-            val winner = probeFirstValid(highResCandidates) { probeImageCandidate(it, source) }
+            val winner = probeFirstValid(highResCandidates) { c, ref -> probeImageCandidate(c, source, ref) }
             created.complete(winner)
             winner
         } catch (t: Throwable) {
@@ -508,8 +612,9 @@ class LocalProxyServer(
             if (source == "allthefallen") {
                 browserCookieFor(currentUrl)?.let { reqBuilder.header("Cookie", it) }
             }
+            val call = okHttp.newCall(reqBuilder.build())
             val okResp = try {
-                okHttp.newCall(reqBuilder.build()).execute()
+                call.execute()
             } catch (_: Exception) {
                 return null
             }
@@ -542,6 +647,7 @@ class LocalProxyServer(
             // Stream all images immediately to WebView for 0ms progressive paint while caching <= 1.5 MB on EOF
             val stream = TeeCachingInputStream(
                 delegate = body.byteStream(),
+                call = call,
                 response = okResp,
                 maxCacheBytes = 1536 * 1024,
                 onComplete = { bytes ->
@@ -578,7 +684,7 @@ class LocalProxyServer(
         return resp
     }
 
-    private fun probeImageCandidate(url: String, source: String): Boolean {
+    private fun probeImageCandidate(url: String, source: String, callRef: AtomicReference<Call?>? = null): Boolean {
         if (!UrlSafety.isAllowedMediaUrl(url, source)) return false
         return try {
             val reqBuilder = Request.Builder()
@@ -590,14 +696,17 @@ class LocalProxyServer(
             if (source == "allthefallen") {
                 browserCookieFor(url)?.let { reqBuilder.header("Cookie", it) }
             }
-            val req = reqBuilder.build()
-            okHttp.newCall(req).execute().use { res ->
+            val call = apiOkHttp.newCall(reqBuilder.build())
+            callRef?.set(call)
+            call.execute().use { res ->
                 val ct = (res.header("Content-Type") ?: "").lowercase()
                 val len = res.header("Content-Length")?.toLongOrNull() ?: 0L
                 res.isSuccessful && ct.startsWith("image/") && len <= 20L * 1024 * 1024
             }
         } catch (_: Exception) {
             false
+        } finally {
+            callRef?.set(null)
         }
     }
 
@@ -670,53 +779,107 @@ class LocalProxyServer(
         return hit
     }
 
+    private data class VideoUpstreamHandle(
+        val call: Call,
+        val response: OkResponse,
+        val finalUrl: String,
+    ) {
+        fun closeQuietly() {
+            try {
+                call.cancel()
+            } catch (_: Exception) {
+            }
+            try {
+                response.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     private fun openVideoUpstream(
         resolvedUrl: String,
         source: String,
         rangeHeader: String?,
-    ): Pair<OkResponse, String>? {
+        client: OkHttpClient = videoOkHttp,
+        activeCallRef: AtomicReference<Call?>? = null,
+        cancelled: AtomicBoolean? = null,
+        headOnly: Boolean = false,
+    ): VideoUpstreamHandle? {
         fun buildReq(targetUrl: String): Request {
             val reqBuilder = Request.Builder()
                 .url(targetUrl)
-                .get()
                 .header("User-Agent", effectiveUserAgent(source))
                 .header("Referer", UrlSafety.refererFor(source))
                 .header("Accept", "video/mp4,video/webm,video/*;q=0.9,*/*;q=0.5")
+            if (headOnly) reqBuilder.head() else reqBuilder.get()
             if (source == "allthefallen") {
                 browserCookieFor(targetUrl)?.let { reqBuilder.header("Cookie", it) }
             }
-            if (rangeHeader != null) {
+            if (rangeHeader != null && !headOnly) {
                 reqBuilder.header("Range", rangeHeader)
             }
             return reqBuilder.build()
         }
 
+        if (cancelled?.get() == true) return null
+
         // Fast path: skip 302 redirect chains using cached CDN URL
         val cachedFinal = getRedirectCache(source, resolvedUrl)
         if (cachedFinal != null && cachedFinal != resolvedUrl && UrlSafety.isAllowedMediaUrl(cachedFinal, source)) {
+            val call = client.newCall(buildReq(cachedFinal))
+            activeCallRef?.set(call)
+            if (cancelled?.get() == true) {
+                call.cancel()
+                activeCallRef?.compareAndSet(call, null)
+                return null
+            }
             try {
-                val directResp = videoOkHttp.newCall(buildReq(cachedFinal)).execute()
+                val directResp = call.execute()
+                if (cancelled?.get() == true) {
+                    directResp.close()
+                    call.cancel()
+                    return null
+                }
                 if (directResp.isSuccessful || directResp.code == 206 || directResp.code == 416) {
-                    return Pair(directResp, cachedFinal)
+                    return VideoUpstreamHandle(call, directResp, cachedFinal)
                 }
                 directResp.close()
                 deleteRedirectCache(source, resolvedUrl)
             } catch (_: Exception) {
                 deleteRedirectCache(source, resolvedUrl)
+                if (cancelled?.get() == true) return null
+            } finally {
+                activeCallRef?.compareAndSet(call, null)
             }
         }
 
         var currentUrl = resolvedUrl
         for (hop in 0 until 4) {
+            if (cancelled?.get() == true) return null
             if (!UrlSafety.isAllowedMediaUrl(currentUrl, source)) return null
+            val call = client.newCall(buildReq(currentUrl))
+            activeCallRef?.set(call)
+            if (cancelled?.get() == true) {
+                call.cancel()
+                activeCallRef?.compareAndSet(call, null)
+                return null
+            }
             val okResp = try {
-                videoOkHttp.newCall(buildReq(currentUrl)).execute()
+                call.execute()
             } catch (_: Exception) {
+                activeCallRef?.compareAndSet(call, null)
+                return null
+            }
+            if (cancelled?.get() == true) {
+                okResp.close()
+                call.cancel()
+                activeCallRef?.compareAndSet(call, null)
                 return null
             }
             if (okResp.code in 300..399) {
                 val loc = okResp.header("Location")
                 okResp.close()
+                activeCallRef?.compareAndSet(call, null)
                 if (loc.isNullOrBlank()) return null
                 currentUrl = resolveRelativeUrl(currentUrl, loc) ?: return null
                 continue
@@ -724,37 +887,47 @@ class LocalProxyServer(
             if ((okResp.isSuccessful || okResp.code == 206) && currentUrl != resolvedUrl) {
                 setRedirectCache(source, resolvedUrl, currentUrl)
             }
-            return Pair(okResp, currentUrl)
+            return VideoUpstreamHandle(call, okResp, currentUrl)
         }
         return null
     }
 
     private fun warmVideoTail(resolvedUrl: String, source: String, totalSize: Long, contentType: String) {
+        val tailKey = "$source:$resolvedUrl"
         if (getVideoTailCache(source, resolvedUrl) != null) return
-        val tailStart = maxOf(headChunkBytes.toLong(), totalSize - tailChunkBytes.toLong())
-        if (tailStart >= totalSize) return
-        val pair = openVideoUpstream(resolvedUrl, source, "bytes=$tailStart-${totalSize - 1}") ?: return
-        val (okResp, _) = pair
-        okResp.use { res ->
-            if (res.code != 206) return
-            val cr = (res.header("Content-Range") ?: "").lowercase()
-            if (!cr.startsWith("bytes $tailStart-")) return
-            val bytes = try {
-                res.body?.bytes()
-            } catch (_: Exception) {
-                null
-            } ?: return
-            if (bytes.isEmpty() || bytes.size > tailChunkBytes + 4096) return
-            videoTailCache.put(
-                "$source:$resolvedUrl",
-                CachedVideoTail(
-                    tailStart = tailStart,
-                    bytes = bytes,
-                    contentType = contentType,
-                    totalSize = totalSize,
-                    expiresAt = System.currentTimeMillis() + 8 * 60 * 1000L
+        if (!inFlightVideoTail.add(tailKey)) return
+        try {
+            val tailStart = maxOf(headChunkBytes.toLong(), totalSize - tailChunkBytes.toLong())
+            if (tailStart >= totalSize) return
+            val handle = openVideoUpstream(
+                resolvedUrl,
+                source,
+                "bytes=$tailStart-${totalSize - 1}",
+                client = warmOkHttp
+            ) ?: return
+            handle.response.use { res ->
+                if (res.code != 206) return
+                val cr = (res.header("Content-Range") ?: "").lowercase()
+                if (!cr.startsWith("bytes $tailStart-")) return
+                val bytes = try {
+                    res.body?.bytes()
+                } catch (_: Exception) {
+                    null
+                } ?: return
+                if (bytes.isEmpty() || bytes.size > tailChunkBytes + 4096) return
+                videoTailCache.put(
+                    tailKey,
+                    CachedVideoTail(
+                        tailStart = tailStart,
+                        bytes = bytes,
+                        contentType = contentType,
+                        totalSize = totalSize,
+                        expiresAt = System.currentTimeMillis() + 8 * 60 * 1000L
+                    )
                 )
-            )
+            }
+        } finally {
+            inFlightVideoTail.remove(tailKey)
         }
     }
 
@@ -764,7 +937,7 @@ class LocalProxyServer(
         val existing = inFlightVideoWarm[warmKey]
         if (existing != null) {
             return try {
-                existing.get(10, TimeUnit.SECONDS)
+                existing.get(8, TimeUnit.SECONDS)
             } catch (_: Exception) {
                 false
             }
@@ -773,19 +946,24 @@ class LocalProxyServer(
         val raced = inFlightVideoWarm.putIfAbsent(warmKey, created)
         if (raced != null) {
             return try {
-                raced.get(10, TimeUnit.SECONDS)
+                raced.get(8, TimeUnit.SECONDS)
             } catch (_: Exception) {
                 false
             }
         }
         return try {
-            val pair = openVideoUpstream(resolvedUrl, source, "bytes=0-${headChunkBytes - 1}")
-            if (pair == null) {
+            val handle = openVideoUpstream(
+                resolvedUrl,
+                source,
+                "bytes=0-${headChunkBytes - 1}",
+                client = warmOkHttp
+            )
+            if (handle == null) {
                 created.complete(false)
                 return false
             }
-            val (okResp, finalUrl) = pair
-            val ok = okResp.use { res ->
+            val finalUrl = handle.finalUrl
+            val ok = handle.response.use { res ->
                 if (!res.isSuccessful && res.code != 206) return@use false
                 if (res.code == 206 && !res.header("Content-Range").orEmpty().startsWith("bytes 0-")) {
                     return@use false
@@ -810,6 +988,10 @@ class LocalProxyServer(
                     if (n <= 0) break
                     offset += n
                 }
+                // Cancel immediately if upstream sent a full 200 instead of 206 so we don't drain the whole file
+                if (res.code != 206) {
+                    handle.call.cancel()
+                }
                 if (offset <= 0) return@use false
                 val bytes = if (offset == buf.size) buf else buf.copyOf(offset)
                 if (res.code == 206 || (totalSize != null && offset.toLong() == totalSize)) {
@@ -823,7 +1005,10 @@ class LocalProxyServer(
                         )
                     )
                     if (finalMime == "video/mp4" && totalSize != null && UrlSafety.mp4NeedsTailMoov(bytes, totalSize)) {
-                        probeExecutor.submit { warmVideoTail(resolvedUrl, source, totalSize, finalMime) }
+                        try {
+                            probeExecutor.submit { warmVideoTail(resolvedUrl, source, totalSize, finalMime) }
+                        } catch (_: Exception) {
+                        }
                     }
                     return@use true
                 }
@@ -910,9 +1095,34 @@ class LocalProxyServer(
             return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "")
         }
 
+        val isHeadMethod = session.method == Method.HEAD
         val rawRange = session.headers["range"]?.trim()
         val parsedRange = parseByteRange(rawRange)
         val rangeHeader = if (rawRange != null && parsedRange != null) rawRange else null
+
+        if (isHeadMethod) {
+            val cachedHead = getVideoHeadCache(source, resolvedUrl)
+            if (cachedHead != null && cachedHead.totalSize != null) {
+                val resp = newFixedLengthResponse(Response.Status.OK, cachedHead.contentType, ByteArrayInputStream(ByteArray(0)), 0L)
+                resp.addHeader("Content-Length", cachedHead.totalSize.toString())
+                resp.addHeader("Accept-Ranges", "bytes")
+                resp.addHeader("Cache-Control", "no-store")
+                return resp
+            }
+            val headHandle = openVideoUpstream(resolvedUrl, source, null, headOnly = true)
+                ?: return jsonError(502, "Video stream error")
+            return headHandle.response.use { okResp ->
+                if (!okResp.isSuccessful) {
+                    return@use newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "")
+                }
+                val mime = okResp.header("Content-Type") ?: "video/mp4"
+                val resp = newFixedLengthResponse(Response.Status.OK, mime, ByteArrayInputStream(ByteArray(0)), 0L)
+                okResp.header("Content-Length")?.let { resp.addHeader("Content-Length", it) }
+                resp.addHeader("Accept-Ranges", okResp.header("Accept-Ranges") ?: "bytes")
+                resp.addHeader("Cache-Control", "no-store")
+                resp
+            }
+        }
 
         // Serve immediately from the head-chunk cache, stitching a verified 206 continuation if needed.
         val cachedHead = getVideoHeadCache(source, resolvedUrl)
@@ -945,7 +1155,8 @@ class LocalProxyServer(
                 if (isPartial) {
                     resp.addHeader("Content-Range", "bytes ${parsedRange.start}-$effectiveEnd/${totalSize ?: headLen}")
                 }
-                resp.addHeader("Cache-Control", "public, max-age=1800")
+                // Never allow WebView HttpCache to disk-cache / lock local proxy video streams
+                resp.addHeader("Cache-Control", "no-store")
                 return resp
             }
 
@@ -958,12 +1169,19 @@ class LocalProxyServer(
                 val startIdx = parsedRange.start.toInt()
                 val headSliceLen = (headLen - parsedRange.start).toInt()
                 val totalOutLen = effectiveEnd - parsedRange.start + 1L
-                val tailFuture = probeExecutor.submit(Callable {
-                    openVideoUpstream(resolvedUrl, source, "bytes=$headLen-$effectiveEnd")
-                })
+                // If MP4 has moov at the tail, Chromium will read ~64KB and abort bytes=0- to seek to the tail;
+                // keep tail opening lazy in that case so we never waste/churn an upstream connection.
+                val eagerTail = !(cachedHead.contentType == "video/mp4" &&
+                    UrlSafety.mp4NeedsTailMoov(cachedHead.bytes, totalSize))
                 val stitched = SequenceInputStream(
                     ByteArrayInputStream(cachedHead.bytes, startIdx, headSliceLen),
-                    DeferredTailInputStream(tailFuture, headLen, source, resolvedUrl)
+                    DeferredTailInputStream(
+                        headLen = headLen,
+                        effectiveEnd = effectiveEnd,
+                        source = source,
+                        resolvedUrl = resolvedUrl,
+                        eagerStart = eagerTail
+                    )
                 )
                 val status = if (isPartial) Response.Status.PARTIAL_CONTENT else Response.Status.OK
                 val resp = newFixedLengthResponse(
@@ -976,7 +1194,7 @@ class LocalProxyServer(
                 if (isPartial) {
                     resp.addHeader("Content-Range", "bytes ${parsedRange.start}-$effectiveEnd/$totalSize")
                 }
-                resp.addHeader("Cache-Control", "public, max-age=1800")
+                resp.addHeader("Cache-Control", "no-store")
                 return resp
             }
         }
@@ -1002,25 +1220,34 @@ class LocalProxyServer(
                     )
                     resp.addHeader("Accept-Ranges", "bytes")
                     resp.addHeader("Content-Range", "bytes ${parsedRange.start}-$effectiveEnd/${cachedTail.totalSize}")
-                    resp.addHeader("Cache-Control", "public, max-age=1800")
+                    resp.addHeader("Cache-Control", "no-store")
                     return resp
                 }
             }
         }
 
-        val pair = openVideoUpstream(resolvedUrl, source, rangeHeader)
+        val handle = openVideoUpstream(resolvedUrl, source, rangeHeader)
             ?: return jsonError(502, "Video stream error")
-        val (okResp, finalUrl) = pair
+        val okResp = handle.response
+        val finalUrl = handle.finalUrl
 
         val ctRaw = (okResp.header("Content-Type") ?: "").lowercase()
         if (!okResp.isSuccessful && okResp.code != 206) {
             val code = okResp.code
-            okResp.close()
+            handle.closeQuietly()
+            if (code == 403 || code == 410) {
+                if (source == "rule34video") {
+                    videoQualitiesCache.remove(rawUrl)
+                }
+                deleteRedirectCache(source, resolvedUrl)
+                videoHeadCache.remove("$source:$resolvedUrl")
+                videoTailCache.remove("$source:$resolvedUrl")
+            }
             val st = if (code == 416) Response.Status.RANGE_NOT_SATISFIABLE else Response.Status.NOT_FOUND
             return newFixedLengthResponse(st, "text/plain", "")
         }
         if (!ctRaw.startsWith("video/") && ctRaw != "application/octet-stream") {
-            okResp.close()
+            handle.closeQuietly()
             return newFixedLengthResponse(Response.Status.UNSUPPORTED_MEDIA_TYPE, "text/plain", "")
         }
 
@@ -1032,7 +1259,7 @@ class LocalProxyServer(
 
         val body = okResp.body
         if (body == null) {
-            okResp.close()
+            handle.closeQuietly()
             return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "")
         }
 
@@ -1052,6 +1279,7 @@ class LocalProxyServer(
         val wrappedStream: InputStream = if (shouldTeeHead) {
             HeadTeeInputStream(
                 delegate = body.byteStream(),
+                call = handle.call,
                 response = okResp,
                 maxHeadBytes = headChunkBytes,
                 totalSize = totalSize,
@@ -1066,17 +1294,20 @@ class LocalProxyServer(
                         )
                     )
                     if (finalMime == "video/mp4" && totalSize != null && UrlSafety.mp4NeedsTailMoov(headBytes, totalSize)) {
-                        probeExecutor.submit {
-                            try {
-                                warmVideoTail(resolvedUrl, source, totalSize, finalMime)
-                            } catch (_: Exception) {
+                        try {
+                            probeExecutor.submit {
+                                try {
+                                    warmVideoTail(resolvedUrl, source, totalSize, finalMime)
+                                } catch (_: Exception) {
+                                }
                             }
+                        } catch (_: Exception) {
                         }
                     }
                 }
             )
         } else {
-            ClosingInputStream(body.byteStream(), okResp)
+            ClosingInputStream(body.byteStream(), handle.call, okResp)
         }
 
         val resp = if (contentLength != null && contentLength >= 0L) {
@@ -1087,7 +1318,7 @@ class LocalProxyServer(
 
         resp.addHeader("Accept-Ranges", okResp.header("Accept-Ranges") ?: "bytes")
         okResp.header("Content-Range")?.let { resp.addHeader("Content-Range", it) }
-        resp.addHeader("Cache-Control", "public, max-age=1800")
+        resp.addHeader("Cache-Control", "no-store")
         return resp
     }
 
@@ -1174,7 +1405,7 @@ class LocalProxyServer(
             val candidates = UrlSafety.deriveBooruVideoCandidates(rawUrl, source)
             val winner = when {
                 candidates.size == 1 -> candidates[0]
-                candidates.size > 1 -> probeFirstValid(candidates) { probeVideoCandidate(it, source) }
+                candidates.size > 1 -> probeFirstValid(candidates) { c, ref -> probeVideoCandidate(c, source, ref) }
                 else -> null
             }
             if (winner != null) {
@@ -1199,7 +1430,7 @@ class LocalProxyServer(
                 .header("Referer", "https://rule34video.com/")
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                 .build()
-            okHttp.newCall(req).execute().use { res ->
+            apiOkHttp.newCall(req).execute().use { res ->
                 if (!res.isSuccessful) return null
                 val html = res.body?.string() ?: return null
                 val list = UrlSafety.extractRule34VideoQualities(html)
@@ -1210,7 +1441,7 @@ class LocalProxyServer(
         }
     }
 
-    private fun probeVideoCandidate(url: String, source: String): Boolean {
+    private fun probeVideoCandidate(url: String, source: String, callRef: AtomicReference<Call?>? = null): Boolean {
         if (!UrlSafety.isAllowedMediaUrl(url, source)) return false
         return try {
             val req = Request.Builder()
@@ -1220,7 +1451,9 @@ class LocalProxyServer(
                 .header("Referer", UrlSafety.refererFor(source))
                 .header("Accept", "video/mp4,video/webm,video/*")
                 .build()
-            okHttp.newCall(req).execute().use { res ->
+            val call = apiOkHttp.newCall(req)
+            callRef?.set(call)
+            call.execute().use { res ->
                 if (res.code in 300..399) {
                     val loc = res.header("Location")
                     if (!loc.isNullOrBlank()) {
@@ -1233,6 +1466,8 @@ class LocalProxyServer(
             }
         } catch (_: Exception) {
             false
+        } finally {
+            callRef?.set(null)
         }
     }
 
@@ -1279,6 +1514,7 @@ class LocalProxyServer(
             .put("api", JSONArray(apiWorkerPorts))
             .put("image", JSONArray(imageWorkerPorts))
             .put("video", JSONArray(videoWorkerPorts))
+            .put("warm", JSONArray(warmWorkerPorts))
             .toString()
         val bootScript = "<script>window.__KUROBOORU_ANDROID__=true;window.__KUROBOORU_PROXY_PORTS__=$portsJson;$accentSnippet</script>"
         val injected = if (rawHtml.contains("<head>")) {
@@ -1358,18 +1594,31 @@ class LocalProxyServer(
         resolvedCache[key] = CachedUrl(url, System.currentTimeMillis() + 10 * 60 * 1000L)
     }
 
-    private fun probeFirstValid(candidates: List<String>, check: (String) -> Boolean): String? {
+    private fun probeFirstValid(
+        candidates: List<String>,
+        check: (String, AtomicReference<Call?>) -> Boolean,
+    ): String? {
         if (candidates.isEmpty()) return null
-        val futures = candidates.map { c -> probeExecutor.submit(Callable { check(c) }) }
-        for (i in candidates.indices) {
-            val ok = try {
-                futures[i].get(5, TimeUnit.SECONDS)
-            } catch (_: Exception) {
-                false
-            }
-            if (ok) return candidates[i]
+        val callRefs = candidates.map { AtomicReference<Call?>(null) }
+        val futures = candidates.mapIndexed { idx, c ->
+            probeExecutor.submit(Callable { check(c, callRefs[idx]) })
         }
-        return null
+        try {
+            for (i in candidates.indices) {
+                val ok = try {
+                    futures[i].get(2500, TimeUnit.MILLISECONDS)
+                } catch (_: Exception) {
+                    false
+                }
+                if (ok) return candidates[i]
+            }
+            return null
+        } finally {
+            for (i in futures.indices) {
+                callRefs[i].getAndSet(null)?.cancel()
+                futures[i].cancel(true)
+            }
+        }
     }
 
     private fun resolveRelativeUrl(base: String, location: String): String? {
@@ -1411,19 +1660,47 @@ class LocalProxyServer(
 
     private class ClosingInputStream(
         delegate: InputStream,
+        private val call: Call,
         private val response: OkResponse,
     ) : FilterInputStream(delegate) {
+        private var reachedEof = false
+        private val closed = AtomicBoolean(false)
+
+        override fun read(): Int {
+            val b = super.read()
+            if (b == -1) reachedEof = true
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = super.read(b, off, len)
+            if (n == -1) reachedEof = true
+            return n
+        }
+
         override fun close() {
+            if (!closed.compareAndSet(false, true)) return
+            if (!reachedEof) {
+                try {
+                    call.cancel()
+                } catch (_: Exception) {
+                }
+            }
             try {
                 super.close()
+            } catch (_: Exception) {
             } finally {
-                response.close()
+                try {
+                    response.close()
+                } catch (_: Exception) {
+                }
             }
         }
     }
 
     private class TeeCachingInputStream(
         delegate: InputStream,
+        private val call: Call,
         private val response: OkResponse,
         private val maxCacheBytes: Int,
         private val onComplete: (ByteArray) -> Unit,
@@ -1431,10 +1708,13 @@ class LocalProxyServer(
         private var buffer: ByteArrayOutputStream? = ByteArrayOutputStream(32 * 1024)
         private var overflowed = false
         private var completed = false
+        private var reachedEof = false
+        private val closed = AtomicBoolean(false)
 
         override fun read(): Int {
             val b = super.read()
             if (b == -1) {
+                reachedEof = true
                 finishEof()
             } else if (!overflowed) {
                 val buf = buffer
@@ -1453,6 +1733,7 @@ class LocalProxyServer(
         override fun read(b: ByteArray, off: Int, len: Int): Int {
             val n = super.read(b, off, len)
             if (n == -1) {
+                reachedEof = true
                 finishEof()
             } else if (n > 0 && !overflowed) {
                 val buf = buffer
@@ -1482,17 +1763,29 @@ class LocalProxyServer(
         }
 
         override fun close() {
+            if (!closed.compareAndSet(false, true)) return
             buffer = null
+            if (!reachedEof) {
+                try {
+                    call.cancel()
+                } catch (_: Exception) {
+                }
+            }
             try {
                 super.close()
+            } catch (_: Exception) {
             } finally {
-                response.close()
+                try {
+                    response.close()
+                } catch (_: Exception) {
+                }
             }
         }
     }
 
     private class HeadTeeInputStream(
         delegate: InputStream,
+        private val call: Call,
         private val response: OkResponse,
         private val maxHeadBytes: Int,
         private val totalSize: Long?,
@@ -1500,8 +1793,11 @@ class LocalProxyServer(
     ) : FilterInputStream(delegate) {
         private var headBuf: ByteArrayOutputStream? = ByteArrayOutputStream(minOf(maxHeadBytes, 64 * 1024))
         private var captured = false
+        private var reachedEof = false
+        private val closed = AtomicBoolean(false)
 
         private fun captureIfReady(eof: Boolean) {
+            if (eof) reachedEof = true
             if (captured) return
             val buf = headBuf ?: return
             val fullHead = buf.size() >= maxHeadBytes
@@ -1550,67 +1846,171 @@ class LocalProxyServer(
         }
 
         override fun close() {
+            if (!closed.compareAndSet(false, true)) return
             headBuf = null
+            if (!reachedEof) {
+                try {
+                    call.cancel()
+                } catch (_: Exception) {
+                }
+            }
             try {
                 super.close()
+            } catch (_: Exception) {
             } finally {
-                response.close()
+                try {
+                    response.close()
+                } catch (_: Exception) {
+                }
             }
         }
     }
 
     private inner class DeferredTailInputStream(
-        private val tailFuture: Future<Pair<OkResponse, String>?>,
         private val headLen: Long,
+        private val effectiveEnd: Long,
         private val source: String,
         private val resolvedUrl: String,
+        eagerStart: Boolean,
     ) : InputStream() {
-        private var tailResp: OkResponse? = null
+        private val cancelled = AtomicBoolean(false)
+        private val activeCallRef = AtomicReference<Call?>(null)
+        private val handleRef = AtomicReference<VideoUpstreamHandle?>(null)
         private var tailStream: InputStream? = null
         private var initialized = false
-        private var closed = false
+        private var reachedEof = false
+        private val tailFuture: Future<VideoUpstreamHandle?>? = if (eagerStart) {
+            try {
+                probeExecutor.submit(Callable {
+                    if (cancelled.get()) return@Callable null
+                    val h = openVideoUpstream(
+                        resolvedUrl,
+                        source,
+                        "bytes=$headLen-$effectiveEnd",
+                        activeCallRef = activeCallRef,
+                        cancelled = cancelled
+                    ) ?: return@Callable null
+                    if (cancelled.get()) {
+                        h.closeQuietly()
+                        return@Callable null
+                    }
+                    if (!handleRef.compareAndSet(null, h)) {
+                        h.closeQuietly()
+                        return@Callable null
+                    }
+                    if (cancelled.get()) {
+                        handleRef.getAndSet(null)?.closeQuietly()
+                        return@Callable null
+                    }
+                    h
+                })
+            } catch (_: Exception) {
+                null
+            }
+        } else {
+            null
+        }
 
         private fun ensureStream(): InputStream {
-            if (closed) throw IOException("Stream closed")
+            if (cancelled.get()) throw IOException("Stream closed")
             tailStream?.let { return it }
             if (initialized) throw IOException("Tail stream unavailable")
             initialized = true
-            val pair = try {
-                tailFuture.get(15, TimeUnit.SECONDS)
-            } catch (e: Exception) {
-                throw IOException("Tail upstream failed", e)
+
+            val handle = if (tailFuture != null) {
+                try {
+                    tailFuture.get(15, TimeUnit.SECONDS)
+                } catch (e: Exception) {
+                    throw IOException("Tail upstream failed", e)
+                }
+            } else {
+                val h = openVideoUpstream(
+                    resolvedUrl,
+                    source,
+                    "bytes=$headLen-$effectiveEnd",
+                    activeCallRef = activeCallRef,
+                    cancelled = cancelled
+                )
+                if (h != null) {
+                    if (cancelled.get() || !handleRef.compareAndSet(null, h)) {
+                        h.closeQuietly()
+                        throw IOException("Stream closed")
+                    }
+                    if (cancelled.get()) {
+                        handleRef.getAndSet(null)?.closeQuietly()
+                        throw IOException("Stream closed")
+                    }
+                }
+                h
             } ?: throw IOException("Tail upstream returned null")
 
-            val (resp, _) = pair
+            if (cancelled.get()) {
+                handleRef.getAndSet(null)?.closeQuietly()
+                throw IOException("Stream closed")
+            }
+
+            val resp = handle.response
             val tailRange = (resp.header("Content-Range") ?: "").lowercase()
             val body = resp.body
             if (resp.code != 206 || !tailRange.startsWith("bytes $headLen-") || body == null) {
-                resp.close()
+                handleRef.getAndSet(null)?.closeQuietly()
                 videoHeadCache.remove("$source:$resolvedUrl")
                 throw IOException("Invalid tail 206 response")
             }
-            tailResp = resp
             val s = body.byteStream()
             tailStream = s
             return s
         }
 
-        override fun read(): Int = ensureStream().read()
+        override fun read(): Int {
+            val b = ensureStream().read()
+            if (b == -1) reachedEof = true
+            return b
+        }
 
-        override fun read(b: ByteArray, off: Int, len: Int): Int = ensureStream().read(b, off, len)
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = ensureStream().read(b, off, len)
+            if (n == -1) reachedEof = true
+            return n
+        }
 
         override fun close() {
-            if (closed) return
-            closed = true
-            tailFuture.cancel(true)
+            if (!cancelled.compareAndSet(false, true)) return
+            if (!reachedEof) {
+                activeCallRef.getAndSet(null)?.cancel()
+            } else {
+                activeCallRef.set(null)
+            }
+            tailFuture?.cancel(true)
             try {
                 tailStream?.close()
             } catch (_: Exception) {
             }
-            try {
-                tailResp?.close()
-            } catch (_: Exception) {
+            val handle = handleRef.getAndSet(null)
+            if (handle != null) {
+                if (reachedEof) {
+                    try {
+                        handle.response.close()
+                    } catch (_: Exception) {
+                    }
+                } else {
+                    handle.closeQuietly()
+                }
+            }
+            // Extra safety: if future already completed before cancel(), ensure its handle is closed
+            if (tailFuture != null && tailFuture.isDone && !tailFuture.isCancelled) {
+                try {
+                    val doneHandle = tailFuture.get()
+                    if (doneHandle != null && doneHandle !== handle) {
+                        doneHandle.closeQuietly()
+                    }
+                } catch (_: Exception) {
+                }
             }
         }
+    }
+
+    companion object {
+        const val SOCKET_IDLE_TIMEOUT_MS = 15_000
     }
 }

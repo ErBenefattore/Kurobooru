@@ -96,3 +96,57 @@ test('Rule34Video verifies every required and excluded tag against the video det
   }
   assert.equal(detailCalls, 3);
 });
+
+test('Rule34Video tag verification stops once 24 matching posts are collected', async (t) => {
+  t.after(() => setUpstreamFetch(globalThis.fetch));
+  let detailCalls = 0;
+  setUpstreamFetch(async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === '/tags_json.php') {
+      return Response.json([{ id: 42, title: 'ocean' }]);
+    }
+    if (url.pathname.endsWith('_json.php')) return Response.json([]);
+    if (url.pathname === '/search/') {
+      return new Response(
+        Array.from({ length: 48 }, (_, index) => {
+          const id = 500 + index;
+          return `<div data-video-card-id="${id}">
+            <a href="https://rule34video.com/video/${id}/clip/">
+              <img data-original="https://rule34video.com/contents/videos_screenshots/0/${id}/336x189/1.jpg">
+            </a>
+          </div>`;
+        }).join('')
+      );
+    }
+    detailCalls++;
+    return new Response(`<div id="tab_video_info">
+      <div class="vp-group__title">Tags</div>
+      <a href="/tags/ocean/">ocean</a>
+    </div>`);
+  });
+
+  const result = await fetchBoardPosts('rule34video', 'ocean', 1, 'recent', false, undefined, undefined, 'video');
+  assert.equal(result.posts.length, 24);
+  assert.ok(detailCalls <= 32, `expected early stop near 24 matches, got ${detailCalls} detail fetches`);
+});
+
+test('fetchBoardPosts honors AbortSignal and cancels upstream requests', async (t) => {
+  t.after(() => setUpstreamFetch(globalThis.fetch));
+  let sawAbort = false;
+  setUpstreamFetch(async (_input, init) => {
+    return await new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        sawAbort = true;
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        reject(err);
+      });
+    });
+  });
+
+  const controller = new AbortController();
+  const promise = fetchBoardPosts('danbooru', 'abort_test_tag', 1, 'recent', false, undefined, undefined, 'all', controller.signal);
+  setTimeout(() => controller.abort(), 20);
+  await assert.rejects(promise, (err: Error) => err.name === 'AbortError');
+  assert.equal(sawAbort, true);
+});

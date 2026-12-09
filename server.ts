@@ -144,6 +144,9 @@ async function startServer() {
     );
     const clientAuth = parseClientBoardAuth(req);
 
+    const controller = new AbortController();
+    req.on('close', () => controller.abort());
+
     try {
       const result = await fetchBoardPosts(
         source,
@@ -153,8 +156,10 @@ async function startServer() {
         blockAi,
         clientAuth,
         ratingFilter,
-        mediaFilter
+        mediaFilter,
+        controller.signal
       );
+      if (controller.signal.aborted || res.writableEnded) return;
       const hasTransientFailure = result.sourceStatuses.some(
         (s) => !s.ok && !s.authRequired
       );
@@ -166,6 +171,7 @@ async function startServer() {
       );
       res.json(result);
     } catch (err) {
+      if (controller.signal.aborted || res.writableEnded) return;
       const message = err instanceof Error ? err.message : 'Failed to load posts';
       res.status(502).json({
         posts: [],
@@ -460,7 +466,7 @@ async function startServer() {
             `bytes ${parsedRange.start}-${effectiveEnd}/${totalSize ?? headLen}`
           );
         }
-        res.setHeader('Cache-Control', 'public, max-age=1800');
+        res.setHeader('Cache-Control', 'no-store');
         res.end(slice);
         return;
       }
@@ -483,7 +489,7 @@ async function startServer() {
             `bytes ${parsedRange.start}-${effectiveEnd}/${totalSize}`
           );
         }
-        res.setHeader('Cache-Control', 'public, max-age=1800');
+        res.setHeader('Cache-Control', 'no-store');
         res.flushHeaders();
 
         const headSlice = Buffer.from(cachedHead.bytes.subarray(parsedRange.start));
@@ -556,7 +562,7 @@ async function startServer() {
             'Content-Range',
             `bytes ${parsedRange.start}-${effectiveEnd}/${cachedTail.totalSize}`
           );
-          res.setHeader('Cache-Control', 'public, max-age=1800');
+          res.setHeader('Cache-Control', 'no-store');
           res.end(slice);
           return;
         }
@@ -609,7 +615,7 @@ async function startServer() {
       );
       if (contentLength) res.setHeader('Content-Length', contentLength);
       if (contentRange) res.setHeader('Content-Range', contentRange);
-      res.setHeader('Cache-Control', 'public, max-age=1800');
+      res.setHeader('Cache-Control', 'no-store');
       res.flushHeaders();
 
       if (!upstream.body) {

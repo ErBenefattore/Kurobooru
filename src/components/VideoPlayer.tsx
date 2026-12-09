@@ -27,6 +27,7 @@ import type {
   VideoQualityPreference,
 } from '../types/post';
 import {
+  beginActiveVideoLoad,
   resolveDirectCdnImageUrl,
   toShardedApiProxyUrl,
   toShardedImageProxyUrl,
@@ -330,7 +331,7 @@ export function InlineScrollVideo({
           warmObserver.disconnect();
         }
       },
-      { rootMargin: '1100px 0px', threshold: 0.01 }
+      { rootMargin: '600px 0px', threshold: 0.01 }
     );
     visibilityObserver.observe(node);
     warmObserver.observe(node);
@@ -386,21 +387,32 @@ export function InlineScrollVideo({
   const shouldStream =
     hasInlineStream && isSlotActive && !pausedByOverlay && !hasError;
 
-  // Release hardware decoder and abort HTTP byte stream cleanly when deactivated
+  // Release hardware MediaCodec decoder and abort HTTP byte stream cleanly on deactivation, src switch, or unmount.
+  // Must capture `video` while mounted — reading `videoRef.current` after shouldStream becomes false sees null!
   useEffect(() => {
-    if (shouldStream) return;
-    setVideoReady(false);
-    const video = videoRef.current;
-    if (video) {
-      try {
-        video.pause();
-        video.removeAttribute('src');
-        video.load();
-      } catch {
-        // Ignore cleanup errors
-      }
+    if (!shouldStream) {
+      setVideoReady(false);
+      return;
     }
-  }, [shouldStream]);
+    const video = videoRef.current;
+    return () => {
+      if (video) {
+        try {
+          video.pause();
+          video.removeAttribute('src');
+          video.load();
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+    };
+  }, [shouldStream, activeSrc]);
+
+  // Pause background video warmups / image prefetches while this active inline video is cold-loading
+  useEffect(() => {
+    if (!shouldStream || videoReady) return;
+    return beginActiveVideoLoad();
+  }, [shouldStream, videoReady, activeSrc]);
 
   // Show inline audio icon when this video starts streaming, then fade it out after ~1.6s of watching
   useEffect(() => {
@@ -441,13 +453,13 @@ export function InlineScrollVideo({
     });
   }, [shouldStream, isMuted, activeSrc]);
 
-  // Recover automatically once if an inline preview stalls before painting its first frame
+  // Recover automatically once only if an inline preview makes zero progress (no metadata or buffered bytes)
   useEffect(() => {
     if (!shouldStream || videoReady) return;
     const timer = window.setTimeout(() => {
       const video = videoRef.current;
       if (!video || retriedStallRef.current) return;
-      if (video.readyState < 2) {
+      if (video.readyState === 0 && video.buffered.length === 0) {
         retriedStallRef.current = true;
         video.load();
         video.muted = isMuted;
@@ -457,7 +469,7 @@ export function InlineScrollVideo({
           video.play().catch(() => undefined);
         });
       }
-    }, 2800);
+    }, 6000);
     return () => window.clearTimeout(timer);
   }, [shouldStream, videoReady, activeSrc, isMuted]);
 
@@ -1019,11 +1031,16 @@ export function VideoPlayer({
     []
   );
 
+  const volumeRef = useRef(volume);
+  volumeRef.current = volume;
+  const isMutedRef = useRef(isMuted);
+  isMutedRef.current = isMuted;
+
   const startPlayback = useCallback(async () => {
     const video = videoRef.current;
     if (!video) return;
-    video.volume = volume;
-    video.muted = isMuted;
+    video.volume = volumeRef.current;
+    video.muted = isMutedRef.current;
     try {
       await video.play();
     } catch {
@@ -1035,11 +1052,33 @@ export function VideoPlayer({
         // User can tap Play directly
       }
     }
-  }, [volume, isMuted]);
+  }, []);
+
+  // Immediately abort HTTP stream and release Android hardware MediaCodec decoder on unmount or source/quality switch
+  useEffect(() => {
+    const video = videoRef.current;
+    return () => {
+      if (video) {
+        try {
+          video.pause();
+          video.removeAttribute('src');
+          video.load();
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+    };
+  }, [effectiveSrc]);
+
+  // Pause background warmups / image prefetches while fullscreen video is cold-loading its first frame
+  useEffect(() => {
+    if (hasReadyFrame || hasError) return;
+    return beginActiveVideoLoad();
+  }, [hasReadyFrame, hasError, effectiveSrc]);
 
   useEffect(() => {
     if (autoPlay) {
-      startPlayback();
+      void startPlayback();
     }
   }, [autoPlay, effectiveSrc, startPlayback]);
 

@@ -783,6 +783,14 @@ export default function App() {
 
           await Promise.all(
             allBoards.map(async (board) => {
+              const boardController = new AbortController();
+              let timedOut = false;
+              const onParentAbort = () => boardController.abort();
+              controller.signal.addEventListener('abort', onParentAbort, { once: true });
+              const deadlineTimer = window.setTimeout(() => {
+                timedOut = true;
+                boardController.abort();
+              }, 6500);
               try {
                 const params = new URLSearchParams({
                   source: board,
@@ -794,7 +802,7 @@ export default function App() {
                   media,
                 });
                 const res = await fetch(`/api/posts?${params.toString()}`, {
-                  signal: controller.signal,
+                  signal: boardController.signal,
                   headers: buildAuthHeaders(siteAuthRef.current),
                 });
                 if (!res.ok) {
@@ -832,18 +840,26 @@ export default function App() {
                   }
                 }
               } catch (err) {
-                if ((err as Error).name === 'AbortError') return;
+                if (controller.signal.aborted) return;
+                if (!timedOut && (err as Error).name === 'AbortError') return;
                 if (reqId !== requestIdRef.current) return;
                 boardPostsMap.set(board, []);
                 boardStatusMap.set(board, {
                   source: board,
                   ok: false,
                   count: 0,
-                  error: err instanceof Error ? err.message : 'Request failed',
+                  error: timedOut
+                    ? `${board} timed out`
+                    : err instanceof Error
+                      ? err.message
+                      : 'Request failed',
                 });
                 if (hasPaintedInitial) {
                   setSourceStatuses(buildStatuses());
                 }
+              } finally {
+                window.clearTimeout(deadlineTimer);
+                controller.signal.removeEventListener('abort', onParentAbort);
               }
             })
           );

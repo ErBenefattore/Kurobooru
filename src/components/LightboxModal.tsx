@@ -266,24 +266,28 @@ export function LightboxModal({
     }
   }, [tagsOpen, activeIndex, posts, onHydratePostTags]);
 
-  // Prefetch adjacent full-resolution images & warm adjacent video streams
+  // Prefetch adjacent full-resolution images & warm immediate neighbor videos after a short settle delay
+  // so rapid swiping or cold-loading the current video never competes for bandwidth.
   useEffect(() => {
     if (activeIndex === null) return;
-    const neighbors = [activeIndex + 1, activeIndex + 2, activeIndex - 1];
-    for (const idx of neighbors) {
-      const neighbor = posts[idx];
-      if (!neighbor) continue;
-      if (neighbor.mediaType === 'image') {
-        prefetchImageUrl(neighbor.fullUrl);
-      } else {
-        prefetchImageUrl(neighbor.previewUrl);
-        warmVideoStream(
-          neighbor.videoUrl,
-          idx === activeIndex + 1,
-          defaultVideoQuality
-        );
+    const timer = window.setTimeout(() => {
+      const neighbors = [activeIndex + 1, activeIndex - 1];
+      for (const idx of neighbors) {
+        const neighbor = posts[idx];
+        if (!neighbor) continue;
+        if (neighbor.mediaType === 'image') {
+          prefetchImageUrl(neighbor.fullUrl);
+        } else {
+          prefetchImageUrl(neighbor.previewUrl);
+          warmVideoStream(
+            neighbor.videoUrl,
+            idx === activeIndex + 1,
+            defaultVideoQuality
+          );
+        }
       }
-    }
+    }, 450);
+    return () => window.clearTimeout(timer);
   }, [activeIndex, posts, defaultVideoQuality]);
 
   useEffect(() => {

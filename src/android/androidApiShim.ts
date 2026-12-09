@@ -24,6 +24,7 @@ declare global {
       api?: number[];
       image?: number[];
       video?: number[];
+      warm?: number[];
     };
     __kurobooruHandleBack?: () => boolean;
     __kurobooruOnSiteVerified?: (siteId: string, cookie: string) => void;
@@ -312,10 +313,16 @@ export function installAndroidApiShim(): void {
           blockAi,
           clientAuth,
           ratingFilter,
-          mediaFilter
+          mediaFilter,
+          init?.signal ?? undefined
         );
         return jsonResponse(result);
       } catch (err) {
+        if ((err as Error)?.name === 'AbortError' || init?.signal?.aborted) {
+          const abortErr = new Error('The operation was aborted');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
         const message = err instanceof Error ? err.message : 'Failed to load posts';
         return jsonResponse(
           {

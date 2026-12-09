@@ -797,14 +797,35 @@ function setCachedImageBytes(
 let rule34Queue: Promise<void> = Promise.resolve();
 let nextRule34At = 0;
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function createAbortError(): Error {
+  const err = new Error('The operation was aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(createAbortError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError());
+    };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
 }
 
 async function withRule34Pace<T>(
   minGapMs: number,
-  fn: () => Promise<T>
+  fn: () => Promise<T>,
+  signal?: AbortSignal
 ): Promise<T> {
+  if (signal?.aborted) throw createAbortError();
   const prev = rule34Queue;
   let release!: () => void;
   const gate = new Promise<void>((res) => {
@@ -812,19 +833,20 @@ async function withRule34Pace<T>(
   });
   rule34Queue = prev.then(() => gate);
 
-  await prev;
   try {
+    await prev;
+    if (signal?.aborted) throw createAbortError();
     const now = Date.now();
     if (nextRule34At > now) {
-      await sleep(Math.min(nextRule34At - now, 4000));
+      await sleep(Math.min(nextRule34At - now, 2000), signal);
     }
-    const result = await fn();
-    const finished = Date.now();
-    nextRule34At = Math.max(nextRule34At, finished + minGapMs);
-    return result;
+    nextRule34At = Math.max(nextRule34At, Date.now() + minGapMs);
   } finally {
+    // Release the dispatch gate before the network round-trip so slow/stalled requests never serialize newer searches
     release();
   }
+  if (signal?.aborted) throw createAbortError();
+  return fn();
 }
 
 let gelbooruQueue: Promise<void> = Promise.resolve();
@@ -832,8 +854,10 @@ let nextGelbooruAt = 0;
 
 async function withGelbooruPace<T>(
   minGapMs: number,
-  fn: () => Promise<T>
+  fn: () => Promise<T>,
+  signal?: AbortSignal
 ): Promise<T> {
+  if (signal?.aborted) throw createAbortError();
   const prev = gelbooruQueue;
   let release!: () => void;
   const gate = new Promise<void>((res) => {
@@ -841,19 +865,20 @@ async function withGelbooruPace<T>(
   });
   gelbooruQueue = prev.then(() => gate);
 
-  await prev;
   try {
+    await prev;
+    if (signal?.aborted) throw createAbortError();
     const now = Date.now();
     if (nextGelbooruAt > now) {
-      await sleep(Math.min(nextGelbooruAt - now, 4000));
+      await sleep(Math.min(nextGelbooruAt - now, 2000), signal);
     }
-    const result = await fn();
-    const finished = Date.now();
-    nextGelbooruAt = Math.max(nextGelbooruAt, finished + minGapMs);
-    return result;
+    nextGelbooruAt = Math.max(nextGelbooruAt, Date.now() + minGapMs);
   } finally {
+    // Release the dispatch gate before the network round-trip so slow retries never block newer searches
     release();
   }
+  if (signal?.aborted) throw createAbortError();
+  return fn();
 }
 
 // ── Board Fetchers (with SortOrder + Auth) ──
@@ -1046,7 +1071,8 @@ async function fetchDanbooruPosts(
   sort: SortOrder,
   clientCreds?: SiteCredentials,
   ratingFilter?: RatingFilterSettings,
-  mediaFilter: MediaFilter = 'all'
+  mediaFilter: MediaFilter = 'all',
+  parentSignal?: AbortSignal
 ): Promise<BoardPost[]> {
   const tokens = parseTagQuery(rawTags);
   const auth = resolveDanbooruAuth(clientCreds);
@@ -1108,10 +1134,16 @@ async function fetchDanbooruPosts(
       apiUrl.searchParams.set('tags', queryParts.join(' '));
     }
 
-    const res = await upstreamFetch(apiUrl.toString(), {
-      headers,
-      signal: AbortSignal.timeout(9000),
-    });
+    const { signal, cleanup } = createLinkedTimeoutSignal(9000, parentSignal);
+    let res: Response;
+    try {
+      res = await upstreamFetch(apiUrl.toString(), {
+        headers,
+        signal,
+      });
+    } finally {
+      cleanup();
+    }
 
     if (res.status === 401 || res.status === 403) {
       throw new Error(
@@ -1157,7 +1189,8 @@ async function fetchPahealPosts(
   page: number,
   sort: SortOrder,
   clientCreds?: SiteCredentials,
-  mediaFilter: MediaFilter = 'all'
+  mediaFilter: MediaFilter = 'all',
+  parentSignal?: AbortSignal
 ): Promise<BoardPost[]> {
   const tokens = parseTagQuery(rawTags);
   const auth = resolvePahealAuth(clientCreds);
@@ -1202,10 +1235,16 @@ async function fetchPahealPosts(
       apiUrl.searchParams.set('tags', queryParts.join(' '));
     }
 
-    const res = await upstreamFetch(apiUrl.toString(), {
-      headers,
-      signal: AbortSignal.timeout(9500),
-    });
+    const { signal, cleanup } = createLinkedTimeoutSignal(9500, parentSignal);
+    let res: Response;
+    try {
+      res = await upstreamFetch(apiUrl.toString(), {
+        headers,
+        signal,
+      });
+    } finally {
+      cleanup();
+    }
 
     if (!res.ok) {
       throw new Error(`rule34.paheal.net returned HTTP ${res.status}`);
@@ -1249,7 +1288,8 @@ async function fetchRule34Posts(
   sort: SortOrder,
   clientCreds?: SiteCredentials,
   ratingFilter?: RatingFilterSettings,
-  mediaFilter: MediaFilter = 'all'
+  mediaFilter: MediaFilter = 'all',
+  parentSignal?: AbortSignal
 ): Promise<BoardPost[]> {
   const creds = resolveRule34Auth(clientCreds);
 
@@ -1304,14 +1344,20 @@ async function fetchRule34Posts(
   }
 
   return withRule34Pace(120, async () => {
-    const res = await upstreamFetch(apiUrl.toString(), {
-      headers: {
-        'User-Agent': BROWSER_UA,
-        Referer: 'https://rule34.xxx/',
-        Accept: 'application/json',
-      },
-      signal: AbortSignal.timeout(9000),
-    });
+    const { signal, cleanup } = createLinkedTimeoutSignal(9000, parentSignal);
+    let res: Response;
+    try {
+      res = await upstreamFetch(apiUrl.toString(), {
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Referer: 'https://rule34.xxx/',
+          Accept: 'application/json',
+        },
+        signal,
+      });
+    } finally {
+      cleanup();
+    }
 
     if (!res.ok) {
       throw new Error(`rule34.xxx API returned HTTP ${res.status}`);
@@ -1349,7 +1395,7 @@ async function fetchRule34Posts(
       .filter((p) => matchesMediaFilter(p, mediaFilter))
       .slice(0, 30);
     return enrichBooruPostsTagCategoriesFast(filtered);
-  });
+  }, parentSignal);
 }
 
 async function fetchGelbooruPosts(
@@ -1358,7 +1404,8 @@ async function fetchGelbooruPosts(
   sort: SortOrder,
   clientCreds?: SiteCredentials,
   ratingFilter?: RatingFilterSettings,
-  mediaFilter: MediaFilter = 'all'
+  mediaFilter: MediaFilter = 'all',
+  parentSignal?: AbortSignal
 ): Promise<BoardPost[]> {
   const creds = resolveGelbooruAuth(clientCreds);
 
@@ -1410,9 +1457,14 @@ async function fetchGelbooruPosts(
     const timeouts = [5000, 6500];
 
     for (let attempt = 0; attempt < timeouts.length; attempt++) {
+      if (parentSignal?.aborted) throw createAbortError();
       if (attempt > 0) {
-        await new Promise((r) => setTimeout(r, 350));
+        await sleep(350, parentSignal);
       }
+      const { signal, cleanup } = createLinkedTimeoutSignal(
+        timeouts[attempt],
+        parentSignal
+      );
       try {
         const res = await upstreamFetch(apiUrl.toString(), {
           headers: {
@@ -1420,7 +1472,7 @@ async function fetchGelbooruPosts(
             Referer: 'https://gelbooru.com/',
             Accept: 'application/json',
           },
-          signal: AbortSignal.timeout(timeouts[attempt]),
+          signal,
         });
 
         if (res.status === 401 || res.status === 403) {
@@ -1467,16 +1519,19 @@ async function fetchGelbooruPosts(
           .filter((p) => matchesMediaFilter(p, mediaFilter));
         return enrichBooruPostsTagCategoriesFast(filtered);
       } catch (err) {
+        if (parentSignal?.aborted) throw createAbortError();
         const typed = err as Error & { authRequired?: boolean };
         if (typed?.authRequired) throw err;
         lastError = err;
+      } finally {
+        cleanup();
       }
     }
 
     throw lastError instanceof Error
       ? lastError
       : new Error('gelbooru.com request timed out');
-  });
+  }, parentSignal);
 }
 
 async function fetchTbibPosts(
@@ -1485,7 +1540,8 @@ async function fetchTbibPosts(
   sort: SortOrder,
   clientCreds?: SiteCredentials,
   ratingFilter?: RatingFilterSettings,
-  mediaFilter: MediaFilter = 'all'
+  mediaFilter: MediaFilter = 'all',
+  parentSignal?: AbortSignal
 ): Promise<BoardPost[]> {
   const tokens = parseTagQuery(rawTags);
   const creds = resolveTbibAuth(clientCreds);
@@ -1534,15 +1590,20 @@ async function fetchTbibPosts(
     let res: Response | null = null;
     let lastError: unknown = null;
     for (const timeoutMs of [5500, 7500]) {
+      if (parentSignal?.aborted) throw createAbortError();
+      const { signal, cleanup } = createLinkedTimeoutSignal(timeoutMs, parentSignal);
       try {
         const attempt = await upstreamFetch(apiUrl.toString(), {
           headers,
-          signal: AbortSignal.timeout(timeoutMs),
+          signal,
         });
         res = attempt;
         break;
       } catch (err) {
+        if (parentSignal?.aborted) throw createAbortError();
         lastError = err;
+      } finally {
+        cleanup();
       }
     }
 
@@ -1594,7 +1655,8 @@ async function fetchAllTheFallenPosts(
   sort: SortOrder,
   clientCreds?: SiteCredentials,
   ratingFilter?: RatingFilterSettings,
-  mediaFilter: MediaFilter = 'all'
+  mediaFilter: MediaFilter = 'all',
+  parentSignal?: AbortSignal
 ): Promise<BoardPost[]> {
   const tokens = parseTagQuery(rawTags);
   const auth = resolveAllTheFallenAuth(clientCreds);
@@ -1710,10 +1772,16 @@ async function fetchAllTheFallenPosts(
       apiUrl.searchParams.set('api_key', auth.apiKey);
     }
 
-    const res = await upstreamFetch(apiUrl.toString(), {
-      headers,
-      signal: AbortSignal.timeout(9500),
-    });
+    const { signal, cleanup } = createLinkedTimeoutSignal(9500, parentSignal);
+    let res: Response;
+    try {
+      res = await upstreamFetch(apiUrl.toString(), {
+        headers,
+        signal,
+      });
+    } finally {
+      cleanup();
+    }
 
     if (res.status === 401 || res.status === 403) {
       const err = new Error(
@@ -1821,12 +1889,16 @@ const r34vIdCache = new Map<
   string,
   { id: string; kind: 'tag' | 'category' | 'model'; tag: string; expiresAt: number }
 >();
+const MAX_R34V_ID_CACHE = 1000;
 
 async function queryRule34VideoAutocompleteEndpoint(
   endpoint: 'tags_json.php' | 'categories_json.php' | 'models_json.php',
   kind: 'tag' | 'category' | 'model',
-  term: string
+  term: string,
+  parentSignal?: AbortSignal
 ): Promise<RawTagSuggestion[]> {
+  if (parentSignal?.aborted) return [];
+  const { signal, cleanup } = createLinkedTimeoutSignal(2600, parentSignal);
   try {
     const url = new URL(`https://rule34video.com/${endpoint}`);
     url.searchParams.set('q', term.replace(/_/g, ' '));
@@ -1840,7 +1912,7 @@ async function queryRule34VideoAutocompleteEndpoint(
         Accept: 'application/json,text/plain,*/*',
         'X-Requested-With': 'XMLHttpRequest',
       },
-      signal: AbortSignal.timeout(2600),
+      signal,
     });
     if (!res.ok) return [];
     const json = await res.json();
@@ -1849,6 +1921,10 @@ async function queryRule34VideoAutocompleteEndpoint(
       if (item.r34vId) {
         const normKey = normalizeRule34VideoTagKey(item.tag);
         if (normKey) {
+          if (r34vIdCache.size >= MAX_R34V_ID_CACHE) {
+            const oldest = r34vIdCache.keys().next().value;
+            if (oldest !== undefined) r34vIdCache.delete(oldest);
+          }
           r34vIdCache.set(`${kind}:${normKey}`, {
             id: item.r34vId,
             kind,
@@ -1861,12 +1937,16 @@ async function queryRule34VideoAutocompleteEndpoint(
     return parsed;
   } catch {
     return [];
+  } finally {
+    cleanup();
   }
 }
 
 async function resolveRule34VideoExactSingleId(
-  rawTerm: string
+  rawTerm: string,
+  parentSignal?: AbortSignal
 ): Promise<{ id: string; kind: 'tag' | 'category' | 'model'; tag: string } | null> {
+  if (parentSignal?.aborted) throw createAbortError();
   const normKey = normalizeRule34VideoTagKey(rawTerm);
   if (!normKey) return null;
 
@@ -1878,13 +1958,14 @@ async function resolveRule34VideoExactSingleId(
   }
 
   const [tagsRes, catsRes, modelsRes] = await Promise.all([
-    queryRule34VideoAutocompleteEndpoint('tags_json.php', 'tag', normKey),
+    queryRule34VideoAutocompleteEndpoint('tags_json.php', 'tag', normKey, parentSignal),
     queryRule34VideoAutocompleteEndpoint(
       'categories_json.php',
       'category',
-      normKey
+      normKey,
+      parentSignal
     ),
-    queryRule34VideoAutocompleteEndpoint('models_json.php', 'model', normKey),
+    queryRule34VideoAutocompleteEndpoint('models_json.php', 'model', normKey, parentSignal),
   ]);
 
   const exactMatches = [...tagsRes, ...catsRes, ...modelsRes].filter(
@@ -1904,7 +1985,8 @@ async function resolveRule34VideoExactSingleId(
 }
 
 async function resolveRule34VideoTokenIds(
-  rawTag: string
+  rawTag: string,
+  parentSignal?: AbortSignal
 ): Promise<
   | { status: 'inherent' }
   | {
@@ -1919,7 +2001,7 @@ async function resolveRule34VideoTokenIds(
     return { status: 'inherent' };
   }
 
-  const direct = await resolveRule34VideoExactSingleId(rawTag);
+  const direct = await resolveRule34VideoExactSingleId(rawTag, parentSignal);
   if (direct) {
     return { status: 'resolved', items: [direct] };
   }
@@ -1928,8 +2010,8 @@ async function resolveRule34VideoTokenIds(
   const decomposed = decomposeBooruQualifiedTag(rawTag);
   if (decomposed) {
     const [baseHit, qualHit] = await Promise.all([
-      resolveRule34VideoExactSingleId(decomposed.base),
-      resolveRule34VideoExactSingleId(decomposed.qualifier),
+      resolveRule34VideoExactSingleId(decomposed.base, parentSignal),
+      resolveRule34VideoExactSingleId(decomposed.qualifier, parentSignal),
     ]);
     if (baseHit && qualHit) {
       return { status: 'resolved', items: [baseHit, qualHit] };
@@ -1951,8 +2033,10 @@ async function fetchRule34VideoPosts(
   page: number,
   sort: SortOrder,
   clientAuth?: BoardAuthMap,
-  mediaFilter: MediaFilter = 'all'
+  mediaFilter: MediaFilter = 'all',
+  parentSignal?: AbortSignal
 ): Promise<{ posts: BoardPost[]; hasMore: boolean }> {
+  if (parentSignal?.aborted) throw createAbortError();
   if (mediaFilter === 'image' || mediaFilter === 'gif') {
     return { posts: [], hasMore: false };
   }
@@ -1968,8 +2052,9 @@ async function fetchRule34VideoPosts(
 
   let targetUrl: string;
   const resolvedOutcomes = await Promise.all(
-    included.map((t) => resolveRule34VideoTokenIds(t.tag))
+    included.map((t) => resolveRule34VideoTokenIds(t.tag, parentSignal))
   );
+  if (parentSignal?.aborted) throw createAbortError();
 
   // Never fall back to fuzzy substring tags or full-text OR searches that return videos missing searched tags
   if (resolvedOutcomes.some((o) => o.status === 'unmatched')) {
@@ -2042,10 +2127,17 @@ async function fetchRule34VideoPosts(
     headers.Cookie = cookie;
   }
 
-  const res = await upstreamFetch(targetUrl, {
-    headers,
-    signal: AbortSignal.timeout(9500),
-  });
+  const { signal: listSignal, cleanup: cleanupListSignal } =
+    createLinkedTimeoutSignal(9500, parentSignal);
+  let res: Response;
+  try {
+    res = await upstreamFetch(targetUrl, {
+      headers,
+      signal: listSignal,
+    });
+  } finally {
+    cleanupListSignal();
+  }
 
   if (res.status === 404) {
     return { posts: [], hasMore: false };
@@ -2058,35 +2150,84 @@ async function fetchRule34VideoPosts(
   const candidates = parseRule34VideoListHtml(html);
   const excludedTags = excluded.map((t) => normalizeRule34VideoTagKey(t.tag));
   const verifyTags = requiredTags.size > 0 || excludedTags.length > 0;
-  const posts: BoardPost[] = [];
-  for (let offset = 0; offset < candidates.length; offset += 6) {
-    const batch = await Promise.all(candidates.slice(offset, offset + 6).map(async (post) => {
+  const TARGET_POST_COUNT = 24;
+  let posts: BoardPost[];
+
+  if (!verifyTags) {
+    const now = Date.now();
+    posts = candidates.slice(0, TARGET_POST_COUNT).map((post) => {
       const cached = postTagsCache.get(post.uid);
-      const detail = cached && cached.expiresAt > Date.now()
-        ? cached.data
-        : verifyTags
-          ? await fetchAndCacheRule34VideoDetail(post.postUrl, post.id, clientAuth)
-          : null;
-      if (verifyTags) {
-        if (!detail?.tags.length) return null;
-        const tags = new Set(detail.tags.map(normalizeRule34VideoTagKey));
-        if ([...requiredTags].some((tag) => !tags.has(tag)) ||
-            excludedTags.some((tag) => tags.has(tag))) return null;
-      }
-      return detail ? {
-        ...post,
-        tags: detail.tags,
-        categorizedTags: detail.categorizedTags,
-        author: detail.author || post.author,
-        tagsLoaded: true,
-      } : post;
-    }));
-    posts.push(...batch.filter((post): post is BoardPost => post !== null));
+      const detail = cached && cached.expiresAt > now ? cached.data : null;
+      return detail
+        ? {
+            ...post,
+            tags: detail.tags,
+            categorizedTags: detail.categorizedTags,
+            author: detail.author || post.author,
+            tagsLoaded: true,
+          }
+        : post;
+    });
+  } else {
+    // Sliding concurrency-8 worker pool with early stop at 24 verified matches and time budget
+    // so tag verification never stalls behind sequential 6-item barriers over 60+ HTML pages.
+    const toInspect = candidates.slice(0, 36);
+    const verifiedSlots: Array<BoardPost | null> = new Array(toInspect.length).fill(null);
+    const requiredList = Array.from(requiredTags);
+    const verifyDeadline = Date.now() + 5500;
+    let nextIdx = 0;
+    let matchedCount = 0;
+
+    const workerCount = Math.min(8, toInspect.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (true) {
+          if (parentSignal?.aborted) return;
+          if (matchedCount >= TARGET_POST_COUNT) return;
+          if (matchedCount > 0 && Date.now() > verifyDeadline) return;
+          const idx = nextIdx++;
+          if (idx >= toInspect.length) return;
+
+          const post = toInspect[idx];
+          const cached = postTagsCache.get(post.uid);
+          const detail =
+            cached && cached.expiresAt > Date.now()
+              ? cached.data
+              : await fetchAndCacheRule34VideoDetail(
+                  post.postUrl,
+                  post.id,
+                  clientAuth,
+                  parentSignal
+                );
+          if (parentSignal?.aborted) return;
+          if (!detail?.tags.length) continue;
+
+          const tags = new Set(detail.tags.map(normalizeRule34VideoTagKey));
+          if (
+            requiredList.some((tag) => !tags.has(tag)) ||
+            excludedTags.some((tag) => tags.has(tag))
+          ) {
+            continue;
+          }
+          verifiedSlots[idx] = {
+            ...post,
+            tags: detail.tags,
+            categorizedTags: detail.categorizedTags,
+            author: detail.author || post.author,
+            tagsLoaded: true,
+          };
+          matchedCount++;
+        }
+      })
+    );
+    if (parentSignal?.aborted) throw createAbortError();
+    posts = verifiedSlots.filter((post): post is BoardPost => post !== null);
   }
+
   if (sort === 'oldest') {
     posts.reverse();
   }
-  return { posts: posts.slice(0, 24), hasMore: candidates.length > 0 };
+  return { posts: posts.slice(0, TARGET_POST_COUNT), hasMore: candidates.length > 0 };
 }
 
 // ── Main Multi-Board Fetch ──
@@ -2119,8 +2260,12 @@ export async function fetchBoardPosts(
   blockAi = false,
   clientAuth?: BoardAuthMap,
   ratingFilter: RatingFilterSettings = ALL_RATINGS_ENABLED,
-  mediaFilter: MediaFilter = 'all'
+  mediaFilter: MediaFilter = 'all',
+  signal?: AbortSignal
 ): Promise<PostsResponse> {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
   if (
     source === 'rule34video' &&
     (mediaFilter === 'image' || mediaFilter === 'gif')
@@ -2165,28 +2310,6 @@ export async function fetchBoardPosts(
         )
       : [source];
 
-  const withAllSitesDeadline = <T,>(
-    promise: Promise<T>,
-    srcName: BoardSource
-  ): Promise<T> => {
-    if (source !== 'all') return promise;
-    return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        reject(new Error(`${srcName} timed out`));
-      }, 4800);
-      promise.then(
-        (val) => {
-          clearTimeout(timer);
-          resolve(val);
-        },
-        (err) => {
-          clearTimeout(timer);
-          reject(err);
-        }
-      );
-    });
-  };
-
   const results = await Promise.all(
     targetSources.map(
       async (
@@ -2198,90 +2321,81 @@ export async function fetchBoardPosts(
         error?: string;
         authRequired?: boolean;
       }> => {
+        const boardTimeout =
+          source === 'all'
+            ? createLinkedTimeoutSignal(4800, signal)
+            : { signal, cleanup: () => undefined };
+        const boardSignal = boardTimeout.signal;
         try {
           let posts: BoardPost[];
           let hasMore = false;
           if (src === 'danbooru') {
-            posts = await withAllSitesDeadline(
-              fetchDanbooruPosts(
-                rawTags,
-                page,
-                sort,
-                clientAuth?.danbooru,
-                ratingFilter,
-                mediaFilter
-              ),
-              src
+            posts = await fetchDanbooruPosts(
+              rawTags,
+              page,
+              sort,
+              clientAuth?.danbooru,
+              ratingFilter,
+              mediaFilter,
+              boardSignal
             );
           } else if (src === 'paheal') {
-            posts = await withAllSitesDeadline(
-              fetchPahealPosts(
-                rawTags,
-                page,
-                sort,
-                clientAuth?.paheal,
-                mediaFilter
-              ),
-              src
+            posts = await fetchPahealPosts(
+              rawTags,
+              page,
+              sort,
+              clientAuth?.paheal,
+              mediaFilter,
+              boardSignal
             );
           } else if (src === 'gelbooru') {
-            posts = await withAllSitesDeadline(
-              fetchGelbooruPosts(
-                rawTags,
-                page,
-                sort,
-                clientAuth?.gelbooru,
-                ratingFilter,
-                mediaFilter
-              ),
-              src
+            posts = await fetchGelbooruPosts(
+              rawTags,
+              page,
+              sort,
+              clientAuth?.gelbooru,
+              ratingFilter,
+              mediaFilter,
+              boardSignal
             );
           } else if (src === 'tbib') {
-            posts = await withAllSitesDeadline(
-              fetchTbibPosts(
-                rawTags,
-                page,
-                sort,
-                clientAuth?.tbib,
-                ratingFilter,
-                mediaFilter
-              ),
-              src
+            posts = await fetchTbibPosts(
+              rawTags,
+              page,
+              sort,
+              clientAuth?.tbib,
+              ratingFilter,
+              mediaFilter,
+              boardSignal
             );
           } else if (src === 'allthefallen') {
-            posts = await withAllSitesDeadline(
-              fetchAllTheFallenPosts(
-                rawTags,
-                page,
-                sort,
-                clientAuth?.allthefallen,
-                ratingFilter,
-                mediaFilter
-              ),
-              src
+            posts = await fetchAllTheFallenPosts(
+              rawTags,
+              page,
+              sort,
+              clientAuth?.allthefallen,
+              ratingFilter,
+              mediaFilter,
+              boardSignal
             );
           } else if (src === 'rule34video') {
-            ({ posts, hasMore } = await withAllSitesDeadline(
-              fetchRule34VideoPosts(
-                rawTags,
-                page,
-                sort,
-                clientAuth,
-                mediaFilter
-              ),
-              src
+            ({ posts, hasMore } = await fetchRule34VideoPosts(
+              rawTags,
+              page,
+              sort,
+              clientAuth,
+              mediaFilter,
+              boardSignal
             ));
           } else {
-            posts = await withAllSitesDeadline(
-              fetchRule34Posts(
-                rawTags,
-                page,
-                sort,
-                clientAuth?.rule34,
-                ratingFilter,
-                mediaFilter
-              ),
-              src
+            posts = await fetchRule34Posts(
+              rawTags,
+              page,
+              sort,
+              clientAuth?.rule34,
+              ratingFilter,
+              mediaFilter,
+              boardSignal
             );
           }
           const mediaAndRatingFiltered = filterPostsByRatings(
@@ -2294,14 +2408,20 @@ export async function fetchBoardPosts(
             hasMore: ratingFilter.explicit && hasMore,
           };
         } catch (err) {
+          if (signal?.aborted) throw createAbortError();
           const typed = err as Error & { authRequired?: boolean };
-          const message = typed?.message || 'Upstream request failed';
+          const message =
+            source === 'all' && boardSignal?.aborted
+              ? `${src} timed out`
+              : typed?.message || 'Upstream request failed';
           return {
             source: src,
             posts: [],
             error: message,
             authRequired: Boolean(typed?.authRequired),
           };
+        } finally {
+          boardTimeout.cleanup();
         }
       }
     )
@@ -2396,9 +2516,11 @@ const inFlightRule34VideoDetails = new Map<
 async function fetchAndCacheRule34VideoDetail(
   postUrl: string,
   idHint?: string,
-  clientAuth?: BoardAuthMap
+  clientAuth?: BoardAuthMap,
+  parentSignal?: AbortSignal
 ): Promise<Rule34VideoDetailResult | null> {
   if (!isAllowedMediaUrl(postUrl, 'rule34video')) return null;
+  if (parentSignal?.aborted) return null;
 
   const existingFlight = inFlightRule34VideoDetails.get(postUrl);
   if (existingFlight) {
@@ -2406,6 +2528,7 @@ async function fetchAndCacheRule34VideoDetail(
   }
 
   const task = (async (): Promise<Rule34VideoDetailResult | null> => {
+    const { signal, cleanup } = createLinkedTimeoutSignal(4500, parentSignal);
     try {
       const auth = resolveRule34VideoAuth(clientAuth?.rule34video);
       const headers: Record<string, string> = {
@@ -2418,7 +2541,7 @@ async function fetchAndCacheRule34VideoDetail(
 
       const res = await upstreamFetch(postUrl, {
         headers,
-        signal: AbortSignal.timeout(8000),
+        signal,
       });
       if (!res.ok) return null;
 
@@ -2460,6 +2583,8 @@ async function fetchAndCacheRule34VideoDetail(
       };
     } catch {
       return null;
+    } finally {
+      cleanup();
     }
   })();
 

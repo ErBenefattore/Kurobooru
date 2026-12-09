@@ -8,31 +8,22 @@ import {
 // Limit simultaneous multi-MB full-size upgrades so fast previews, videos, and /api/posts
 // are never starved behind concurrent 15 MB PNG downloads on HTTP/1.1 localhost proxies.
 const MAX_CONCURRENT_FULL_UPGRADES = 4;
+const FULL_UPGRADE_WATCHDOG_MS = 12_000;
 let activeFullUpgrades = 0;
 const fullUpgradeQueue: Array<() => void> = [];
 
 function enqueueFullUpgrade(grant: () => void, highPriority = false): () => void {
   let active = false;
   let cancelled = false;
+  let watchdogTimer: number | null = null;
 
-  const tryStart = () => {
-    if (cancelled || active) return;
-    if (activeFullUpgrades < MAX_CONCURRENT_FULL_UPGRADES) {
-      active = true;
-      activeFullUpgrades++;
-      grant();
-    } else if (highPriority) {
-      fullUpgradeQueue.unshift(tryStart);
-    } else {
-      fullUpgradeQueue.push(tryStart);
-    }
-  };
-
-  tryStart();
-
-  return () => {
+  const release = () => {
     if (cancelled) return;
     cancelled = true;
+    if (watchdogTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(watchdogTimer);
+      watchdogTimer = null;
+    }
     if (active) {
       active = false;
       activeFullUpgrades = Math.max(0, activeFullUpgrades - 1);
@@ -43,6 +34,26 @@ function enqueueFullUpgrade(grant: () => void, highPriority = false): () => void
       if (idx >= 0) fullUpgradeQueue.splice(idx, 1);
     }
   };
+
+  const tryStart = () => {
+    if (cancelled || active) return;
+    if (activeFullUpgrades < MAX_CONCURRENT_FULL_UPGRADES) {
+      active = true;
+      activeFullUpgrades++;
+      if (typeof window !== 'undefined') {
+        watchdogTimer = window.setTimeout(release, FULL_UPGRADE_WATCHDOG_MS);
+      }
+      grant();
+    } else if (highPriority) {
+      fullUpgradeQueue.unshift(tryStart);
+    } else {
+      fullUpgradeQueue.push(tryStart);
+    }
+  };
+
+  tryStart();
+
+  return release;
 }
 
 interface ResilientImageProps {
@@ -139,6 +150,8 @@ export const ResilientImage = memo(function ResilientImage({
 
   useEffect(() => {
     loadGenRef.current += 1;
+    releaseSlotRef.current?.();
+    releaseSlotRef.current = null;
     setCandidateIdx(0);
     setPlaceholderIdx(0);
     setFailed(false);
@@ -381,7 +394,7 @@ export const ResilientImage = memo(function ResilientImage({
           ref={imgRef}
           src={activeSrc}
           alt={loaded ? alt : ''}
-          loading={priority ? 'eager' : 'lazy'}
+          loading={needsStagedUpgrade || priority ? 'eager' : 'lazy'}
           fetchPriority={priority ? 'high' : needsStagedUpgrade ? 'low' : 'auto'}
           decoding={priority && !immediate ? 'sync' : 'async'}
           referrerPolicy="no-referrer"
