@@ -4,6 +4,11 @@ All notable changes and downloadable Android APK builds of **Kurobooru** are doc
 
 ---
 
+## v1.3.6 (versionCode 24)
+- **Eliminated 20-Second Video Stalls & Progressive Slowdown:** Switched `/api/video` to `Cache-Control: no-store` to avoid Chromium's 20-second `HttpCache` exclusive entry lock and WebView disk-cache thrashing, and fixed inline and fullscreen `<video>` cleanup so scrolled-past and swiped-past videos immediately abort HTTP streams and release Android hardware `MediaCodec` decoders.
+- **Leak-Free Android Proxy & Dedicated Warm Lane:** Fixed `DeferredTailInputStream` response leaks and lazy `moov`-at-tail handling, wired immediate `Call.cancel()` on mid-stream closes, pooled NanoHTTPD threads with a 15s idle timeout, expanded video/API worker ports, isolated background video warming to its own LIFO lane, and paused background preloads while an active video is cold-loading.
+- **Faster Post & Image Loading:** Fixed the `ResilientImage` global 4-slot upgrade deadlock, propagated `AbortSignal` through the Android API shim to cancel stale searches, replaced sequential Rule34Video tag-verification barriers with a concurrency-8 pool with early exit, made Gelbooru/Rule34 pacing non-blocking across retries, and added a 6.5s per-board timeout in All Sites mode.
+
 ## v1.3.5 (versionCode 23)
 - Fullscreen hold-to-2× gives one haptic pulse when fast-forward starts.
 - Media filters apply alongside tag searches. Gelbooru video results include WebM uploads, and Rule34Video checks required and excluded tags against each video's tags.
