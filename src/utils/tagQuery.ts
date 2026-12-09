@@ -225,6 +225,70 @@ export function filterPostsByExcludedTags(
   });
 }
 
+const META_TAG_PREFIX_RE =
+  /^(?:rating|order|sort|score|parent|pool|id|md5|user|fav|width|height|filetype|file_ext|status|source|date|age|limit|ext)[=:]/i;
+
+/**
+ * Verifies returned posts actually contain every non-meta included search tag,
+ * preventing boards that ignore unknown tags from leaking unrelated results.
+ */
+export function filterPostsByIncludedTags(
+  posts: BoardPost[],
+  tokens: TagToken[]
+): BoardPost[] {
+  const required = tokens
+    .filter((t) => !t.excluded)
+    .map((t) => t.tag.trim().toLowerCase())
+    .filter((tag) => tag.length > 0 && !META_TAG_PREFIX_RE.test(tag));
+
+  if (required.length === 0) return posts;
+
+  const matchers = required.map((req) => {
+    if (req === 'video' || req === 'mp4' || req === 'webm') {
+      return (post: BoardPost, tagSet: Set<string>) =>
+        post.mediaType === 'video' || tagSet.has(req);
+    }
+    if (req === 'gif' || req === 'animated_gif') {
+      return (post: BoardPost, tagSet: Set<string>) =>
+        Boolean(post.isAnimatedGif) || tagSet.has(req);
+    }
+    if (req === 'animated') {
+      return (post: BoardPost, tagSet: Set<string>) =>
+        post.mediaType === 'video' ||
+        Boolean(post.isAnimatedGif) ||
+        tagSet.has('animated');
+    }
+    if (req.includes('*')) {
+      const escaped = req
+        .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+        .replace(/\*/g, '.*');
+      const re = new RegExp(`^${escaped}$`, 'i');
+      return (_post: BoardPost, tagSet: Set<string>) => {
+        for (const t of tagSet) {
+          if (re.test(t)) return true;
+        }
+        return false;
+      };
+    }
+    const underscored = req.replace(/\s+/g, '_');
+    const spaced = req.replace(/_/g, ' ');
+    return (_post: BoardPost, tagSet: Set<string>) =>
+      tagSet.has(req) || tagSet.has(underscored) || tagSet.has(spaced);
+  });
+
+  return posts.filter((post) => {
+    if (!post.tags || post.tags.length === 0) return false;
+    const tagSet = new Set<string>();
+    for (const raw of post.tags) {
+      const low = raw.trim().toLowerCase();
+      if (!low) continue;
+      tagSet.add(low);
+      tagSet.add(low.replace(/\s+/g, '_'));
+    }
+    return matchers.every((fn) => fn(post, tagSet));
+  });
+}
+
 export function filterPostsBySiteBlacklists(
   posts: BoardPost[],
   siteBlacklists: Partial<Record<BoardSource, string[]>>,

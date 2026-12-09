@@ -10,7 +10,7 @@ import type {
 import type { FavouritePost } from './favourites';
 import { resolveDirectCdnImageUrl } from './authHeader';
 
-export const APP_VERSION = '1.4.0';
+export const APP_VERSION = '1.4.1';
 
 const SAVED_SEARCHES_KEY = 'kurobooru_saved_searches_v1';
 const RECENT_SEARCHES_KEY = 'kurobooru_recent_searches_v1';
@@ -25,7 +25,7 @@ const MAX_RECENT_SEARCHES = 20;
 const MAX_COLLECTIONS = 60;
 const MAX_SUBSCRIPTIONS = 80;
 const MAX_DOWNLOADED = 5000;
-export const MAX_HISTORY = 1500;
+export const MAX_HISTORY = 350;
 
 export function loadSavedSearches(): SavedSearch[] {
   if (typeof window === 'undefined') return [];

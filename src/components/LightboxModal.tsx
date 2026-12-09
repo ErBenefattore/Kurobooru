@@ -37,8 +37,6 @@ import type {
 import {
   buildAuthHeaders,
   prefetchImageUrl,
-  resolveDirectCdnImageUrl,
-  toShardedImageProxyUrl,
   warmVideoStream,
 } from '../utils/authHeader';
 import { triggerHaptic } from '../utils/haptics';
@@ -264,12 +262,14 @@ export function LightboxModal({
     setVariantOverride(null);
   }, [activeIndex, basePost?.uid]);
 
-  // Record browsing history whenever a post is viewed in fullscreen
+  // Record browsing history once per unique viewed post UID
+  const postUid = post?.uid ?? null;
   useEffect(() => {
     if (post && onRecordView) {
       onRecordView(post);
     }
-  }, [post, onRecordView]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [postUid]);
 
   // Fetch single-board Parent/Child Variant family whenever the base post has parent or children
   useEffect(() => {
@@ -972,9 +972,6 @@ export function LightboxModal({
             {familyPosts.map((variant, idx) => {
               const isSelected = variant.uid === post.uid;
               const isParent = variant.id === familyRootId;
-              const thumbSrc =
-                resolveDirectCdnImageUrl(variant.thumbUrl) ||
-                toShardedImageProxyUrl(variant.thumbUrl);
               return (
                 <button
                   key={variant.uid}
@@ -990,13 +987,17 @@ export function LightboxModal({
                       : 'border-white/15 opacity-75 hover:opacity-100'
                   }`}
                 >
-                  <img
-                    src={thumbSrc}
+                  <ResilientImage
+                    src={variant.thumbUrl || variant.previewUrl}
+                    fallbackSrc={variant.previewUrl}
                     alt={variant.title}
-                    loading="lazy"
+                    immediate
+                    priority
+                    loadingMinHeightClass=""
+                    containerClassName="h-full w-full bg-md-surface-high"
                     className="h-full w-full object-cover"
                   />
-                  <span className="absolute right-0 bottom-0 left-0 bg-black/70 text-center font-mono text-[8px] font-bold text-white">
+                  <span className="pointer-events-none absolute right-0 bottom-0 left-0 bg-black/70 text-center font-mono text-[8px] font-bold text-white">
                     {isParent ? 'P' : `#${idx + 1}`}
                   </span>
                 </button>

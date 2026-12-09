@@ -2,8 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
+  Compass,
   Globe,
   Heart,
+  History,
   Play,
   RefreshCw,
   Rss,
@@ -30,7 +32,8 @@ interface HeaderProps {
   onToggleForYou?: () => void;
   showHistory?: boolean;
   historyCount?: number;
-  onExitHistory?: () => void;
+  onOpenHistory?: () => void;
+  onExitSpecialViews?: () => void;
   isLoading: boolean;
   showSearchTrigger?: boolean;
   searchDrawerOpen?: boolean;
@@ -123,32 +126,37 @@ export function Header({
   onToggleForYou,
   showHistory = false,
   historyCount = 0,
-  onExitHistory,
+  onOpenHistory,
+  onExitSpecialViews,
   isLoading,
   showSearchTrigger = false,
   searchDrawerOpen = false,
   hasActiveQuery = false,
   onToggleSearchDrawer,
 }: HeaderProps) {
-  const [menuOpen, setMenuOpen] = useState(false);
+  const [siteMenuOpen, setSiteMenuOpen] = useState(false);
+  const [feedMenuOpen, setFeedMenuOpen] = useState(false);
   const switcherRef = useRef<HTMLDivElement | null>(null);
+  const feedRef = useRef<HTMLDivElement | null>(null);
   const isAndroidApp = isAndroidAppEnvironment();
 
   const currentSite = SITES.find((s) => s.id === activeSource) || SITES[0];
 
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!siteMenuOpen && !feedMenuOpen) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (
-        switcherRef.current &&
-        !switcherRef.current.contains(e.target as Node)
-      ) {
-        setMenuOpen(false);
+      const target = e.target as Node;
+      if (switcherRef.current && !switcherRef.current.contains(target)) {
+        setSiteMenuOpen(false);
+      }
+      if (feedRef.current && !feedRef.current.contains(target)) {
+        setFeedMenuOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setMenuOpen(false);
+        setSiteMenuOpen(false);
+        setFeedMenuOpen(false);
       }
     };
     window.addEventListener('mousedown', onPointerDown);
@@ -157,7 +165,56 @@ export function Header({
       window.removeEventListener('mousedown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [menuOpen]);
+  }, [siteMenuOpen, feedMenuOpen]);
+
+  const activeFeedKind = showHistory
+    ? 'history'
+    : showFavourites
+      ? 'favourites'
+      : showFollowing
+        ? 'following'
+        : showForYou
+          ? 'foryou'
+          : 'browse';
+
+  const feedMeta =
+    activeFeedKind === 'favourites'
+      ? {
+          label: 'Favourites',
+          Icon: Heart,
+          pillClass: 'border-rose-400/60 bg-rose-500/20 text-rose-200',
+          iconClass: 'fill-rose-400 text-rose-400',
+        }
+      : activeFeedKind === 'foryou'
+        ? {
+            label: 'For You',
+            Icon: Sparkles,
+            pillClass: 'border-amber-400/60 bg-amber-500/20 text-amber-200',
+            iconClass: '',
+          }
+        : activeFeedKind === 'following'
+          ? {
+              label: 'Following',
+              Icon: Rss,
+              pillClass: 'border-md-primary/70 bg-md-primary-container text-md-on-primary-container',
+              iconClass: '',
+            }
+          : activeFeedKind === 'history'
+            ? {
+                label: 'History',
+                Icon: History,
+                pillClass: 'border-md-primary/70 bg-md-primary-container text-md-on-primary-container',
+                iconClass: '',
+              }
+            : {
+                label: 'Feeds',
+                Icon: Compass,
+                pillClass:
+                  'border-md-outline-variant/60 bg-md-surface-container text-md-on-surface-variant hover:bg-md-surface-high hover:text-md-on-surface',
+                iconClass: '',
+              };
+
+  const ActiveFeedIcon = feedMeta.Icon;
 
   return (
     <header
@@ -166,19 +223,22 @@ export function Header({
       }`}
     >
       <div className="mx-auto flex h-14 max-w-[1440px] items-center justify-between gap-2 px-3 sm:h-15 sm:gap-3 sm:px-6">
-        {/* Left: Circular Expanding Site Switcher + Brand */}
-        <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
+        {/* Left: Site Switcher + Generous Brand Space */}
+        <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3">
           <div ref={switcherRef} className="relative shrink-0">
             <button
               type="button"
               data-testid="site-switcher-trigger"
               aria-haspopup="menu"
-              aria-expanded={menuOpen}
+              aria-expanded={siteMenuOpen}
               aria-label={`Switch website (current: ${currentSite.label})`}
-              onClick={() => setMenuOpen((o) => !o)}
+              onClick={() => {
+                setSiteMenuOpen((o) => !o);
+                setFeedMenuOpen(false);
+              }}
               className={`group relative inline-flex h-10 w-10 items-center justify-center rounded-full border-2 font-mono text-xs font-bold tracking-tight shadow-sm transition-all duration-200 hover:scale-105 active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-md-primary sm:h-11 sm:w-11 ${
                 currentSite.badgeClass
-              } ${menuOpen ? 'ring-4 ring-md-primary/25' : ''}`}
+              } ${siteMenuOpen ? 'ring-4 ring-md-primary/25' : ''}`}
             >
               {currentSite.id === 'all' ? (
                 <Globe className="h-4 w-4" aria-hidden="true" />
@@ -196,14 +256,13 @@ export function Header({
               >
                 <ChevronDown
                   className={`h-2.5 w-2.5 transition-transform duration-200 ${
-                    menuOpen ? 'rotate-180' : ''
+                    siteMenuOpen ? 'rotate-180' : ''
                   }`}
                 />
               </span>
             </button>
 
-            {/* Expanding Circular Site Selector Popover */}
-            {menuOpen && (
+            {siteMenuOpen && (
               <div
                 role="menu"
                 data-testid="site-switcher-menu"
@@ -231,7 +290,7 @@ export function Header({
                         data-testid={`site-option-${site.id}`}
                         onClick={() => {
                           onSelectSource(site.id);
-                          setMenuOpen(false);
+                          setSiteMenuOpen(false);
                         }}
                         className={`group/opt flex flex-col items-center gap-1.5 rounded-[20px] p-2 text-center transition-all focus-visible:outline-2 focus-visible:outline-md-primary sm:p-2.5 ${
                           isActive
@@ -246,16 +305,12 @@ export function Header({
                             <Globe className="h-4.5 w-4.5" aria-hidden="true" />
                           ) : site.isVideo ? (
                             <span className="flex items-center gap-0.5 text-[11px]">
-                              <Play
-                                className="h-3 w-3 fill-current"
-                                aria-hidden="true"
-                              />
+                              <Play className="h-3 w-3 fill-current" aria-hidden="true" />
                               34
                             </span>
                           ) : (
                             <span>{site.short}</span>
                           )}
-
                           {isActive && (
                             <span
                               aria-hidden="true"
@@ -265,7 +320,6 @@ export function Header({
                             </span>
                           )}
                         </span>
-
                         <span className="text-[11px] font-medium text-md-on-surface sm:text-xs">
                           {site.label}
                         </span>
@@ -281,31 +335,22 @@ export function Header({
             <button
               type="button"
               onClick={() => {
-                if (showFavourites) onToggleFavourites();
-                if (showFollowing && onToggleFollowing) onToggleFollowing();
-                if (showForYou && onToggleForYou) onToggleForYou();
-                if (showHistory && onExitHistory) onExitHistory();
+                onExitSpecialViews?.();
                 onSelectSource('all');
               }}
-              className="font-display block truncate text-left text-base font-semibold tracking-tight text-md-on-surface hover:text-md-primary focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-md-primary transition-colors sm:text-xl"
+              className="font-display block truncate text-left text-lg font-semibold tracking-tight text-md-on-surface hover:text-md-primary transition-colors sm:text-xl"
             >
               Kurobooru
             </button>
             <p className="truncate text-[11px] leading-tight text-md-on-surface-variant">
-              {showHistory
-                ? `Browsing History · ${historyCount} viewed`
-                : showFavourites
-                  ? `Favourites · ${currentSite.label}`
-                  : showFollowing
-                    ? `Following · ${currentSite.label}`
-                    : showForYou
-                      ? `For You · ${currentSite.label}`
-                      : `${currentSite.label} · ${currentSite.domain}`}
+              {activeFeedKind === 'browse'
+                ? currentSite.label
+                : `${feedMeta.label} · ${currentSite.label}`}
             </p>
           </div>
         </div>
 
-        {/* Right: Scrolled Search Trigger, Favourites, Install, Settings & Refresh */}
+        {/* Right: Clean Uncongested Controls */}
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           {showSearchTrigger && onToggleSearchDrawer && (
             <button
@@ -313,10 +358,8 @@ export function Header({
               data-testid="sticky-search-trigger"
               onClick={onToggleSearchDrawer}
               aria-expanded={searchDrawerOpen}
-              aria-label={
-                searchDrawerOpen ? 'Close search bar' : 'Open search bar'
-              }
-              className={`relative inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-md-primary sm:h-10 sm:w-10 ${
+              aria-label={searchDrawerOpen ? 'Close search bar' : 'Open search bar'}
+              className={`relative inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition-colors sm:h-10 sm:w-10 ${
                 searchDrawerOpen
                   ? 'border-md-primary/70 bg-md-primary-container text-md-on-primary-container'
                   : 'border-md-outline-variant/60 bg-md-surface-container text-md-on-surface-variant hover:bg-md-surface-high hover:text-md-on-surface'
@@ -332,81 +375,129 @@ export function Header({
             </button>
           )}
 
-          {onToggleForYou && (
+          {/* Unified Feeds / Library Switcher (keeps mobile top bar spacious!) */}
+          <div ref={feedRef} className="relative shrink-0">
             <button
               type="button"
-              data-testid="foryou-toggle-button"
-              onClick={onToggleForYou}
-              aria-pressed={showForYou}
-              aria-label={showForYou ? 'Exit For You feed' : 'View local For You feed'}
-              className={`relative inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-md-primary sm:h-10 sm:px-3.5 ${
-                showForYou
-                  ? 'border-amber-400/60 bg-amber-500/20 text-amber-200'
-                  : 'border-md-outline-variant/60 bg-md-surface-container text-md-on-surface-variant hover:bg-md-surface-high hover:text-md-on-surface'
-              }`}
+              data-testid="feeds-menu-trigger"
+              aria-haspopup="menu"
+              aria-expanded={feedMenuOpen}
+              aria-label={`Switch feed (current: ${feedMeta.label})`}
+              onClick={() => {
+                setFeedMenuOpen((o) => !o);
+                setSiteMenuOpen(false);
+              }}
+              className={`inline-flex h-9 shrink-0 items-center gap-1 rounded-full border px-2.5 text-xs font-medium transition-colors sm:h-10 sm:px-3.5 ${feedMeta.pillClass}`}
             >
-              <Sparkles className="h-4 w-4" aria-hidden="true" />
-              <span className="hidden md:inline">For You</span>
+              <ActiveFeedIcon
+                className={`h-4 w-4 ${feedMeta.iconClass}`}
+                aria-hidden="true"
+              />
+              <span className="hidden sm:inline">{feedMeta.label}</span>
+              <ChevronDown
+                className={`h-3 w-3 transition-transform duration-150 ${
+                  feedMenuOpen ? 'rotate-180' : ''
+                }`}
+                aria-hidden="true"
+              />
             </button>
-          )}
 
-          {onToggleFollowing && (
-            <button
-              type="button"
-              data-testid="following-toggle-button"
-              onClick={onToggleFollowing}
-              aria-pressed={showFollowing}
-              aria-label={
-                showFollowing
-                  ? 'Exit following feed'
-                  : `View following feed (${subscriptionsCount})`
-              }
-              className={`relative inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-md-primary sm:h-10 sm:px-3.5 ${
-                showFollowing
-                  ? 'border-md-primary/70 bg-md-primary-container text-md-on-primary-container'
-                  : 'border-md-outline-variant/60 bg-md-surface-container text-md-on-surface-variant hover:bg-md-surface-high hover:text-md-on-surface'
-              }`}
-            >
-              <Rss className="h-4 w-4" aria-hidden="true" />
-              <span className="hidden md:inline">Following</span>
-              {showFollowing && subscriptionsCount > 0 && (
-                <span className="font-mono text-[11px] tabular-nums">
-                  {subscriptionsCount}
-                </span>
-              )}
-            </button>
-          )}
-
-          <button
-            type="button"
-            data-testid="favourites-toggle-button"
-            onClick={onToggleFavourites}
-            aria-pressed={showFavourites}
-            aria-label={
-              showFavourites
-                ? 'Exit favourites view'
-                : `View saved favourites (${favouritesCount})`
-            }
-            className={`relative inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-md-primary sm:h-10 sm:px-3.5 ${
-              showFavourites
-                ? 'border-rose-400/60 bg-rose-500/20 text-rose-200'
-                : 'border-md-outline-variant/60 bg-md-surface-container text-md-on-surface-variant hover:bg-md-surface-high hover:text-md-on-surface'
-            }`}
-          >
-            <Heart
-              className={`h-4 w-4 ${showFavourites ? 'fill-rose-400 text-rose-400' : ''}`}
-              aria-hidden="true"
-            />
-            <span className="hidden md:inline">Favourites</span>
-            {showFavourites && favouritesCount > 0 && (
-              <span
-                data-testid="favourites-count-badge"
-                className="font-mono text-[11px] tabular-nums"
+            {feedMenuOpen && (
+              <div
+                role="menu"
+                aria-label="Choose feed"
+                className="m3-stage-in absolute top-full right-0 z-50 mt-2 w-52 overflow-hidden rounded-[22px] border border-md-outline-variant/60 bg-md-surface-container/98 p-1.5 shadow-[0_18px_48px_rgba(0,0,0,0.75)] backdrop-blur-xl"
               >
-                {favouritesCount}
-              </span>
+                {[
+                  {
+                    id: 'browse',
+                    label: 'Browse',
+                    count: null as number | null,
+                    Icon: Compass,
+                    onClick: () => onExitSpecialViews?.(),
+                  },
+                  ...(onToggleForYou
+                    ? [
+                        {
+                          id: 'foryou',
+                          label: 'For You',
+                          count: null as number | null,
+                          Icon: Sparkles,
+                          onClick: () => {
+                            if (!showForYou) onToggleForYou();
+                          },
+                        },
+                      ]
+                    : []),
+                  ...(onToggleFollowing
+                    ? [
+                        {
+                          id: 'following',
+                          label: 'Following',
+                          count: subscriptionsCount,
+                          Icon: Rss,
+                          onClick: () => {
+                            if (!showFollowing) onToggleFollowing();
+                          },
+                        },
+                      ]
+                    : []),
+                  {
+                    id: 'favourites',
+                    label: 'Favourites',
+                    count: favouritesCount,
+                    Icon: Heart,
+                    onClick: () => {
+                      if (!showFavourites) onToggleFavourites();
+                    },
+                  },
+                  ...(onOpenHistory
+                    ? [
+                        {
+                          id: 'history',
+                          label: 'History',
+                          count: historyCount,
+                          Icon: History,
+                          onClick: () => onOpenHistory(),
+                        },
+                      ]
+                    : []),
+                ].map(({ id, label, count, Icon, onClick }) => {
+                  const selected = activeFeedKind === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      onClick={() => {
+                        onClick();
+                        setFeedMenuOpen(false);
+                      }}
+                      className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left text-xs font-medium transition-colors ${
+                        selected
+                          ? 'bg-md-primary-container text-md-on-primary-container'
+                          : 'text-md-on-surface hover:bg-md-surface-high'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <Icon className="h-4 w-4" aria-hidden="true" />
+                        <span>{label}</span>
+                      </span>
+                      <span className="flex items-center gap-1.5">
+                        {count !== null && count > 0 && (
+                          <span className="font-mono text-[11px] opacity-75 tabular-nums">
+                            {count}
+                          </span>
+                        )}
+                        {selected && <Check className="h-3.5 w-3.5" aria-hidden="true" />}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
             )}
-          </button>
+          </div>
 
           <PWAInstallButton variant="icon" />
 
@@ -415,18 +506,18 @@ export function Header({
             data-testid="open-settings-button"
             onClick={onOpenSettings}
             aria-label="Open settings"
-            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-md-outline-variant/60 bg-md-surface-container text-md-on-surface-variant hover:bg-md-surface-high hover:text-md-on-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-md-primary transition-colors sm:h-10 sm:w-10"
+            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-md-outline-variant/60 bg-md-surface-container text-md-on-surface-variant hover:bg-md-surface-high hover:text-md-on-surface transition-colors sm:h-10 sm:w-10"
           >
             <Settings className="h-4 w-4" aria-hidden="true" />
           </button>
 
-          {!showFavourites && (
+          {!showFavourites && !showHistory && (
             <button
               type="button"
               onClick={onRefresh}
               disabled={isLoading}
               aria-label="Refresh feed"
-              className="inline-flex h-9 w-9 shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-full bg-md-primary-container text-xs font-medium text-md-on-primary-container hover:bg-md-primary-container-hover disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-md-primary transition-colors sm:h-10 sm:w-auto sm:px-5 sm:text-sm"
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-full bg-md-primary-container text-xs font-medium text-md-on-primary-container hover:bg-md-primary-container-hover disabled:opacity-50 transition-colors sm:h-10 sm:w-auto sm:px-4 sm:text-sm"
             >
               <RefreshCw
                 className={`h-4 w-4 ${isLoading ? 'animate-spin' : ''}`}

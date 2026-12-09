@@ -7,6 +7,40 @@ import {
 
 // Limit simultaneous multi-MB full-size upgrades so fast previews, videos, and /api/posts
 // are never starved behind concurrent 15 MB PNG downloads on HTTP/1.1 localhost proxies.
+// Single shared lookahead observer for all cards (~2 screens ahead) so images start
+// fetching & decoding well before scrolling into view, with O(1) observer overhead.
+const lookaheadCallbacks = new WeakMap<Element, () => void>();
+let sharedLookaheadObserver: IntersectionObserver | null = null;
+
+function observeLookahead(el: Element, onEnter: () => void): () => void {
+  if (typeof IntersectionObserver === 'undefined') {
+    onEnter();
+    return () => undefined;
+  }
+  if (!sharedLookaheadObserver) {
+    sharedLookaheadObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const cb = lookaheadCallbacks.get(entry.target);
+          if (cb) {
+            lookaheadCallbacks.delete(entry.target);
+            sharedLookaheadObserver?.unobserve(entry.target);
+            cb();
+          }
+        }
+      },
+      { rootMargin: '1500px 0px' }
+    );
+  }
+  lookaheadCallbacks.set(el, onEnter);
+  sharedLookaheadObserver.observe(el);
+  return () => {
+    lookaheadCallbacks.delete(el);
+    sharedLookaheadObserver?.unobserve(el);
+  };
+}
+
 const MAX_CONCURRENT_FULL_UPGRADES = 6;
 const FULL_UPGRADE_WATCHDOG_MS = 12_000;
 let activeFullUpgrades = 0;
@@ -140,6 +174,7 @@ export const ResilientImage = memo(function ResilientImage({
   const needsStagedUpgrade = hasStagedPlaceholder && !immediate;
 
   const [inView, setInView] = useState(!needsStagedUpgrade || priority);
+  const [nearViewport, setNearViewport] = useState(priority || immediate);
   const [upgradeReady, setUpgradeReady] = useState(!needsStagedUpgrade);
 
   const baseSrc = candidates[candidateIdx] || src;
@@ -165,6 +200,7 @@ export const ResilientImage = memo(function ResilientImage({
       firstPlaceholder && placeholderSrc && placeholderSrc !== src && !immediate
     );
     setInView(!staged || priority);
+    setNearViewport(priority || immediate);
     setUpgradeReady(!staged);
     const img = imgRef.current;
     if (!staged && img && img.complete && img.naturalWidth > 0) {
@@ -174,6 +210,14 @@ export const ResilientImage = memo(function ResilientImage({
       setLoaded(false);
     }
   }, [src, fallbackSrc, placeholderSrc, placeholderCandidates, priority, immediate]);
+
+  // Flip loading="eager" ~1500px ahead of the viewport via 1 shared observer
+  useEffect(() => {
+    if (nearViewport || loaded) return;
+    const node = containerRef.current;
+    if (!node) return;
+    return observeLookahead(node, () => setNearViewport(true));
+  }, [nearViewport, loaded]);
 
   // Only start downloading heavy full-size upgrades when the card is near/in the viewport;
   // if a card scrolls out of view before its slot is granted, release the queued slot.
@@ -360,7 +404,7 @@ export const ResilientImage = memo(function ResilientImage({
           ref={placeholderImgRef}
           src={resolvedPlaceholder}
           alt=""
-          loading={priority ? 'eager' : 'lazy'}
+          loading={priority || nearViewport ? 'eager' : 'lazy'}
           fetchPriority={priority ? 'high' : 'auto'}
           decoding={immediate ? 'sync' : 'async'}
           referrerPolicy="no-referrer"
@@ -394,7 +438,7 @@ export const ResilientImage = memo(function ResilientImage({
           ref={imgRef}
           src={activeSrc}
           alt={loaded ? alt : ''}
-          loading={needsStagedUpgrade || priority ? 'eager' : 'lazy'}
+          loading={needsStagedUpgrade || priority || nearViewport ? 'eager' : 'lazy'}
           fetchPriority={priority ? 'high' : needsStagedUpgrade ? 'low' : 'auto'}
           decoding={priority && !immediate ? 'sync' : 'async'}
           referrerPolicy="no-referrer"

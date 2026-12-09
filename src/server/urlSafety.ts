@@ -940,7 +940,11 @@ export function parseRule34XxxJson(data: unknown): BoardPost[] {
         Number.isFinite(Number(item.parent_id)) && Number(item.parent_id) > 0
           ? String(Number(item.parent_id))
           : null,
-      hasChildren: item.has_children === true || item.has_children === 'true',
+      hasChildren:
+        item.has_children === true ||
+        item.has_children === 'true' ||
+        (item.has_children as unknown) === 1 ||
+        (item.has_children as unknown) === '1',
       md5: extractMd5Hash(item.hash, item.md5, full, preview),
     });
   }
@@ -1011,7 +1015,11 @@ export function parseGelbooruJson(data: unknown): BoardPost[] {
         ? String(gelParentNum)
         : null;
     const rawGelChildren = (item as { has_children?: unknown }).has_children;
-    const hasChildren = rawGelChildren === true || rawGelChildren === 'true';
+    const hasChildren =
+      rawGelChildren === true ||
+      rawGelChildren === 'true' ||
+      rawGelChildren === 1 ||
+      rawGelChildren === '1';
 
     posts.push({
       uid: `gelbooru:${id}`,

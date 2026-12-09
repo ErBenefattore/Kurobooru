@@ -168,27 +168,27 @@ export function buildForYouProfile(
   const categories = new Map<string, 'artist' | 'character' | 'copyright' | 'general'>();
   const favouriteUids = new Set(favourites.map((f) => f.uid));
 
-  // Favourites (strongest signal, slightly weighted toward recent favourites)
-  favourites.slice(0, 200).forEach((fav, idx) => {
-    const recency = 1 + Math.max(0, 1 - idx / 120) * 0.5;
+  // Favourites (strongest signal — scan broad library so full taste is represented)
+  favourites.slice(0, 1200).forEach((fav, idx) => {
+    const recency = 1 + Math.max(0, 1 - idx / 400) * 0.4;
     accumulatePostTags(fav, 3.0 * recency, weights, categories);
   });
 
   // Followed subscriptions (explicit user intent)
-  subscriptions.slice(0, 40).forEach((sub, idx) => {
-    const recency = 1 + Math.max(0, 1 - idx / 40) * 0.4;
+  subscriptions.slice(0, 80).forEach((sub, idx) => {
+    const recency = 1 + Math.max(0, 1 - idx / 80) * 0.3;
     const firstToken = sub.tag
       .trim()
       .split(/\s+/)
       .find((t) => !t.startsWith('-') && !t.includes(':'));
     if (firstToken) {
-      addWeightedTag(weights, categories, firstToken, 4.5 * recency, 'artist');
+      addWeightedTag(weights, categories, firstToken, 4.2 * recency, 'artist');
     }
   });
 
   // Browsing history (lighter recency signal)
-  history.slice(0, 80).forEach((entry, idx) => {
-    const recency = Math.max(0.25, 1 - idx / 80);
+  history.slice(0, 150).forEach((entry, idx) => {
+    const recency = Math.max(0.25, 1 - idx / 150);
     accumulatePostTags(entry.post, 0.9 * recency, weights, categories);
   });
 
@@ -206,23 +206,22 @@ export function buildForYouProfile(
     }))
     .sort((a, b) => b.score - a.score);
 
-  const topTags = ranked.slice(0, 16);
+  const topTags = ranked.slice(0, 40);
 
-  // Pick 4 diverse seed queries, rotating cleanly when seedSalt changes (Refresh)
-  const pool = ranked.slice(0, 20);
+  // Pick 8 diverse seed queries across artists, characters, copyrights, and themes
+  const pool = ranked.slice(0, 48);
   const seedQueries: string[] = [];
   if (pool.length > 0) {
-    const stride = pool.length > 4 ? 1 : 0;
-    const startOffset = pool.length > 0 ? (seedSalt * 3) % pool.length : 0;
+    const startOffset = (seedSalt * 5) % pool.length;
     const used = new Set<string>();
     const perCatCount: Record<string, number> = {};
 
-    for (let pass = 0; pass < 2 && seedQueries.length < 4; pass++) {
-      for (let i = 0; i < pool.length && seedQueries.length < 4; i++) {
-        const idx = (startOffset + i * (stride || 1)) % pool.length;
+    for (let pass = 0; pass < 2 && seedQueries.length < 8; pass++) {
+      for (let i = 0; i < pool.length && seedQueries.length < 8; i++) {
+        const idx = (startOffset + i) % pool.length;
         const item = pool[idx];
         if (used.has(item.tag)) continue;
-        if (pass === 0 && (perCatCount[item.category] || 0) >= 2) continue;
+        if (pass === 0 && (perCatCount[item.category] || 0) >= 3) continue;
         used.add(item.tag);
         perCatCount[item.category] = (perCatCount[item.category] || 0) + 1;
         seedQueries.push(item.tag);

@@ -9,6 +9,7 @@ import {
 import {
   AlertCircle,
   ArrowUp,
+  ChevronDown,
   FolderPlus,
   Heart,
   History,
@@ -17,6 +18,7 @@ import {
   Plus,
   RefreshCw,
   Rss,
+  Shuffle,
   Sparkles,
   Trash2,
   Wand2,
@@ -421,8 +423,31 @@ export default function App() {
   const [showHistoryView, setShowHistoryView] = useState(false);
   const [showForYouView, setShowForYouView] = useState(false);
   const [forYouPosts, setForYouPosts] = useState<BoardPost[]>([]);
+  const [forYouTopTags, setForYouTopTags] = useState<Array<{ tag: string; score: number }>>([]);
+  const [forYouTagsExpanded, setForYouTagsExpanded] = useState(false);
   const [isForYouLoading, setIsForYouLoading] = useState(false);
   const [forYouSalt, setForYouSalt] = useState(0);
+  const [followingDropdownOpen, setFollowingDropdownOpen] = useState(false);
+  const followingDropdownRef = useRef<HTMLDivElement | null>(null);
+  const [favShuffleSeed, setFavShuffleSeed] = useState(0);
+
+  useEffect(() => {
+    if (!followingDropdownOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (
+        followingDropdownRef.current &&
+        !followingDropdownRef.current.contains(e.target as Node)
+      ) {
+        setFollowingDropdownOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    return () => window.removeEventListener('mousedown', onDown);
+  }, [followingDropdownOpen]);
+  const [seenSnapshot, setSeenSnapshot] = useState<{
+    uids: Set<string>;
+    md5s: Set<string>;
+  }>(() => ({ uids: new Set(), md5s: new Set() }));
   const [poolReaderTarget, setPoolReaderTarget] = useState<PoolReaderTarget | null>(null);
   const [updateState, setUpdateState] = useState<InAppUpdateState>({
     active: false,
@@ -608,8 +633,17 @@ export default function App() {
     }
   }, [settings]);
 
+  // Debounce heavy localStorage JSON writes so rapid swipes never stall the main thread
+  const favouritesRef = useRef(favourites);
+  favouritesRef.current = favourites;
+  const historyRef = useRef(history);
+  historyRef.current = history;
+  const subscriptionsRef = useRef(subscriptions);
+  subscriptionsRef.current = subscriptions;
+
   useEffect(() => {
-    saveFavourites(favourites);
+    const timer = window.setTimeout(() => saveFavourites(favourites), 600);
+    return () => window.clearTimeout(timer);
   }, [favourites]);
 
   useEffect(() => {
@@ -633,8 +667,18 @@ export default function App() {
   }, [downloadedMap]);
 
   useEffect(() => {
-    saveHistory(history);
+    const timer = window.setTimeout(() => saveHistory(history), 800);
+    return () => window.clearTimeout(timer);
   }, [history]);
+
+  useEffect(() => {
+    const flush = () => {
+      saveFavourites(favouritesRef.current);
+      saveHistory(historyRef.current);
+    };
+    window.addEventListener('pagehide', flush);
+    return () => window.removeEventListener('pagehide', flush);
+  }, []);
 
   useEffect(() => {
     window.KurobooruNative?.setHideFromGallery?.(settings.hideDownloadsFromGallery);
@@ -680,11 +724,24 @@ export default function App() {
 
   const recordHistoryRef = useRef(settings.recordHistory);
   recordHistoryRef.current = settings.recordHistory;
+  const lastRecordedUidRef = useRef<string | null>(null);
 
   const handleRecordView = useCallback((post: BoardPost) => {
     if (!recordHistoryRef.current) return;
+    if (lastRecordedUidRef.current === post.uid) return;
+    lastRecordedUidRef.current = post.uid;
     setHistory((prev) => recordHistoryEntry(prev, post));
   }, []);
+
+  const preferCompactThumb = useCallback(() => {
+    return (
+      typeof window !== 'undefined' &&
+      window.innerWidth < 768 &&
+      settings.mobileColumns >= 2
+    );
+  }, [settings.mobileColumns]);
+  const preferCompactThumbRef = useRef(preferCompactThumb);
+  preferCompactThumbRef.current = preferCompactThumb;
 
   const hideFromGalleryRef = useRef(settings.hideDownloadsFromGallery);
   hideFromGalleryRef.current = settings.hideDownloadsFromGallery;
@@ -899,7 +956,7 @@ export default function App() {
               if (controller.signal.aborted) return null;
               const merged = interleavePosts(lists);
               if (merged.length === 0) return null;
-              prefetchPostsMedia(merged, videoQualityRef.current, 10);
+              prefetchPostsMedia(merged, videoQualityRef.current, 24, preferCompactThumbRef.current());
               return { posts: merged, hasMore: anyMore, sourceStatuses: statuses };
             }
 
@@ -919,7 +976,7 @@ export default function App() {
             if (!res.ok || controller.signal.aborted) return null;
             const data = (await res.json()) as PostsResponse;
             if (controller.signal.aborted || !data.posts?.length) return null;
-            prefetchPostsMedia(data.posts, videoQualityRef.current, 10);
+            prefetchPostsMedia(data.posts, videoQualityRef.current, 24, preferCompactThumbRef.current());
             return {
               posts: data.posts,
               hasMore: Boolean(data.hasMore),
@@ -1067,7 +1124,7 @@ export default function App() {
           setIsLoading(false);
           setIsLoadingMore(false);
           setError(null);
-          prefetchPostsMedia(cached.posts, videoQualityRef.current, 12);
+          prefetchPostsMedia(cached.posts, videoQualityRef.current, 24, preferCompactThumbRef.current());
           if (cached.hasMore) {
             scheduleNextPagePrefetch(source, query, 2, sort, ratings, media);
           }
@@ -1133,7 +1190,7 @@ export default function App() {
               setHasMore(boardsWithMore.size > 0);
               setPage(pageNum);
               setIsLoading(false);
-              prefetchPostsMedia(interleaved, videoQualityRef.current, 12);
+              prefetchPostsMedia(interleaved, videoQualityRef.current, 24, preferCompactThumbRef.current());
               return;
             }
 
@@ -1381,7 +1438,7 @@ export default function App() {
         } else {
           setPosts(data.posts);
           setExpandedTagPosts(new Set());
-          prefetchPostsMedia(data.posts, videoQualityRef.current, 12);
+          prefetchPostsMedia(data.posts, videoQualityRef.current, 24, preferCompactThumbRef.current());
           if (pageNum === 1 && data.posts.length > 0) {
             if (page1CacheRef.current.size >= 48) {
               const firstKey = page1CacheRef.current.keys().next().value;
@@ -1538,49 +1595,55 @@ export default function App() {
     authRevision,
   ]);
 
-  const forYouProfile = useMemo(() => {
+  // Snapshot seen UIDs/MD5s only on view/query/setting transitions (never live mid-scroll!)
+  useEffect(() => {
+    if (!settings.hideSeenPosts) {
+      setSeenSnapshot({ uids: new Set(), md5s: new Set() });
+      return;
+    }
+    const uids = new Set<string>();
+    const md5s = new Set<string>();
+    for (const entry of historyRef.current) {
+      uids.add(entry.post.uid);
+      const m = extractPostMd5(entry.post);
+      if (m) md5s.add(m);
+    }
+    setSeenSnapshot({ uids, md5s });
+  }, [
+    settings.hideSeenPosts,
+    activeSource,
+    activeQuery,
+    sortOrder,
+    mediaFilter,
+    showFollowingView,
+    showForYouView,
+    forYouSalt,
+  ]);
+
+  // Load Local "For You" Feed from snapshotted taste profile (8 diverse seeds in 2 fast waves)
+  useEffect(() => {
+    if (!showForYouView) return;
     const excludedSet = new Set<string>(
       settings.blacklistEnabled
         ? effectiveBlacklist.map((t) => t.toLowerCase())
         : []
     );
-    return buildForYouProfile(
-      favourites,
-      subscriptions,
-      history,
+    const profile = buildForYouProfile(
+      favouritesRef.current,
+      subscriptionsRef.current,
+      historyRef.current,
       excludedSet,
       forYouSalt
     );
-  }, [
-    favourites,
-    subscriptions,
-    history,
-    effectiveBlacklist,
-    settings.blacklistEnabled,
-    forYouSalt,
-  ]);
-
-  const seenSets = useMemo(() => {
-    const uids = new Set<string>();
-    const md5s = new Set<string>();
-    for (const entry of history) {
-      uids.add(entry.post.uid);
-      const m = extractPostMd5(entry.post);
-      if (m) md5s.add(m);
-    }
-    return { uids, md5s };
-  }, [history]);
-
-  // Load Local "For You" Feed from top local tag affinities
-  useEffect(() => {
-    if (!showForYouView) return;
-    const seeds = forYouProfile.seedQueries;
+    setForYouTopTags(profile.topTags);
+    const seeds = profile.seedQueries;
     if (seeds.length === 0) {
       setForYouPosts([]);
       setIsForYouLoading(false);
       return;
     }
 
+    const seenUids = new Set(historyRef.current.map((h) => h.post.uid));
     const controller = new AbortController();
     setIsForYouLoading(true);
 
@@ -1589,54 +1652,48 @@ export default function App() {
         const collected: BoardPost[][] = [];
         const flushForYou = () => {
           if (controller.signal.aborted) return;
-          const seenUid = new Set<string>();
-          const combined: BoardPost[] = [];
-          const maxLen = Math.max(0, ...collected.map((l) => l.length));
-          for (let i = 0; i < maxLen; i++) {
-            for (const list of collected) {
-              const p = list[i];
-              if (p && !seenUid.has(p.uid)) {
-                seenUid.add(p.uid);
-                combined.push(p);
-              }
-            }
-          }
-          const ranked = rankPostsForYou(combined, forYouProfile, seenSets.uids);
+          const combined = interleavePosts(collected);
+          const ranked = rankPostsForYou(combined, profile, seenUids);
           setForYouPosts(ranked);
           if (ranked.length > 0) {
             setIsForYouLoading(false);
-            prefetchPostsMedia(ranked, videoQualityRef.current, 10);
+            prefetchPostsMedia(ranked, videoQualityRef.current, 20, preferCompactThumbRef.current());
           }
         };
 
-        await Promise.all(
-          seeds.map(async (tag) => {
-            try {
-              const params = new URLSearchParams({
-                source: activeSource,
-                tags: tag,
-                page: '1',
-                sort: sortOrder === 'oldest' ? 'score' : sortOrder,
-                blockAi: '0',
-                ratings: ratingsParam,
-                media: mediaFilter,
-              });
-              const res = await fetch(`/api/posts?${params.toString()}`, {
-                signal: controller.signal,
-                headers: buildAuthHeaders(siteAuthRef.current),
-              });
-              if (!res.ok) return;
-              const data = (await res.json()) as PostsResponse;
-              if (controller.signal.aborted) return;
-              if (data.posts?.length) {
-                collected.push(data.posts);
-                flushForYou();
+        // 2 waves of 4 seeds = 8 diverse tags without saturating sockets
+        for (let i = 0; i < seeds.length; i += 4) {
+          if (controller.signal.aborted) break;
+          const wave = seeds.slice(i, i + 4);
+          await Promise.all(
+            wave.map(async (tag) => {
+              try {
+                const params = new URLSearchParams({
+                  source: activeSource,
+                  tags: tag,
+                  page: '1',
+                  sort: sortOrder === 'oldest' ? 'score' : sortOrder,
+                  blockAi: '0',
+                  ratings: ratingsParam,
+                  media: mediaFilter,
+                });
+                const res = await fetch(`/api/posts?${params.toString()}`, {
+                  signal: controller.signal,
+                  headers: buildAuthHeaders(siteAuthRef.current),
+                });
+                if (!res.ok) return;
+                const data = (await res.json()) as PostsResponse;
+                if (controller.signal.aborted) return;
+                if (data.posts?.length) {
+                  collected.push(data.posts);
+                  flushForYou();
+                }
+              } catch {
+                // Ignore per-seed transient failure
               }
-            } catch {
-              // Ignore per-seed transient failure
-            }
-          })
-        );
+            })
+          );
+        }
         flushForYou();
       } finally {
         if (!controller.signal.aborted) {
@@ -1648,18 +1705,36 @@ export default function App() {
     return () => controller.abort();
   }, [
     showForYouView,
-    forYouProfile.seedQueries.join('|'),
     activeSource,
     sortOrder,
     ratingsParam,
     mediaFilter,
     authRevision,
     forYouSalt,
+    settings.blacklistEnabled,
+    effectiveBlacklist,
   ]);
 
   const effectiveTokens = useMemo(
     () => parseTagQuery(effectiveQuery),
     [effectiveQuery]
+  );
+
+  const matchesMediaAndScore = useCallback(
+    (p: BoardPost): boolean => {
+      if (mediaFilter === 'video' && p.mediaType !== 'video') return false;
+      if (mediaFilter === 'gif' && (p.mediaType !== 'image' || !p.isAnimatedGif)) {
+        return false;
+      }
+      if (mediaFilter === 'image' && (p.mediaType !== 'image' || p.isAnimatedGif)) {
+        return false;
+      }
+      if (minScore > 0 && (p.score === null || p.score < minScore)) {
+        return false;
+      }
+      return true;
+    },
+    [mediaFilter, minScore]
   );
 
   const applySharedClientFilters = useCallback(
@@ -1675,27 +1750,15 @@ export default function App() {
       list = filterPostsByExcludedTags(list, effectiveTokens);
       list = filterAiPosts(list, settings.blockAiPosts);
       list = filterPostsByRatings(list, settings.ratingFilter);
-      list = list.filter((p) => {
-        if (mediaFilter === 'video' && p.mediaType !== 'video') return false;
-        if (mediaFilter === 'gif' && (p.mediaType !== 'image' || !p.isAnimatedGif)) {
-          return false;
-        }
-        if (mediaFilter === 'image' && (p.mediaType !== 'image' || p.isAnimatedGif)) {
-          return false;
-        }
-        if (minScore > 0 && (p.score === null || p.score < minScore)) {
-          return false;
-        }
-        return true;
-      });
+      list = list.filter(matchesMediaAndScore);
       if (opts.allowDedup && settings.deduplicateCrossBoard) {
         list = deduplicatePosts(list);
       }
-      if (opts.allowHideSeen && settings.hideSeenPosts && seenSets.uids.size > 0) {
+      if (opts.allowHideSeen && settings.hideSeenPosts && seenSnapshot.uids.size > 0) {
         list = list.filter((p) => {
-          if (seenSets.uids.has(p.uid)) return false;
+          if (seenSnapshot.uids.has(p.uid)) return false;
           const m = extractPostMd5(p);
-          if (m && seenSets.md5s.has(m)) return false;
+          if (m && seenSnapshot.md5s.has(m)) return false;
           return true;
         });
       }
@@ -1709,9 +1772,8 @@ export default function App() {
       settings.deduplicateCrossBoard,
       settings.hideSeenPosts,
       effectiveTokens,
-      mediaFilter,
-      minScore,
-      seenSets,
+      matchesMediaAndScore,
+      seenSnapshot,
     ]
   );
 
@@ -1734,26 +1796,12 @@ export default function App() {
 
   const displayedPosts = useMemo(() => {
     if (showHistoryView) {
-      const historyPosts = history.map((h) => h.post);
-      const filteredHistory = filterFavourites(
-        historyPosts.map((p, idx) => ({ ...p, favouritedAt: history[idx].viewedAt })),
+      return filterFavourites(
+        history.map((h) => ({ ...h.post, favouritedAt: h.viewedAt })),
         activeSource,
         activeQuery,
         null
-      );
-      return filteredHistory.filter((p) => {
-        if (mediaFilter === 'video' && p.mediaType !== 'video') return false;
-        if (mediaFilter === 'gif' && (p.mediaType !== 'image' || !p.isAnimatedGif)) {
-          return false;
-        }
-        if (mediaFilter === 'image' && (p.mediaType !== 'image' || p.isAnimatedGif)) {
-          return false;
-        }
-        if (minScore > 0 && (p.score === null || p.score < minScore)) {
-          return false;
-        }
-        return true;
-      });
+      ).filter(matchesMediaAndScore);
     }
 
     if (showFavouritesView) {
@@ -1762,20 +1810,19 @@ export default function App() {
         activeSource,
         activeQuery,
         activeCollectionObj
-      );
-      return favs.filter((p) => {
-        if (mediaFilter === 'video' && p.mediaType !== 'video') return false;
-        if (mediaFilter === 'gif' && (p.mediaType !== 'image' || !p.isAnimatedGif)) {
-          return false;
-        }
-        if (mediaFilter === 'image' && (p.mediaType !== 'image' || p.isAnimatedGif)) {
-          return false;
-        }
-        if (minScore > 0 && (p.score === null || p.score < minScore)) {
-          return false;
-        }
-        return true;
-      });
+      ).filter(matchesMediaAndScore);
+      if (favShuffleSeed === 0 || favs.length <= 1) return favs;
+      // Deterministic seeded Fisher-Yates shuffle
+      const copy = [...favs];
+      let s = (favShuffleSeed * 2654435761) >>> 0;
+      for (let i = copy.length - 1; i > 0; i--) {
+        s = (Math.imul(s ^ (s >>> 15), 2246822519) + 1) >>> 0;
+        const j = s % (i + 1);
+        const tmp = copy[i];
+        copy[i] = copy[j];
+        copy[j] = tmp;
+      }
+      return copy;
     }
 
     if (showFollowingView) {
@@ -1802,13 +1849,13 @@ export default function App() {
     followingPosts,
     forYouPosts,
     favourites,
+    favShuffleSeed,
     activeSource,
     activeQuery,
     activeCollectionObj,
     visiblePosts,
     applySharedClientFilters,
-    mediaFilter,
-    minScore,
+    matchesMediaAndScore,
   ]);
 
   const handleLoadMore = useCallback(() => {
@@ -2594,7 +2641,24 @@ export default function App() {
           }}
           showHistory={showHistoryView}
           historyCount={history.length}
-          onExitHistory={() => setShowHistoryView(false)}
+          onOpenHistory={() => {
+            setShowHistoryView(true);
+            setShowFavouritesView(false);
+            setShowFollowingView(false);
+            setShowForYouView(false);
+            setLightboxIndex(null);
+            setTagMenu(null);
+            setStickySearchOpen(false);
+          }}
+          onExitSpecialViews={() => {
+            setShowHistoryView(false);
+            setShowFavouritesView(false);
+            setShowFollowingView(false);
+            setShowForYouView(false);
+            setLightboxIndex(null);
+            setTagMenu(null);
+            setStickySearchOpen(false);
+          }}
           isLoading={isLoading || isFollowingLoading || isForYouLoading}
           showSearchTrigger={isScrolledPastSearch}
           searchDrawerOpen={stickySearchOpen}
@@ -2773,77 +2837,143 @@ export default function App() {
         )}
 
         {showForYouView && (
-          <div className="mx-auto mt-3 flex max-w-[1440px] flex-wrap items-center gap-2 px-3 sm:px-6">
-            <span className="inline-flex h-8 items-center gap-1.5 rounded-full bg-amber-500/15 px-3 text-xs font-semibold text-amber-200">
-              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>For You (Local)</span>
-            </span>
-            {forYouProfile.topTags.slice(0, 6).map((t) => (
+          <div className="mx-auto mt-2.5 max-w-[1440px] px-3 sm:px-6">
+            <div className="flex items-center gap-2">
+              <span className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-amber-500/15 px-3 text-xs font-semibold text-amber-200">
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>For You</span>
+              </span>
+              {forYouTopTags.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setForYouTagsExpanded((v) => !v)}
+                  className="inline-flex h-8 items-center gap-1 rounded-full border border-md-outline-variant/50 bg-md-surface-low px-2.5 text-[11px] font-medium text-md-on-surface-variant hover:bg-md-surface-high hover:text-md-on-surface"
+                >
+                  <span>{forYouTopTags.length} tags</span>
+                  <ChevronDown
+                    className={`h-3 w-3 transition-transform ${forYouTagsExpanded ? 'rotate-180' : ''}`}
+                    aria-hidden="true"
+                  />
+                </button>
+              )}
               <button
-                key={t.tag}
                 type="button"
-                onClick={() => handleQuickSearch(t.tag)}
-                className="h-7 rounded-full border border-md-outline-variant/50 bg-md-surface-low px-2.5 font-mono text-[11px] text-md-on-surface-variant hover:border-md-primary/60 hover:text-md-primary"
+                disabled={isForYouLoading}
+                onClick={() => setForYouSalt((s) => s + 1)}
+                className="ml-auto inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-md-surface-high px-3 text-xs font-medium text-md-on-surface hover:bg-md-surface-highest disabled:opacity-50"
               >
-                {t.tag}
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${isForYouLoading ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>Shuffle</span>
               </button>
-            ))}
-            <button
-              type="button"
-              disabled={isForYouLoading}
-              onClick={() => setForYouSalt((s) => s + 1)}
-              className="ml-auto inline-flex h-8 items-center gap-1.5 rounded-full bg-md-surface-high px-3 text-xs font-medium text-md-on-surface hover:bg-md-surface-highest disabled:opacity-50"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${isForYouLoading ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              <span>Shuffle</span>
-            </button>
+            </div>
+            {forYouTagsExpanded && forYouTopTags.length > 0 && (
+              <div className="mt-2 flex flex-wrap gap-1.5 rounded-2xl border border-md-outline-variant/40 bg-md-surface-low p-2.5">
+                {forYouTopTags.slice(0, 24).map((t) => (
+                  <button
+                    key={t.tag}
+                    type="button"
+                    onClick={() => handleQuickSearch(t.tag)}
+                    className="h-6 rounded-full bg-md-surface-high px-2 font-mono text-[10px] text-md-on-surface-variant hover:text-md-primary"
+                  >
+                    {t.tag}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
         {showFollowingView && (
-          <div className="mx-auto mt-3 flex max-w-[1440px] flex-wrap items-center gap-2 px-3 sm:px-6">
-            <button
-              type="button"
-              onClick={() => setActiveSubscriptionTag(null)}
-              className={`h-8 rounded-full px-3 text-xs font-medium transition-colors ${
-                activeSubscriptionTag === null
-                  ? 'bg-md-primary-container text-md-on-primary-container'
-                  : 'bg-md-surface-low text-md-on-surface-variant hover:bg-md-surface-high'
-              }`}
-            >
-              All Following ({subscriptions.length})
-            </button>
-            {subscriptions.map((sub) => (
-              <div key={sub.id} className="inline-flex items-center">
-                <button
-                  type="button"
-                  onClick={() => setActiveSubscriptionTag(sub.tag)}
-                  className={`h-8 rounded-l-full pl-3 pr-2 font-mono text-xs font-medium transition-colors ${
-                    activeSubscriptionTag === sub.tag
-                      ? 'bg-md-primary-container text-md-on-primary-container'
-                      : 'bg-md-surface-low text-md-on-surface-variant hover:bg-md-surface-high'
-                  }`}
+          <div className="mx-auto mt-2.5 flex max-w-[1440px] flex-wrap items-center gap-2 px-3 sm:px-6">
+            <div ref={followingDropdownRef} className="relative">
+              <button
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={followingDropdownOpen}
+                onClick={() => setFollowingDropdownOpen((o) => !o)}
+                className="inline-flex h-8 items-center gap-1.5 rounded-full bg-md-primary-container px-3 text-xs font-medium text-md-on-primary-container"
+              >
+                <Rss className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="max-w-[160px] truncate">
+                  {activeSubscriptionTag || `Following (${subscriptions.length})`}
+                </span>
+                <ChevronDown
+                  className={`h-3 w-3 transition-transform ${followingDropdownOpen ? 'rotate-180' : ''}`}
+                  aria-hidden="true"
+                />
+              </button>
+              {followingDropdownOpen && (
+                <div
+                  role="menu"
+                  className="m3-stage-in absolute top-full left-0 z-40 mt-2 max-h-64 w-60 overflow-y-auto rounded-2xl border border-md-outline-variant/60 bg-md-surface-container p-1.5 shadow-[0_16px_42px_rgba(0,0,0,0.75)]"
                 >
-                  {sub.tag}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSubscriptions((prev) => removeSubscription(prev, sub.id));
-                    if (activeSubscriptionTag === sub.tag) {
+                  <button
+                    type="button"
+                    onClick={() => {
                       setActiveSubscriptionTag(null);
-                    }
-                  }}
-                  aria-label={`Unfollow ${sub.tag}`}
-                  className="flex h-8 w-7 items-center justify-center rounded-r-full bg-md-surface-low text-md-on-surface-variant hover:bg-md-error-container hover:text-md-on-error-container"
-                >
-                  <X className="h-3 w-3" aria-hidden="true" />
-                </button>
-              </div>
-            ))}
+                      setFollowingDropdownOpen(false);
+                    }}
+                    className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs font-medium ${
+                      activeSubscriptionTag === null
+                        ? 'bg-md-primary-container text-md-on-primary-container'
+                        : 'text-md-on-surface hover:bg-md-surface-high'
+                    }`}
+                  >
+                    <span>All Following</span>
+                    <span className="font-mono text-[10px] opacity-75">
+                      {subscriptions.length}
+                    </span>
+                  </button>
+                  {subscriptions.map((sub) => (
+                    <div
+                      key={sub.id}
+                      className="flex items-center justify-between gap-1 rounded-xl hover:bg-md-surface-high"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveSubscriptionTag(sub.tag);
+                          setFollowingDropdownOpen(false);
+                        }}
+                        className={`min-w-0 flex-1 truncate px-3 py-2 text-left font-mono text-xs ${
+                          activeSubscriptionTag === sub.tag
+                            ? 'font-semibold text-md-primary'
+                            : 'text-md-on-surface'
+                        }`}
+                      >
+                        {sub.tag}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSubscriptions((prev) => removeSubscription(prev, sub.id));
+                          if (activeSubscriptionTag === sub.tag) {
+                            setActiveSubscriptionTag(null);
+                          }
+                        }}
+                        aria-label={`Unfollow ${sub.tag}`}
+                        className="mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-md-on-surface-variant hover:bg-md-error-container hover:text-md-on-error-container"
+                      >
+                        <X className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+            {activeSubscriptionTag && (
+              <button
+                type="button"
+                onClick={() => setActiveSubscriptionTag(null)}
+                className="inline-flex h-8 items-center gap-1 rounded-full bg-md-surface-low px-2.5 text-[11px] text-md-on-surface-variant hover:bg-md-surface-high"
+              >
+                <X className="h-3 w-3" aria-hidden="true" />
+                <span>All</span>
+              </button>
+            )}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -2851,7 +2981,7 @@ export default function App() {
                 setSubscriptions((prev) => toggleSubscription(prev, newSubTag));
                 setNewSubTag('');
               }}
-              className="inline-flex items-center gap-1"
+              className="ml-auto inline-flex items-center gap-1"
             >
               <input
                 type="text"
@@ -2885,6 +3015,31 @@ export default function App() {
             >
               All ({favourites.length})
             </button>
+            <div className="inline-flex items-center">
+              <button
+                type="button"
+                onClick={() => setFavShuffleSeed((s) => s + 1)}
+                className={`inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium transition-colors ${
+                  favShuffleSeed > 0
+                    ? 'rounded-l-full bg-md-primary-container text-md-on-primary-container'
+                    : 'rounded-full bg-md-surface-high text-md-on-surface hover:bg-md-surface-highest'
+                }`}
+              >
+                <Shuffle className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Shuffle</span>
+              </button>
+              {favShuffleSeed > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setFavShuffleSeed(0)}
+                  aria-label="Reset favourites order"
+                  title="Reset to recent order"
+                  className="flex h-8 w-7 items-center justify-center rounded-r-full bg-md-primary-container/80 text-md-on-primary-container hover:bg-md-error-container hover:text-md-on-error-container"
+                >
+                  <X className="h-3 w-3" aria-hidden="true" />
+                </button>
+              )}
+            </div>
             {collections.map((col) => {
               const isSmart = Boolean(col.smartQuery?.trim());
               const matchCount = getCollectionFavourites(favourites, col).length;

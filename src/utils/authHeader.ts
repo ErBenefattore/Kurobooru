@@ -157,8 +157,10 @@ export function beginActiveVideoLoad(): () => void {
 
 // Client-side image prefetcher (deduplicated, concurrency-limited, low-priority)
 const prefetchedUrls = new Set<string>();
-const MAX_PREFETCHED = 400;
-const MAX_CONCURRENT_IMAGE_PREFETCH = 5;
+const decodedImageRing: HTMLImageElement[] = [];
+const MAX_PREFETCHED = 500;
+const MAX_DECODED_RING = 48;
+const MAX_CONCURRENT_IMAGE_PREFETCH = 6;
 let activeImagePrefetches = 0;
 const imagePrefetchQueue: string[] = [];
 
@@ -168,8 +170,8 @@ function pumpImagePrefetchQueue(): void {
     activeImagePrefetches < MAX_CONCURRENT_IMAGE_PREFETCH &&
     imagePrefetchQueue.length > 0
   ) {
-    // LIFO so the most recently hovered/adjacent image loads first
-    const nextUrl = imagePrefetchQueue.pop();
+    // FIFO for upcoming scroll order so the nearest cards finish decoding first
+    const nextUrl = imagePrefetchQueue.shift();
     if (!nextUrl) continue;
     activeImagePrefetches++;
     const img = new Image();
@@ -182,7 +184,14 @@ function pumpImagePrefetchQueue(): void {
       activeImagePrefetches = Math.max(0, activeImagePrefetches - 1);
       pumpImagePrefetchQueue();
     };
-    img.onload = finish;
+    img.onload = () => {
+      // Hold a short-lived reference so WebView keeps decoded bitmap warm until scrolled into view
+      decodedImageRing.push(img);
+      if (decodedImageRing.length > MAX_DECODED_RING) {
+        decodedImageRing.shift();
+      }
+      finish();
+    };
     img.onerror = finish;
     img.src = nextUrl;
   }
@@ -197,7 +206,7 @@ export function prefetchImageUrl(url?: string | null): void {
     if (first) prefetchedUrls.delete(first);
   }
   prefetchedUrls.add(targetUrl);
-  if (imagePrefetchQueue.length >= 36) {
+  if (imagePrefetchQueue.length >= 60) {
     imagePrefetchQueue.shift();
   }
   imagePrefetchQueue.push(targetUrl);
@@ -218,14 +227,18 @@ export function prefetchPostsMedia(
     source: string;
   }>,
   videoQuality = 'max',
-  maxImages = 12
+  maxImages = 24,
+  preferThumb = false
 ): void {
   if (typeof window === 'undefined' || posts.length === 0) return;
   let imgCount = 0;
   let vidCount = 0;
   for (const post of posts) {
     if (imgCount < maxImages) {
-      const target = post.previewUrl || post.thumbUrl;
+      const target =
+        preferThumb && post.mediaType !== 'video'
+          ? post.thumbUrl || post.previewUrl
+          : post.previewUrl || post.thumbUrl;
       if (target) {
         prefetchImageUrl(target);
         imgCount++;

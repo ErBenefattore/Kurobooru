@@ -18,7 +18,11 @@ import type {
   FavouriteCollection,
   VideoQualityPreference,
 } from '../types/post';
-import { prefetchImageUrl, warmVideoStream } from '../utils/authHeader';
+import {
+  prefetchImageUrl,
+  warmVideoStream,
+  withVideoQuality,
+} from '../utils/authHeader';
 import { triggerHaptic } from '../utils/haptics';
 import { sharePostMedia } from '../utils/userData';
 import { CategorizedTagList } from './CategorizedTagList';
@@ -81,11 +85,13 @@ export function ReelsView({
   onExitReels,
 }: ReelsViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const slideRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const rafRef = useRef<number | null>(null);
+  const lastTapRef = useRef<number>(0);
+  const tapTimerRef = useRef<number | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
   const [tagsOpen, setTagsOpen] = useState(false);
+  const [hudVisible, setHudVisible] = useState(true);
   const [heartBurstIndex, setHeartBurstIndex] = useState<number | null>(null);
-  const lastTapRef = useRef<number>(0);
 
   // Clamp activeIndex if posts shrink
   useEffect(() => {
@@ -94,67 +100,74 @@ export function ReelsView({
     }
   }, [posts.length, activeIndex]);
 
-  // Lock background page scroll while in Reels
+  // Lock background page scroll & hide all OS/WebView scrollbars while in Reels
   useEffect(() => {
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
+    document.documentElement.classList.add('kuro-hide-scrollbar');
+    document.body.classList.add('kuro-hide-scrollbar');
     window.KurobooruNative?.setScrollbarsVisible?.(false);
     return () => {
       document.body.style.overflow = prevOverflow;
+      document.documentElement.classList.remove('kuro-hide-scrollbar');
+      document.body.classList.remove('kuro-hide-scrollbar');
       window.KurobooruNative?.setScrollbarsVisible?.(true);
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      if (tapTimerRef.current !== null) window.clearTimeout(tapTimerRef.current);
     };
   }, []);
 
-  // Track active snapped reel via IntersectionObserver
+  // Lightweight RAF scroll listener (no IntersectionObserver churn)
+  const handleScroll = useCallback(() => {
+    if (rafRef.current !== null) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      const el = containerRef.current;
+      if (!el || el.clientHeight <= 0) return;
+      const idx = Math.max(
+        0,
+        Math.min(posts.length - 1, Math.round(el.scrollTop / el.clientHeight))
+      );
+      setActiveIndex((prev) => (prev === idx ? prev : idx));
+    });
+  }, [posts.length]);
+
+  const activePost = posts[activeIndex] || null;
+  const activePostUid = activePost?.uid ?? null;
+
+  // Record view once per unique slide
   useEffect(() => {
-    const root = containerRef.current;
-    if (!root || posts.length === 0 || typeof IntersectionObserver === 'undefined') {
-      return;
+    if (activePost && onRecordView) {
+      onRecordView(activePost);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activePostUid]);
 
-    const observer = new IntersectionObserver(
-      (entries) => {
-        let bestIdx = -1;
-        let bestRatio = 0;
-        for (const entry of entries) {
-          if (entry.isIntersecting && entry.intersectionRatio > bestRatio) {
-            const idx = Number((entry.target as HTMLElement).dataset.reelIdx);
-            if (Number.isFinite(idx)) {
-              bestRatio = entry.intersectionRatio;
-              bestIdx = idx;
-            }
-          }
-        }
-        if (bestIdx >= 0 && bestRatio >= 0.55) {
-          setActiveIndex(bestIdx);
-        }
-      },
-      { root, threshold: [0.55, 0.8] }
-    );
-
-    for (const el of slideRefs.current) {
-      if (el) observer.observe(el);
-    }
-    return () => observer.disconnect();
-  }, [posts]);
-
-  // Pre-warm next 2 reels, trigger pagination near end, and record view history
+  // Hydrate tags when drawer opens
   useEffect(() => {
-    const current = posts[activeIndex];
-    if (current) {
-      if (onRecordView) onRecordView(current);
-      if (tagsOpen && !current.tagsLoaded && onHydratePostTags) {
-        onHydratePostTags(current);
-      }
+    if (tagsOpen && activePost && !activePost.tagsLoaded && onHydratePostTags) {
+      onHydratePostTags(activePost);
     }
+  }, [tagsOpen, activePost, onHydratePostTags]);
 
-    for (const offset of [1, 2]) {
+  // Aggressive lookahead: preload next 5 fast previews + warm next 2 videos immediately
+  useEffect(() => {
+    for (let offset = 1; offset <= 5; offset++) {
       const next = posts[activeIndex + offset];
-      if (!next) continue;
-      if (next.mediaType === 'video' && next.videoUrl) {
-        warmVideoStream(next.videoUrl, offset === 1, defaultVideoQuality);
-      } else {
-        prefetchImageUrl(next.fullUrl || next.previewUrl);
+      if (!next) break;
+      prefetchImageUrl(next.previewUrl || next.thumbUrl);
+      if (offset <= 2 && next.mediaType === 'video') {
+        const fastSrc =
+          next.previewVideoUrl ||
+          (next.videoUrl
+            ? withVideoQuality(
+                next.videoUrl,
+                next.source === 'rule34video' ? '720p' : defaultVideoQuality
+              )
+            : null);
+        if (fastSrc) {
+          warmVideoStream(fastSrc, offset === 1, 'max');
+        }
       }
     }
 
@@ -163,40 +176,29 @@ export function ReelsView({
       !isLoadingMore &&
       onLoadMore &&
       posts.length > 0 &&
-      activeIndex >= posts.length - 3
+      activeIndex >= posts.length - 5
     ) {
       onLoadMore();
     }
-  }, [
-    activeIndex,
-    posts,
-    defaultVideoQuality,
-    hasMore,
-    isLoadingMore,
-    onLoadMore,
-    onRecordView,
-    tagsOpen,
-    onHydratePostTags,
-  ]);
+  }, [activeIndex, posts, defaultVideoQuality, hasMore, isLoadingMore, onLoadMore]);
 
   const scrollToSlide = useCallback(
     (idx: number) => {
+      const el = containerRef.current;
+      if (!el || posts.length === 0) return;
       const clamped = Math.max(0, Math.min(posts.length - 1, idx));
-      slideRefs.current[clamped]?.scrollIntoView({ behavior: 'smooth' });
+      el.scrollTo({ top: clamped * el.clientHeight, behavior: 'smooth' });
     },
     [posts.length]
   );
 
-  // Keyboard shortcuts (Escape, ArrowUp/Down)
+  // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        if (tagsOpen) {
-          setTagsOpen(false);
-        } else {
-          onExitReels();
-        }
+        if (tagsOpen) setTagsOpen(false);
+        else onExitReels();
       } else if (!tagsOpen && e.key === 'ArrowDown') {
         e.preventDefault();
         scrollToSlide(activeIndex + 1);
@@ -209,10 +211,8 @@ export function ReelsView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [tagsOpen, activeIndex, scrollToSlide, onExitReels]);
 
-  const activePost = posts[activeIndex] || null;
-  const activeCollections = activePost && getPostCollectionIds
-    ? getPostCollectionIds(activePost.uid)
-    : [];
+  const activeCollections =
+    activePost && getPostCollectionIds ? getPostCollectionIds(activePost.uid) : [];
 
   return (
     <div
@@ -221,44 +221,49 @@ export function ReelsView({
       aria-label="Reels vertical discovery feed"
       className="fixed inset-0 z-40 flex flex-col bg-black text-white"
     >
-      {/* Top floating bar */}
-      <div className="pointer-events-none absolute top-0 right-0 left-0 z-30 flex items-center justify-between px-3 pt-[max(0.75rem,env(safe-area-inset-top))] sm:px-5">
+      {/* Minimal top-left Exit button only (no counter) */}
+      <div
+        className={`pointer-events-none absolute top-0 left-0 z-30 p-3 pt-[max(0.75rem,env(safe-area-inset-top))] transition-opacity duration-200 sm:p-4 ${
+          hudVisible ? 'opacity-100' : 'opacity-0'
+        }`}
+      >
         <button
           type="button"
           onClick={() => {
             triggerHaptic('tap');
             onExitReels();
           }}
-          className="pointer-events-auto inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-black/55 px-3.5 text-xs font-semibold text-white backdrop-blur-md hover:bg-black/75"
+          aria-label="Exit Reels"
+          className="pointer-events-auto inline-flex h-8 items-center gap-1.5 rounded-full bg-black/35 px-3 text-xs font-medium text-white/90 backdrop-blur-md hover:bg-black/60"
         >
-          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-          <span>Exit Reels</span>
+          <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>Back</span>
         </button>
-
-        <span className="pointer-events-none rounded-full border border-white/15 bg-black/55 px-3 py-1 font-mono text-[11px] font-medium text-white/90 backdrop-blur-md tabular-nums">
-          {posts.length > 0 ? `${activeIndex + 1} / ${posts.length}` : '0'}
-        </span>
       </div>
 
-      {/* Vertical snap feed */}
+      {/* Vertical snap feed — zero scrollbar, native momentum */}
       <div
         ref={containerRef}
-        className="h-full w-full snap-y snap-mandatory overflow-y-auto overscroll-y-contain scroll-smooth"
-        style={{ scrollbarWidth: 'none' }}
+        onScroll={handleScroll}
+        className="kuro-hide-scrollbar h-full w-full snap-y snap-mandatory overflow-y-auto overscroll-y-contain"
       >
         {posts.map((post, idx) => {
           const isCurrent = idx === activeIndex;
           const isNear = Math.abs(idx - activeIndex) <= 2;
           const isFav = favouriteIds.has(post.uid);
           const isDownloaded = downloadedIds.has(post.uid);
+          const fastVideoSrc =
+            post.previewVideoUrl ||
+            (post.videoUrl
+              ? withVideoQuality(
+                  post.videoUrl,
+                  post.source === 'rule34video' ? '720p' : defaultVideoQuality
+                )
+              : null);
 
           return (
             <div
               key={post.uid}
-              data-reel-idx={idx}
-              ref={(el) => {
-                slideRefs.current[idx] = el;
-              }}
               className="relative flex h-[100dvh] w-full shrink-0 snap-start snap-always items-center justify-center overflow-hidden bg-black"
               onClick={() => {
                 if (tagsOpen) {
@@ -266,31 +271,36 @@ export function ReelsView({
                   return;
                 }
                 const now = Date.now();
-                if (now - lastTapRef.current < 280) {
+                if (now - lastTapRef.current < 260) {
                   lastTapRef.current = 0;
-                  if (!isFav) {
-                    onToggleFavourite(post);
+                  if (tapTimerRef.current !== null) {
+                    window.clearTimeout(tapTimerRef.current);
+                    tapTimerRef.current = null;
                   }
+                  if (!isFav) onToggleFavourite(post);
                   triggerHaptic('confirm');
                   setHeartBurstIndex(idx);
                   window.setTimeout(() => {
                     setHeartBurstIndex((cur) => (cur === idx ? null : cur));
-                  }, 650);
+                  }, 600);
                 } else {
                   lastTapRef.current = now;
+                  tapTimerRef.current = window.setTimeout(() => {
+                    tapTimerRef.current = null;
+                    setHudVisible((v) => !v);
+                  }, 260);
                 }
               }}
             >
-              {/* Media stage — render only active ±2 slides to keep RAM & decoders lean */}
               {isNear ? (
-                post.mediaType === 'video' && post.videoUrl ? (
+                post.mediaType === 'video' && fastVideoSrc ? (
                   <div
                     onClick={(e) => e.stopPropagation()}
                     className="flex h-full w-full items-center justify-center"
                   >
                     {isCurrent ? (
                       <VideoPlayer
-                        src={post.videoUrl}
+                        src={fastVideoSrc}
                         poster={post.previewUrl}
                         fallbackPoster={post.thumbUrl}
                         title={post.title}
@@ -303,22 +313,22 @@ export function ReelsView({
                         src={post.previewUrl}
                         fallbackSrc={post.thumbUrl}
                         alt={post.title}
+                        immediate
                         loadingMinHeightClass=""
                         containerClassName="bg-black"
-                        className="h-full w-full object-contain"
+                        className="max-h-[100dvh] max-w-full object-contain"
                       />
                     )}
                   </div>
                 ) : (
                   <ResilientImage
-                    src={post.fullUrl || post.previewUrl}
-                    fallbackSrc={post.previewUrl}
-                    placeholderSrc={post.previewUrl}
+                    src={post.previewUrl}
+                    fallbackSrc={post.thumbUrl}
                     alt={post.title}
                     aspectRatio={
                       post.width && post.height ? post.width / post.height : null
                     }
-                    immediate={isCurrent}
+                    immediate
                     priority={isCurrent}
                     loadingMinHeightClass=""
                     containerClassName="bg-transparent"
@@ -329,69 +339,45 @@ export function ReelsView({
                 <div className="h-full w-full bg-black" />
               )}
 
-              {/* Double-tap heart burst */}
               {heartBurstIndex === idx && (
                 <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center">
-                  <Heart className="h-24 w-24 animate-ping fill-rose-500 text-rose-500 opacity-90" />
+                  <Heart className="h-20 w-20 animate-ping fill-rose-500 text-rose-500 opacity-90" />
                 </div>
               )}
 
-              {/* Bottom gradient scrim */}
-              <div className="pointer-events-none absolute right-0 bottom-0 left-0 h-44 bg-gradient-to-t from-black/85 via-black/35 to-transparent" />
-
-              {/* Bottom-left metadata overlay */}
+              {/* Ultra-compact non-intrusive bottom-left pill */}
               <div
                 onClick={(e) => e.stopPropagation()}
-                className="absolute right-18 bottom-[max(1.25rem,env(safe-area-inset-bottom))] left-3 z-20 max-w-lg space-y-1.5 sm:left-5"
+                className={`absolute bottom-[max(0.85rem,env(safe-area-inset-bottom))] left-2.5 z-20 flex max-w-[70%] items-center gap-1.5 transition-opacity duration-200 sm:left-4 ${
+                  hudVisible ? 'opacity-90' : 'pointer-events-none opacity-0'
+                }`}
               >
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="rounded-full bg-white/15 px-2.5 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md">
-                    {SOURCE_SHORT[post.source]}
-                  </span>
-                  {post.author && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onExitReels();
-                        onQuickSearch(
-                          post.categorizedTags?.artists?.[0] ||
-                            post.author!.trim().replace(/\s+/g, '_')
-                        );
-                      }}
-                      className="rounded-full bg-md-primary-container/85 px-2.5 py-0.5 text-[11px] font-semibold text-md-on-primary-container backdrop-blur-md hover:bg-md-primary-container"
-                    >
-                      @{post.author}
-                    </button>
-                  )}
-                  {typeof post.score === 'number' && (
-                    <span className="rounded-full bg-black/55 px-2 py-0.5 font-mono text-[10px] text-white/80">
-                      ★ {post.score}
-                    </span>
-                  )}
-                </div>
-
-                {post.tags.length > 0 && (
-                  <div className="flex flex-wrap gap-1">
-                    {post.tags.slice(0, 4).map((tag) => (
-                      <button
-                        key={tag}
-                        type="button"
-                        onClick={(e) =>
-                          onTagClick(tag, e.currentTarget.getBoundingClientRect())
-                        }
-                        className="rounded-full bg-black/55 px-2 py-0.5 font-mono text-[10px] text-white/85 backdrop-blur-sm hover:bg-white/20"
-                      >
-                        #{tag}
-                      </button>
-                    ))}
-                  </div>
+                <span className="shrink-0 rounded-full bg-black/35 px-2 py-0.5 text-[10px] font-medium text-white/85 backdrop-blur-sm">
+                  {SOURCE_SHORT[post.source]}
+                </span>
+                {post.author && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onExitReels();
+                      onQuickSearch(
+                        post.categorizedTags?.artists?.[0] ||
+                          post.author!.trim().replace(/\s+/g, '_')
+                      );
+                    }}
+                    className="truncate rounded-full bg-black/35 px-2.5 py-0.5 text-[11px] font-medium text-white/95 backdrop-blur-sm hover:bg-black/60"
+                  >
+                    @{post.author}
+                  </button>
                 )}
               </div>
 
-              {/* Right-side TikTok action rail */}
+              {/* Minimal translucent right-edge icon rail (no labels, compact, unobtrusive) */}
               <div
                 onClick={(e) => e.stopPropagation()}
-                className="absolute right-3 bottom-[max(1.5rem,env(safe-area-inset-bottom))] z-20 flex flex-col items-center gap-3.5 sm:right-5"
+                className={`absolute right-2 bottom-[max(0.85rem,env(safe-area-inset-bottom))] z-20 flex flex-col items-center gap-2 transition-opacity duration-200 sm:right-3.5 ${
+                  hudVisible ? 'opacity-90' : 'pointer-events-none opacity-0'
+                }`}
               >
                 <button
                   type="button"
@@ -400,23 +386,16 @@ export function ReelsView({
                     onToggleFavourite(post);
                   }}
                   aria-label={isFav ? 'Remove from favourites' : 'Add to favourites'}
-                  className="flex flex-col items-center gap-1"
+                  className={`flex h-9 w-9 items-center justify-center rounded-full backdrop-blur-sm transition-transform active:scale-90 ${
+                    isFav
+                      ? 'bg-rose-500/35 text-rose-400'
+                      : 'bg-black/30 text-white/85 hover:bg-black/55'
+                  }`}
                 >
-                  <span
-                    className={`flex h-11 w-11 items-center justify-center rounded-full backdrop-blur-md transition-transform active:scale-90 ${
-                      isFav
-                        ? 'bg-rose-500/30 text-rose-400'
-                        : 'bg-black/55 text-white hover:bg-black/75'
-                    }`}
-                  >
-                    <Heart
-                      className={`h-5 w-5 ${isFav ? 'fill-current' : ''}`}
-                      aria-hidden="true"
-                    />
-                  </span>
-                  <span className="text-[10px] font-medium text-white/85">
-                    {isFav ? 'Saved' : 'Fav'}
-                  </span>
+                  <Heart
+                    className={`h-4 w-4 ${isFav ? 'fill-current' : ''}`}
+                    aria-hidden="true"
+                  />
                 </button>
 
                 <button
@@ -426,24 +405,17 @@ export function ReelsView({
                     onToggleDownload(post);
                   }}
                   aria-label={isDownloaded ? 'Delete download' : 'Download media'}
-                  className="flex flex-col items-center gap-1"
+                  className={`flex h-9 w-9 items-center justify-center rounded-full backdrop-blur-sm transition-transform active:scale-90 ${
+                    isDownloaded
+                      ? 'bg-md-primary-container/80 text-md-on-primary-container'
+                      : 'bg-black/30 text-white/85 hover:bg-black/55'
+                  }`}
                 >
-                  <span
-                    className={`flex h-11 w-11 items-center justify-center rounded-full backdrop-blur-md transition-transform active:scale-90 ${
-                      isDownloaded
-                        ? 'bg-md-primary-container text-md-on-primary-container'
-                        : 'bg-black/55 text-white hover:bg-black/75'
-                    }`}
-                  >
-                    {isDownloaded ? (
-                      <Check className="h-5 w-5" aria-hidden="true" />
-                    ) : (
-                      <Download className="h-5 w-5" aria-hidden="true" />
-                    )}
-                  </span>
-                  <span className="text-[10px] font-medium text-white/85">
-                    {isDownloaded ? 'Saved' : 'Save'}
-                  </span>
+                  {isDownloaded ? (
+                    <Check className="h-4 w-4" aria-hidden="true" />
+                  ) : (
+                    <Download className="h-4 w-4" aria-hidden="true" />
+                  )}
                 </button>
 
                 <button
@@ -451,19 +423,11 @@ export function ReelsView({
                   onClick={() => {
                     triggerHaptic('tap');
                     setTagsOpen(true);
-                    if (!post.tagsLoaded && onHydratePostTags) {
-                      onHydratePostTags(post);
-                    }
                   }}
                   aria-label="Open tags and info"
-                  className="flex flex-col items-center gap-1"
+                  className="flex h-9 w-9 items-center justify-center rounded-full bg-black/30 text-white/85 backdrop-blur-sm hover:bg-black/55"
                 >
-                  <span className="flex h-11 w-11 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-md hover:bg-black/75">
-                    <Tag className="h-5 w-5" aria-hidden="true" />
-                  </span>
-                  <span className="text-[10px] font-medium text-white/85">
-                    Tags
-                  </span>
+                  <Tag className="h-4 w-4" aria-hidden="true" />
                 </button>
 
                 {post.poolIds && post.poolIds.length > 0 && onOpenPoolReader && (
@@ -474,14 +438,9 @@ export function ReelsView({
                       onOpenPoolReader(post.source, post.poolIds![0], post.id);
                     }}
                     aria-label="Open comic pool reader"
-                    className="flex flex-col items-center gap-1"
+                    className="flex h-9 w-9 items-center justify-center rounded-full bg-md-primary-container/75 text-md-on-primary-container backdrop-blur-sm"
                   >
-                    <span className="flex h-11 w-11 items-center justify-center rounded-full bg-md-primary-container/85 text-md-on-primary-container backdrop-blur-md">
-                      <BookOpen className="h-5 w-5" aria-hidden="true" />
-                    </span>
-                    <span className="text-[10px] font-medium text-white/85">
-                      Pool
-                    </span>
+                    <BookOpen className="h-4 w-4" aria-hidden="true" />
                   </button>
                 )}
 
@@ -492,14 +451,9 @@ export function ReelsView({
                     void sharePostMedia(post);
                   }}
                   aria-label="Share post"
-                  className="flex flex-col items-center gap-1"
+                  className="flex h-9 w-9 items-center justify-center rounded-full bg-black/30 text-white/85 backdrop-blur-sm hover:bg-black/55"
                 >
-                  <span className="flex h-11 w-11 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-md hover:bg-black/75">
-                    <Share2 className="h-5 w-5" aria-hidden="true" />
-                  </span>
-                  <span className="text-[10px] font-medium text-white/85">
-                    Share
-                  </span>
+                  <Share2 className="h-4 w-4" aria-hidden="true" />
                 </button>
 
                 <button
@@ -508,10 +462,10 @@ export function ReelsView({
                     triggerHaptic('tap');
                     onOpenLightbox(idx);
                   }}
-                  aria-label="Open in zoomable viewer"
-                  className="flex h-9 w-9 items-center justify-center rounded-full bg-black/55 text-white/80 backdrop-blur-md hover:bg-black/75 hover:text-white"
+                  aria-label="Open full viewer"
+                  className="flex h-8 w-8 items-center justify-center rounded-full bg-black/30 text-white/75 backdrop-blur-sm hover:bg-black/55 hover:text-white"
                 >
-                  <Maximize2 className="h-4 w-4" aria-hidden="true" />
+                  <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
               </div>
             </div>
@@ -519,14 +473,14 @@ export function ReelsView({
         })}
 
         {isLoadingMore && (
-          <div className="flex h-32 items-center justify-center gap-2 text-xs text-white/75">
+          <div className="flex h-28 items-center justify-center gap-2 text-xs text-white/70">
             <Loader2 className="h-4 w-4 animate-spin text-md-primary" aria-hidden="true" />
-            <span>Loading more reels…</span>
+            <span>Loading more…</span>
           </div>
         )}
       </div>
 
-      {/* Bottom Tag & Info Sheet for Active Reel */}
+      {/* Bottom Tag & Info Sheet */}
       {tagsOpen && activePost && (
         <div
           className="fixed inset-0 z-50 flex items-end bg-black/50"
@@ -534,9 +488,9 @@ export function ReelsView({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="max-h-[72dvh] w-full overflow-y-auto rounded-t-[28px] border-t border-md-outline-variant/60 bg-md-surface-container px-4 pt-3 pb-[max(1.5rem,env(safe-area-inset-bottom))] text-md-on-surface shadow-2xl"
+            className="max-h-[70dvh] w-full overflow-y-auto rounded-t-[24px] border-t border-md-outline-variant/60 bg-md-surface-container px-4 pt-3 pb-[max(1.25rem,env(safe-area-inset-bottom))] text-md-on-surface shadow-2xl"
           >
-            <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-md-outline-variant" />
+            <div className="mx-auto mb-2.5 h-1 w-10 rounded-full bg-md-outline-variant" />
             <div className="mb-3 flex items-center justify-between gap-2">
               <div className="min-w-0">
                 <h3 className="truncate text-sm font-semibold text-md-on-surface">
@@ -572,16 +526,14 @@ export function ReelsView({
 
             {activePost.mirrors && activePost.mirrors.length > 0 && (
               <div className="mb-3 flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] text-md-on-surface-variant">
-                  Also on:
-                </span>
+                <span className="text-[11px] text-md-on-surface-variant">Also on:</span>
                 {activePost.mirrors.map((m) => (
                   <a
                     key={`${m.source}:${m.id}`}
                     href={m.postUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="rounded-full border border-md-outline-variant/60 bg-md-surface-high px-2.5 py-0.5 text-[11px] font-medium text-md-primary hover:bg-md-surface-highest"
+                    className="rounded-full border border-md-outline-variant/60 bg-md-surface-high px-2.5 py-0.5 text-[11px] font-medium text-md-primary"
                   >
                     {SOURCE_SHORT[m.source]} #{m.id}
                   </a>
@@ -589,7 +541,7 @@ export function ReelsView({
               </div>
             )}
 
-            {collections.filter((c) => !c.smartQuery).length > 0 &&
+            {collections.some((c) => !c.smartQuery) &&
               favouriteIds.has(activePost.uid) &&
               onTogglePostCollection && (
                 <div className="mb-3 flex flex-wrap items-center gap-1.5">
@@ -621,9 +573,7 @@ export function ReelsView({
               isLoading={activePost.tagsLoaded === false}
               compact
               highlightedTags={highlightedTags}
-              onTagClick={(tag, rect) => {
-                onTagClick(tag, rect);
-              }}
+              onTagClick={onTagClick}
             />
           </div>
         </div>

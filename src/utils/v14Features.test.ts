@@ -37,6 +37,7 @@ import {
   fetchTagWiki,
   setUpstreamFetch,
 } from '../server/boardClients';
+import { filterPostsByIncludedTags, parseTagQuery } from './tagQuery';
 
 function makePost(overrides: Partial<BoardPost> & { uid: string; id: string; source: BoardPost['source'] }): BoardPost {
   return {
@@ -501,6 +502,123 @@ test('parent:/pool: queries on unsupported boards return empty, and fetchPostFam
     assert.equal(checks.find((c) => c.uid === 'danbooru:200')?.status, 'alive');
     assert.equal(checks.find((c) => c.uid === 'danbooru:404')?.status, 'dead');
     assert.equal(checks.find((c) => c.uid === 'danbooru:410')?.status, 'dead');
+  } finally {
+    setUpstreamFetch((input, init) => globalThis.fetch(input, init));
+  }
+});
+
+test('filterPostsByIncludedTags drops posts missing searched tags while keeping metatags and wildcards', () => {
+  const posts: BoardPost[] = [
+    makePost({ uid: 'gelbooru:1', id: '1', source: 'gelbooru', tags: ['blue_hair', 'cyberpunk'] }),
+    makePost({ uid: 'gelbooru:2', id: '2', source: 'gelbooru', tags: ['red_hair', 'fantasy'] }),
+    makePost({ uid: 'gelbooru:3', id: '3', source: 'gelbooru', tags: ['blue_hair', 'cyberpunk_city'] }),
+  ];
+
+  const exact = filterPostsByIncludedTags(posts, parseTagQuery('blue_hair cyberpunk rating:safe'));
+  assert.deepEqual(exact.map((p) => p.uid), ['gelbooru:1']);
+
+  const wildcard = filterPostsByIncludedTags(posts, parseTagQuery('blue_hair cyber*'));
+  assert.deepEqual(wildcard.map((p) => p.uid), ['gelbooru:1', 'gelbooru:3']);
+});
+
+test('fetchPostFamily resolves Gelbooru parent via native id param and walks grandparent chains', async () => {
+  const md5 = 'dddddddddddddddddddddddddddddddd';
+  setUpstreamFetch(async (input) => {
+    const url = String(input);
+    if (url.includes('gelbooru.com') && url.includes('id=100')) {
+      return new Response(
+        JSON.stringify({
+          post: [
+            {
+              id: 100,
+              md5,
+              parent_id: 0,
+              has_children: 1,
+              file_url: `https://img3.gelbooru.com/images/1/2/${md5}.jpg`,
+              sample_url: `https://img3.gelbooru.com/samples/1/2/sample_${md5}.jpg`,
+              preview_url: `https://img3.gelbooru.com/thumbnails/1/2/thumbnail_${md5}.jpg`,
+              tags: 'comic',
+              rating: 'general',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('gelbooru.com') && url.includes('id=101')) {
+      return new Response(
+        JSON.stringify({
+          post: [
+            {
+              id: 101,
+              md5,
+              parent_id: 100,
+              has_children: 1,
+              file_url: `https://img3.gelbooru.com/images/1/2/${md5}.jpg`,
+              sample_url: `https://img3.gelbooru.com/samples/1/2/sample_${md5}.jpg`,
+              preview_url: `https://img3.gelbooru.com/thumbnails/1/2/thumbnail_${md5}.jpg`,
+              tags: 'comic',
+              rating: 'general',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('gelbooru.com') && url.includes('parent%3A100')) {
+      return new Response(
+        JSON.stringify({
+          post: [
+            {
+              id: 101,
+              md5,
+              parent_id: 100,
+              has_children: 1,
+              file_url: `https://img3.gelbooru.com/images/1/2/${md5}.jpg`,
+              sample_url: `https://img3.gelbooru.com/samples/1/2/sample_${md5}.jpg`,
+              preview_url: `https://img3.gelbooru.com/thumbnails/1/2/thumbnail_${md5}.jpg`,
+              tags: 'comic',
+              rating: 'general',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('gelbooru.com') && url.includes('parent%3A101')) {
+      return new Response(
+        JSON.stringify({
+          post: [
+            {
+              id: 102,
+              md5,
+              parent_id: 101,
+              has_children: 0,
+              file_url: `https://img3.gelbooru.com/images/1/2/${md5}.jpg`,
+              sample_url: `https://img3.gelbooru.com/samples/1/2/sample_${md5}.jpg`,
+              preview_url: `https://img3.gelbooru.com/thumbnails/1/2/thumbnail_${md5}.jpg`,
+              tags: 'comic',
+              rating: 'general',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(JSON.stringify({ post: [] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  });
+
+  try {
+    // Starting from page 3 (id=102, parentId=101), walks up to root 100 and collects 100 -> 101 -> 102
+    const fam = await fetchPostFamily('gelbooru', '102', '101');
+    assert.equal(fam.rootId, '100');
+    assert.deepEqual(
+      fam.posts.map((p) => p.id),
+      ['100', '101', '102']
+    );
   } finally {
     setUpstreamFetch((input, init) => globalThis.fetch(input, init));
   }

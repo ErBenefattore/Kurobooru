@@ -68,6 +68,7 @@ import {
   ALL_RATINGS_ENABLED,
   filterAiPosts,
   filterPostsByExcludedTags,
+  filterPostsByIncludedTags,
   filterPostsByRatings,
   interleavePosts,
   mergeAndSortTagSuggestions,
@@ -1165,6 +1166,13 @@ async function fetchDanbooruPosts(
 
   const verifyPosts = (rawPosts: BoardPost[]): BoardPost[] => {
     let list = rawPosts.filter((p) => matchesMediaFilter(p, mediaFilter));
+    const parentTok = includedTokens.find((t) => /^parent:\d+$/i.test(t.tag));
+    if (parentTok) {
+      const requiredParentId = parentTok.tag.slice(7);
+      list = list.filter(
+        (p) => p.id === requiredParentId || p.parentId === requiredParentId
+      );
+    }
     if (includedTokens.length > 0) {
       const chosenSet = new Set(chosenIncluded.map((t) => t.tag.toLowerCase()));
       const extraRequired = includedTokens
@@ -1285,7 +1293,10 @@ async function fetchPahealPosts(
     posts = await runPahealQuery([], 30);
   }
 
-  return filterPostsByExcludedTags(posts, tokens)
+  return filterPostsByIncludedTags(
+    filterPostsByExcludedTags(posts, tokens),
+    tokens
+  )
     .filter((p) => matchesMediaFilter(p, mediaFilter))
     .slice(0, 30);
 }
@@ -1401,7 +1412,10 @@ async function fetchRule34Posts(
     const posts = parseRule34XxxJson(parsedJson);
     const parentTok = tokens.find((t) => !t.excluded && /^parent:\d+$/i.test(t.tag));
     const requiredParentId = parentTok ? parentTok.tag.slice(7) : null;
-    const filtered = filterPostsByExcludedTags(posts, tokens)
+    const filtered = filterPostsByIncludedTags(
+      filterPostsByExcludedTags(posts, tokens),
+      tokens
+    )
       .filter((p) => matchesMediaFilter(p, mediaFilter))
       .filter((p) => !requiredParentId || p.id === requiredParentId || p.parentId === requiredParentId)
       .slice(0, 30);
@@ -1528,7 +1542,10 @@ async function fetchGelbooruPosts(
         const posts = parseGelbooruJson(parsedJson);
         const parentTok = tokens.find((t) => !t.excluded && /^parent:\d+$/i.test(t.tag));
         const requiredParentId = parentTok ? parentTok.tag.slice(7) : null;
-        const filtered = filterPostsByExcludedTags(posts, tokens)
+        const filtered = filterPostsByIncludedTags(
+          filterPostsByExcludedTags(posts, tokens),
+          tokens
+        )
           .filter((p) => matchesMediaFilter(p, mediaFilter))
           .filter((p) => !requiredParentId || p.id === requiredParentId || p.parentId === requiredParentId);
         return enrichBooruPostsTagCategoriesFast(filtered);
@@ -1648,7 +1665,10 @@ async function fetchTbibPosts(
   let posts = await runTbibQuery(buildTbibParts(primaryMediaTokens));
   const parentTok = tokens.find((t) => !t.excluded && /^parent:\d+$/i.test(t.tag));
   const requiredParentId = parentTok ? parentTok.tag.slice(7) : null;
-  let filtered = filterPostsByExcludedTags(posts, tokens)
+  let filtered = filterPostsByIncludedTags(
+    filterPostsByExcludedTags(posts, tokens),
+    tokens
+  )
     .filter((p) => matchesMediaFilter(p, mediaFilter))
     .filter((p) => !requiredParentId || p.id === requiredParentId || p.parentId === requiredParentId);
 
@@ -1838,6 +1858,13 @@ async function fetchAllTheFallenPosts(
 
   const verifyPosts = (rawPosts: BoardPost[]): BoardPost[] => {
     let list = rawPosts.filter((p) => matchesMediaFilter(p, mediaFilter));
+    const parentTok = includedTokens.find((t) => /^parent:\d+$/i.test(t.tag));
+    if (parentTok) {
+      const requiredParentId = parentTok.tag.slice(7);
+      list = list.filter(
+        (p) => p.id === requiredParentId || p.parentId === requiredParentId
+      );
+    }
     if (includedTokens.length > 0) {
       const chosenSet = new Set(chosenIncluded.map((t) => t.tag.toLowerCase()));
       const extraRequired = includedTokens
@@ -4144,6 +4171,101 @@ interface CachedPostFamily {
 const postFamilyCache = new Map<string, CachedPostFamily>();
 const POST_FAMILY_TTL_MS = 3 * 60 * 1000;
 
+async function fetchSingleBoardPostById(
+  source: BoardSource,
+  id: string,
+  clientAuth?: BoardAuthMap
+): Promise<BoardPost | null> {
+  if (!/^\d+$/.test(id)) return null;
+  try {
+    if (source === 'danbooru' || source === 'allthefallen') {
+      const origin =
+        source === 'danbooru'
+          ? 'https://danbooru.donmai.us'
+          : 'https://booru.allthefallen.moe';
+      const url = new URL(`${origin}/posts/${encodeURIComponent(id)}.json`);
+      const headers: Record<string, string> = {
+        'User-Agent': source === 'danbooru' ? DANBOORU_UA : BROWSER_UA,
+        Accept: 'application/json',
+      };
+      if (source === 'danbooru') {
+        const auth = resolveDanbooruAuth(clientAuth?.danbooru);
+        if (auth) {
+          headers.Authorization = `Basic ${encodeBase64Utf8(`${auth.username}:${auth.apiKey}`)}`;
+        }
+      } else {
+        const auth = resolveAllTheFallenAuth(clientAuth?.allthefallen);
+        headers.Referer = REFERER_BY_SOURCE.allthefallen;
+        if (auth?.username && auth?.apiKey) {
+          headers.Authorization = `Basic ${encodeBase64Utf8(`${auth.username}:${auth.apiKey}`)}`;
+          url.searchParams.set('login', auth.username);
+          url.searchParams.set('api_key', auth.apiKey);
+        }
+        const cookie = sanitizeCookieHeader(auth?.authToken);
+        if (cookie) headers.Cookie = cookie;
+      }
+      const res = await upstreamFetch(url.toString(), {
+        headers,
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!res.ok) return null;
+      const item = await res.json();
+      const parsed =
+        source === 'danbooru'
+          ? parseDanbooruPostsJson([item])
+          : parseAllTheFallenPostsJson([item]);
+      return parsed[0] || null;
+    }
+
+    if (source === 'gelbooru' || source === 'rule34' || source === 'tbib') {
+      const apiUrl = new URL(
+        source === 'gelbooru'
+          ? 'https://gelbooru.com/index.php'
+          : source === 'rule34'
+            ? 'https://api.rule34.xxx/index.php'
+            : 'https://tbib.org/index.php'
+      );
+      apiUrl.searchParams.set('page', 'dapi');
+      apiUrl.searchParams.set('s', 'post');
+      apiUrl.searchParams.set('q', 'index');
+      apiUrl.searchParams.set('id', id);
+      if (source !== 'tbib') apiUrl.searchParams.set('json', '1');
+      const creds =
+        source === 'gelbooru'
+          ? resolveGelbooruAuth(clientAuth?.gelbooru)
+          : source === 'rule34'
+            ? resolveRule34Auth(clientAuth?.rule34)
+            : resolveTbibAuth(clientAuth?.tbib);
+      if (source === 'rule34' && !creds) return null;
+      if (creds?.apiKey && creds?.userId) {
+        apiUrl.searchParams.set('api_key', creds.apiKey);
+        apiUrl.searchParams.set('user_id', creds.userId);
+      }
+      const res = await upstreamFetch(apiUrl.toString(), {
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Referer: REFERER_BY_SOURCE[source],
+          Accept: source === 'tbib' ? 'application/xml,text/xml,*/*' : 'application/json',
+        },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!res.ok) return null;
+      const txt = (await res.text()).trim();
+      if (!txt) return null;
+      const parsed =
+        source === 'tbib'
+          ? parseTbibXml(txt)
+          : source === 'gelbooru'
+            ? parseGelbooruJson(JSON.parse(txt))
+            : parseRule34XxxJson(JSON.parse(txt));
+      return parsed.find((p) => p.id === id) || null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export async function fetchPostFamily(
   source: BoardSource,
   postId: string,
@@ -4152,7 +4274,7 @@ export async function fetchPostFamily(
 ): Promise<PostFamilyResponse> {
   const cleanPostId = postId.trim();
   const cleanParentId = parentId?.trim() || '';
-  const rootId = cleanParentId && /^\d+$/.test(cleanParentId) ? cleanParentId : cleanPostId;
+  let rootId = cleanParentId && /^\d+$/.test(cleanParentId) ? cleanParentId : cleanPostId;
 
   if (!rootId || !/^\d+$/.test(rootId) || source === 'paheal' || source === 'rule34video') {
     return { source, rootId, posts: [] };
@@ -4165,33 +4287,68 @@ export async function fetchPostFamily(
   }
 
   const byUid = new Map<string, BoardPost>();
+  const allowedParentIds = new Set<string>([rootId]);
+
   const addMatching = (list: BoardPost[]) => {
     for (const p of list) {
       if (p.source !== source) continue;
-      if (p.id === rootId || p.parentId === rootId) {
+      if (
+        p.id === rootId ||
+        allowedParentIds.has(p.id) ||
+        (p.parentId && allowedParentIds.has(p.parentId))
+      ) {
         byUid.set(p.uid, p);
+        allowedParentIds.add(p.id);
       }
     }
   };
 
   try {
-    const familyRes = await fetchBoardPosts(
-      source,
-      `parent:${rootId}`,
-      1,
-      'oldest',
-      false,
-      clientAuth,
-      ALL_RATINGS_ENABLED,
-      'all'
-    );
-    addMatching(familyRes.posts);
-
-    // Ensure the parent post itself is included (Gelbooru/Rule34 `parent:ID` may omit the parent)
-    if (!byUid.has(`${source}:${rootId}`)) {
-      const parentRes = await fetchBoardPosts(
+    // Run direct parent: query AND native single-post root lookup in parallel
+    const [familyRes, rootPost] = await Promise.all([
+      fetchBoardPosts(
         source,
-        `id:${rootId}`,
+        `parent:${rootId}`,
+        1,
+        'oldest',
+        false,
+        clientAuth,
+        ALL_RATINGS_ENABLED,
+        'all'
+      ).catch(() => null),
+      fetchSingleBoardPostById(source, rootId, clientAuth),
+    ]);
+
+    // Walk up 1 level if the parent post itself has a grandparent (chained comic pages)
+    if (rootPost?.parentId && /^\d+$/.test(rootPost.parentId) && rootPost.parentId !== rootId) {
+      const grandParentId = rootPost.parentId;
+      rootId = grandParentId;
+      allowedParentIds.add(grandParentId);
+      const [gpFamily, gpPost] = await Promise.all([
+        fetchBoardPosts(
+          source,
+          `parent:${grandParentId}`,
+          1,
+          'oldest',
+          false,
+          clientAuth,
+          ALL_RATINGS_ENABLED,
+          'all'
+        ).catch(() => null),
+        fetchSingleBoardPostById(source, grandParentId, clientAuth),
+      ]);
+      if (gpPost) addMatching([gpPost]);
+      if (gpFamily) addMatching(gpFamily.posts);
+    }
+
+    if (rootPost) addMatching([rootPost]);
+    if (familyRes) addMatching(familyRes.posts);
+
+    // If the original post had children too (e.g. a middle node), also collect its direct children
+    if (cleanPostId !== rootId && /^\d+$/.test(cleanPostId)) {
+      const childRes = await fetchBoardPosts(
+        source,
+        `parent:${cleanPostId}`,
         1,
         'oldest',
         false,
@@ -4199,9 +4356,7 @@ export async function fetchPostFamily(
         ALL_RATINGS_ENABLED,
         'all'
       ).catch(() => null);
-      if (parentRes) {
-        addMatching(parentRes.posts);
-      }
+      if (childRes) addMatching(childRes.posts);
     }
   } catch {
     // Return any partial family collected
