@@ -1072,6 +1072,21 @@ function applyClientDanbooruSort(posts: BoardPost[], sort: SortOrder): BoardPost
   return posts;
 }
 
+function mergeUniqueBoardPosts(lists: BoardPost[][], sort: SortOrder): BoardPost[] {
+  const combined = interleavePosts(lists);
+  if (combined.length <= 1) return combined;
+  if (sort === 'recent') {
+    return combined.sort((a, b) => Number(b.id) - Number(a.id));
+  }
+  if (sort === 'oldest') {
+    return combined.sort((a, b) => Number(a.id) - Number(b.id));
+  }
+  if (sort === 'score' || sort === 'popular' || sort === 'views') {
+    return combined.sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+  }
+  return combined;
+}
+
 async function fetchDanbooruPosts(
   rawTags: string,
   page: number,
@@ -1322,106 +1337,128 @@ async function fetchRule34Posts(
   }
 
   const tokens = parseTagQuery(rawTags);
-  const queryParts = tokens.map((t) => (t.excluded ? `-${t.tag}` : t.tag));
+  const buildRule34Parts = (mediaTokens: string[]): string[] => {
+    const queryParts = tokens.map((t) => (t.excluded ? `-${t.tag}` : t.tag));
+    appendUniqueQueryTokens(queryParts, tokens, mediaTokens);
+    if (!hasRatingMetaToken(tokens)) {
+      queryParts.push(...buildGelbooruRatingTokens(ratingFilter));
+    }
+    if (sort === 'score' || sort === 'popular' || sort === 'views') {
+      queryParts.push('sort:score:desc');
+    } else if (sort === 'oldest') {
+      queryParts.push('sort:id:asc');
+    } else if (sort === 'random') {
+      queryParts.push('sort:random');
+    }
+    return queryParts;
+  };
 
-  if (mediaFilter === 'video') {
-    appendUniqueQueryTokens(queryParts, tokens, ['video', '-gif', '-animated_gif']);
-  } else if (mediaFilter === 'gif') {
-    appendUniqueQueryTokens(queryParts, tokens, ['gif', '-video', '-webm', '-mp4']);
-  } else if (mediaFilter === 'image') {
-    appendUniqueQueryTokens(queryParts, tokens, [
-      '-video',
-      '-gif',
-      '-animated_gif',
-      '-webm',
-      '-mp4',
-    ]);
-  }
-
-  if (!hasRatingMetaToken(tokens)) {
-    queryParts.push(...buildGelbooruRatingTokens(ratingFilter));
-  }
-
-  if (sort === 'score' || sort === 'popular' || sort === 'views') {
-    queryParts.push('sort:score:desc');
-  } else if (sort === 'oldest') {
-    queryParts.push('sort:id:asc');
-  } else if (sort === 'random') {
-    queryParts.push('sort:random');
-  }
-
-  const apiUrl = new URL('https://api.rule34.xxx/index.php');
-  apiUrl.searchParams.set('page', 'dapi');
-  apiUrl.searchParams.set('s', 'post');
-  apiUrl.searchParams.set('q', 'index');
-  apiUrl.searchParams.set('json', '1');
-  apiUrl.searchParams.set('limit', mediaFilter === 'all' ? '30' : '45');
-  apiUrl.searchParams.set('pid', String(Math.max(0, page - 1)));
-  apiUrl.searchParams.set('api_key', creds.apiKey);
-  apiUrl.searchParams.set('user_id', creds.userId);
-  if (queryParts.length > 0) {
-    apiUrl.searchParams.set('tags', queryParts.join(' '));
-  }
-
-  return withRule34Pace(120, async () => {
-    const { signal, cleanup } = createLinkedTimeoutSignal(9000, parentSignal);
-    let res: Response;
-    try {
-      res = await upstreamFetch(apiUrl.toString(), {
-        headers: {
-          'User-Agent': BROWSER_UA,
-          Referer: 'https://rule34.xxx/',
-          Accept: 'application/json',
-        },
-        signal,
-      });
-    } finally {
-      cleanup();
+  const runRule34Query = (queryParts: string[]): Promise<BoardPost[]> => {
+    const apiUrl = new URL('https://api.rule34.xxx/index.php');
+    apiUrl.searchParams.set('page', 'dapi');
+    apiUrl.searchParams.set('s', 'post');
+    apiUrl.searchParams.set('q', 'index');
+    apiUrl.searchParams.set('json', '1');
+    apiUrl.searchParams.set('limit', mediaFilter === 'all' ? '30' : '60');
+    apiUrl.searchParams.set('pid', String(Math.max(0, page - 1)));
+    apiUrl.searchParams.set('api_key', creds.apiKey);
+    apiUrl.searchParams.set('user_id', creds.userId);
+    if (queryParts.length > 0) {
+      apiUrl.searchParams.set('tags', queryParts.join(' '));
     }
 
-    if (!res.ok) {
-      throw new Error(`rule34.xxx API returned HTTP ${res.status}`);
-    }
+    return withRule34Pace(120, async () => {
+      const { signal, cleanup } = createLinkedTimeoutSignal(9000, parentSignal);
+      let res: Response;
+      try {
+        res = await upstreamFetch(apiUrl.toString(), {
+          headers: {
+            'User-Agent': BROWSER_UA,
+            Referer: 'https://rule34.xxx/',
+            Accept: 'application/json',
+          },
+          signal,
+        });
+      } finally {
+        cleanup();
+      }
 
-    const bodyText = (await res.text()).trim();
-    if (!bodyText) {
-      return [];
-    }
+      if (!res.ok) {
+        throw new Error(`rule34.xxx API returned HTTP ${res.status}`);
+      }
 
-    if (
-      bodyText.toLowerCase().includes('missing authentication') ||
-      bodyText.toLowerCase().includes('access denied')
-    ) {
-      const err = new Error(
-        'rule34.xxx rejected your User ID / API Key — verify them in Settings → Accounts (you can paste the full &api_key=...&user_id=... string).'
-      ) as Error & { authRequired?: boolean };
-      err.authRequired = true;
-      throw err;
-    }
+      const bodyText = (await res.text()).trim();
+      if (!bodyText) {
+        return [];
+      }
 
-    let parsedJson: unknown;
-    try {
-      parsedJson = JSON.parse(bodyText);
-    } catch {
-      throw new Error('rule34.xxx returned an unexpected response');
-    }
+      if (
+        bodyText.toLowerCase().includes('missing authentication') ||
+        bodyText.toLowerCase().includes('access denied')
+      ) {
+        const err = new Error(
+          'rule34.xxx rejected your User ID / API Key — verify them in Settings → Accounts (you can paste the full &api_key=...&user_id=... string).'
+        ) as Error & { authRequired?: boolean };
+        err.authRequired = true;
+        throw err;
+      }
 
-    if (typeof parsedJson === 'string') {
-      throw new Error(`rule34.xxx: ${parsedJson}`);
-    }
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(bodyText);
+      } catch {
+        throw new Error('rule34.xxx returned an unexpected response');
+      }
 
-    const posts = parseRule34XxxJson(parsedJson);
-    const parentTok = tokens.find((t) => !t.excluded && /^parent:\d+$/i.test(t.tag));
-    const requiredParentId = parentTok ? parentTok.tag.slice(7) : null;
-    const filtered = filterPostsByIncludedTags(
-      filterPostsByExcludedTags(posts, tokens),
-      tokens
-    )
+      if (typeof parsedJson === 'string') {
+        throw new Error(`rule34.xxx: ${parsedJson}`);
+      }
+
+      return parseRule34XxxJson(parsedJson);
+    }, parentSignal);
+  };
+
+  const primaryMediaTokens =
+    mediaFilter === 'video'
+      ? ['video']
+      : mediaFilter === 'gif'
+        ? ['gif']
+        : mediaFilter === 'image'
+          ? ['-video', '-gif', '-animated_gif', '-webm', '-mp4']
+          : [];
+
+  const parentTok = tokens.find((t) => !t.excluded && /^parent:\d+$/i.test(t.tag));
+  const requiredParentId = parentTok ? parentTok.tag.slice(7) : null;
+  const filterRule34 = (rawPosts: BoardPost[]): BoardPost[] =>
+    filterPostsByIncludedTags(filterPostsByExcludedTags(rawPosts, tokens), tokens)
       .filter((p) => matchesMediaFilter(p, mediaFilter))
-      .filter((p) => !requiredParentId || p.id === requiredParentId || p.parentId === requiredParentId)
-      .slice(0, 30);
-    return enrichBooruPostsTagCategoriesFast(filtered);
-  }, parentSignal);
+      .filter(
+        (p) =>
+          !requiredParentId ||
+          p.id === requiredParentId ||
+          p.parentId === requiredParentId
+      );
+
+  const primaryPosts = filterRule34(
+    await runRule34Query(buildRule34Parts(primaryMediaTokens))
+  );
+
+  let combined = primaryPosts;
+  if (
+    mediaFilter === 'gif' &&
+    combined.length < 30 &&
+    !tokens.some((t) => t.tag.toLowerCase() === 'animated_gif')
+  ) {
+    const secondaryRaw = await runRule34Query(
+      buildRule34Parts(['animated_gif'])
+    ).catch(() => [] as BoardPost[]);
+    const secondaryPosts = filterRule34(secondaryRaw);
+    if (secondaryPosts.length > 0) {
+      combined = mergeUniqueBoardPosts([primaryPosts, secondaryPosts], sort);
+    }
+  }
+
+  return enrichBooruPostsTagCategoriesFast(combined.slice(0, 30));
 }
 
 async function fetchGelbooruPosts(
@@ -1439,13 +1476,14 @@ async function fetchGelbooruPosts(
   const queryParts = tokens.map((t) => (t.excluded ? `-${t.tag}` : t.tag));
 
   if (mediaFilter === 'video') {
-    queryParts.push('{video ~ webm ~ mp4}');
+    queryParts.push('{ video ~ webm ~ mp4 }');
   } else if (mediaFilter === 'gif') {
-    queryParts.push('{animated_gif ~ gif}');
+    queryParts.push('{ animated_gif ~ gif }');
   } else if (mediaFilter === 'image') {
     appendUniqueQueryTokens(queryParts, tokens, [
       '-video',
       '-animated_gif',
+      '-gif',
       '-webm',
       '-mp4',
     ]);
@@ -1468,7 +1506,7 @@ async function fetchGelbooruPosts(
   apiUrl.searchParams.set('s', 'post');
   apiUrl.searchParams.set('q', 'index');
   apiUrl.searchParams.set('json', '1');
-  apiUrl.searchParams.set('limit', mediaFilter === 'all' ? '30' : '45');
+  apiUrl.searchParams.set('limit', mediaFilter === 'all' ? '30' : '60');
   apiUrl.searchParams.set('pid', String(Math.max(0, page - 1)));
   if (creds) {
     apiUrl.searchParams.set('api_key', creds.apiKey);
@@ -1609,7 +1647,7 @@ async function fetchTbibPosts(
     apiUrl.searchParams.set('page', 'dapi');
     apiUrl.searchParams.set('s', 'post');
     apiUrl.searchParams.set('q', 'index');
-    apiUrl.searchParams.set('limit', mediaFilter === 'all' ? '30' : '50');
+    apiUrl.searchParams.set('limit', mediaFilter === 'all' ? '30' : '60');
     apiUrl.searchParams.set('pid', String(Math.max(0, page - 1)));
     if (creds?.apiKey && creds?.userId) {
       apiUrl.searchParams.set('api_key', creds.apiKey);
@@ -1656,31 +1694,53 @@ async function fetchTbibPosts(
 
   const primaryMediaTokens =
     mediaFilter === 'video'
-      ? ['video', '-animated_gif', '-gif']
+      ? ['video']
       : mediaFilter === 'gif'
-        ? ['animated_gif', '-video', '-webm', '-mp4']
+        ? ['animated_gif']
         : mediaFilter === 'image'
           ? ['-video', '-webm', '-mp4', '-animated_gif', '-gif']
           : [];
 
-  let posts = await runTbibQuery(buildTbibParts(primaryMediaTokens));
   const parentTok = tokens.find((t) => !t.excluded && /^parent:\d+$/i.test(t.tag));
   const requiredParentId = parentTok ? parentTok.tag.slice(7) : null;
-  let filtered = filterPostsByIncludedTags(
-    filterPostsByExcludedTags(posts, tokens),
-    tokens
-  )
-    .filter((p) => matchesMediaFilter(p, mediaFilter))
-    .filter((p) => !requiredParentId || p.id === requiredParentId || p.parentId === requiredParentId);
+  const filterTbib = (rawPosts: BoardPost[]): BoardPost[] =>
+    filterPostsByIncludedTags(filterPostsByExcludedTags(rawPosts, tokens), tokens)
+      .filter((p) => matchesMediaFilter(p, mediaFilter))
+      .filter(
+        (p) =>
+          !requiredParentId ||
+          p.id === requiredParentId ||
+          p.parentId === requiredParentId
+      );
 
-  // Some TBIB uploads use `gif` instead of `animated_gif`
-  if (mediaFilter === 'gif' && filtered.length === 0) {
+  const posts = await runTbibQuery(buildTbibParts(primaryMediaTokens));
+  let filtered = filterTbib(posts);
+
+  // Some TBIB uploads use `gif` instead of `animated_gif` (or `webm` instead of `video`)
+  if (
+    mediaFilter === 'gif' &&
+    filtered.length < 30 &&
+    !tokens.some((t) => t.tag.toLowerCase() === 'gif')
+  ) {
     const fallbackPosts = await runTbibQuery(
-      buildTbibParts(['gif', '-video', '-webm', '-mp4'])
+      buildTbibParts(['gif'])
     ).catch(() => [] as BoardPost[]);
-    filtered = filterPostsByExcludedTags(fallbackPosts, tokens).filter((p) =>
-      matchesMediaFilter(p, mediaFilter)
-    );
+    const extra = filterTbib(fallbackPosts);
+    if (extra.length > 0) {
+      filtered = mergeUniqueBoardPosts([filtered, extra], sort);
+    }
+  } else if (
+    mediaFilter === 'video' &&
+    filtered.length < 30 &&
+    !tokens.some((t) => t.tag.toLowerCase() === 'webm')
+  ) {
+    const fallbackPosts = await runTbibQuery(
+      buildTbibParts(['webm'])
+    ).catch(() => [] as BoardPost[]);
+    const extra = filterTbib(fallbackPosts);
+    if (extra.length > 0) {
+      filtered = mergeUniqueBoardPosts([filtered, extra], sort);
+    }
   }
 
   return enrichBooruPostsTagCategoriesFast(filtered.slice(0, 30));

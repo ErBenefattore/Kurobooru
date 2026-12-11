@@ -4,6 +4,11 @@ All notable changes and downloadable Android APK builds of **Kurobooru** are doc
 
 ---
 
+## v1.5.2 (versionCode 29)
+- **Fixed Missing Videos & GIFs in Media Filter Selectors:**
+  - **Gelbooru:** Fixed broken OR group spacing (`{ video ~ webm ~ mp4 }` and `{ animated_gif ~ gif }`) so Gelbooru no longer treats `{video`, `mp4}`, `{animated_gif`, and `gif}` as invalid literal tags, and added `-gif` to the Images filter.
+  - **Rule34.xxx & TBIB:** Removed destructive upstream tag negations (`-gif -animated_gif` on Video queries and `-video -webm -mp4` on GIF queries) that were excluding dual-tagged videos and GIFs before client-side file-extension filtering, raised filtered page limits to 60, and merged secondary tags (`animated_gif` on Rule34.xxx, `gif` & `webm` on TBIB) whenever primary results have fewer than 30 posts.
+
 ## v1.5.1 (versionCode 28)
 - **Clean Autocomplete Counts (No `0` Flash):** Hid unknown/zero counts on instant local tag autocomplete matches and cached known tag counts/categories client-side so counts never jump from `0` to the full post count as live results arrive.
 
